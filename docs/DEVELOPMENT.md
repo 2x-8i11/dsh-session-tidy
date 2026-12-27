@@ -251,7 +251,7 @@
 - 宿主通过 `ctx.get` / `ctx.inject` 按需使用：`tools`、`webServer`、`connection`、`llm`、`sessions`、`sessionQuery`、`agents`、`agentDefaultModel`、`workspaceRegistry`、`storageDomain`（`session_projcache`）与可选 `logger`。缺服务时大多有优雅降级：没有 `llm` → 「宿主没有可用的模型服务（llm 未挂载）」；没有 `webServer` → 路由不可用并记警告；没有 `sessionQuery` 且非 live → 深度退回基础；没有 `tools` → 工具不注册。
 - 浏览器端除同源 HTTP 路由外，只有底部兜底需要 `remote.session` 命名空间（`@deepseek-ai/dsh-api-session-controller`，Web 端默认装配）。没有该通道时，点击底部入口会显示不可发送的提示。
 - SOP 在 `cleanup_files` 不可用时会建议第三方插件 `dsh-plugin-session-file-purge` 的 `session_files`。该工具是可选回退。
-- `package.json.exports` 导出 `.`、`./client`、`./package.json`、`./locale/*.json`、`./icon`；`files` 白名单含 `dist/`、`src/`、`cordis.patch.yml`、`locale/`、`icon.svg`、README、CHANGELOG、LICENSE（`docs/DEVELOPMENT.md` 未列入该白名单）。
+- `package.json.exports` 导出 `.`、`./client`、`./package.json`、`./locale/*.json`、`./icon`；`files` 白名单含 `dist/`、`src/`、`cordis.patch.yml`、`locale/`、`icon.svg`、`README.md`、`CHANGELOG.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md`。README 中的安装文档和截图指向 GitHub 的 `main` 分支。
 
 ## 8. 安装
 

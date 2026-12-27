@@ -2,12 +2,12 @@
 
 会话清扫是 DeepSeek Harness（DSH）插件。会话结束后，可以用它找出工作区里新增或改动的文件，整理临时脚本、日志和中间产物。
 
-兼容 DSH `>=0.4.0-rc.1 <0.5.0`，Node.js 版本要求跟随兼容的 DSH 官方版本。安装说明见[开发文档](docs/DEVELOPMENT.md#8-安装)。
+兼容 DSH `>=0.4.0-rc.1 <0.5.0`，Node.js 版本要求跟随兼容的 DSH 官方版本。安装说明见[开发文档](https://github.com/2x-8i11/dsh-session-tidy/blob/main/docs/DEVELOPMENT.md#8-安装)。
 
 *以下截图使用模拟的 DSH 深色主题和演示数据。*
 
 <p align="center">
-  <img src="docs/images/analysis.png" width="600" alt="会话文件分析面板，显示分类建议与判定理由">
+  <img src="https://raw.githubusercontent.com/2x-8i11/dsh-session-tidy/main/docs/images/analysis.png" width="600" alt="会话文件分析面板，显示分类建议与判定理由">
 </p>
 
 ## 核心功能
@@ -28,7 +28,7 @@
 分析结果自完成起有效 30 分钟。结果过期，或任一选中文件在确认前发生变化、消失或被替换时，面板会拒绝整批清理，请重新分析。
 
 <p align="center">
-  <img src="docs/images/cleanup-confirm.png" width="600" alt="清理确认框，汇总所选文件与回收站保留规则">
+  <img src="https://raw.githubusercontent.com/2x-8i11/dsh-session-tidy/main/docs/images/cleanup-confirm.png" width="600" alt="清理确认框，汇总所选文件与回收站保留规则">
 </p>
 
 ## 如何判断文件是否可以清理
@@ -50,7 +50,7 @@
 切到「全部会话」，可按「未归档 / 已归档 / 全部」筛选，按标题、工作区路径或会话编号搜索历史会话，也可按最后活跃、创建时间、标题、工作区名或工作区路径排序。列表每次最多显示 100 个会话，找到目标后点「分析」。
 
 <p align="center">
-  <img src="docs/images/sessions.png" width="600" alt="历史会话列表与搜索筛选选项">
+  <img src="https://raw.githubusercontent.com/2x-8i11/dsh-session-tidy/main/docs/images/sessions.png" width="600" alt="历史会话列表与搜索筛选选项">
 </p>
 
 ## 回收站与文件恢复
@@ -72,7 +72,7 @@
 改动会自动保存，页底提供「撤销」。开启深度分析或收紧回收站限制前会弹出确认框。
 
 <p align="center">
-  <img src="docs/images/settings.png" width="600" alt="会话清扫的分析策略与回收站设置">
+  <img src="https://raw.githubusercontent.com/2x-8i11/dsh-session-tidy/main/docs/images/settings.png" width="600" alt="会话清扫的分析策略与回收站设置">
 </p>
 
 ## 隐私与对话边界

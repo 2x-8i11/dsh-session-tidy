@@ -82,6 +82,19 @@ test('the host half registers one tool whose parameters are a JSON Schema', () =
   assert.equal(typeof tool.execute, 'function')
 })
 
+test('distributed README resolves documentation and screenshots through GitHub main', () => {
+  const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+  const readme = fs.readFileSync('README.md', 'utf8')
+  const development = fs.readFileSync('docs/DEVELOPMENT.md', 'utf8')
+  assert.ok(manifest.files.includes('README.md'))
+  assert.ok(manifest.files.includes('THIRD_PARTY_NOTICES.md'))
+  assert.match(development.split('\n').find((line) => line.includes('`files` 白名单')), /THIRD_PARTY_NOTICES\.md/)
+  assert.match(readme, /\]\(https:\/\/github\.com\/2x-8i11\/dsh-session-tidy\/blob\/main\/docs\/DEVELOPMENT\.md#8-(?:安装|%E5%AE%89%E8%A3%85)\)/)
+  const screenshots = [...readme.matchAll(/<img src="([^"]+\.png)"/g)].map(([, url]) => url)
+  assert.deepEqual(screenshots, ['analysis', 'cleanup-confirm', 'sessions', 'settings'].map((name) =>
+    'https://raw.githubusercontent.com/2x-8i11/dsh-session-tidy/main/docs/images/' + name + '.png'))
+})
+
 test('list, purge and restore run end to end through the registered tool', async () => {
   const { ctx, tools } = fakeContext()
   apply(ctx, {})
