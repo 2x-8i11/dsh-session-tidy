@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session tidy",
+    "description": "Reviews the files a session produced and classifies each as keep, unsure, or purge with a reason. Only the confirmed selection moves into a recoverable trash, and the analysis runs in the Host without entering any conversation. Settings can disable automatic analysis, pin an analysis model, and open the trash folder."
+  }
+}

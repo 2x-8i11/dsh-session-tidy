@@ -1,0 +1,4 @@
+# dsh-session-tidy bundle layer: inserts this plugin's host row.
+- insert:
+    - id: session-tidy
+      name: 'dsh-session-tidy'

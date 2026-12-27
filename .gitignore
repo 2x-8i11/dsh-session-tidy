@@ -1,0 +1,48 @@
+# 依赖与本地临时产物
+node_modules/
+.tmp/
+/tmp/
+
+# 编辑器 / 系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# 日志
+*.log
+
+# 环境配置与敏感信息
+.env
+.env.*
+!.env.example
+!.env.template
+
+# 私钥与证书
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+
+# 本地配置
+.npmrc
+*.local
+/AGENTS.local.md
+/GEMINI.local.md
+/TODO.local.md
+/.codex/
+/.cospan/
+/.dsh/
+/.gemini/
+
+# 测试结果与覆盖率
+/test-results/
+coverage/
+.nyc_output/
+
+# 本地打包产物
+*.tgz

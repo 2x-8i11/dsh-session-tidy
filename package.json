@@ -1,0 +1,72 @@
+{
+  "name": "dsh-session-tidy",
+  "version": "0.7.0",
+  "description": "Reviews the files a session produced, classifies keep / unsure / purge with reasons, and moves only the confirmed selection into a recoverable trash. Analysis runs in the Host and never enters any conversation. | 盘点会话产生的文件，逐条给出保留/待定/清理建议，确认后只移进可恢复的回收站；分析由宿主直调模型，不进入任何会话上下文。",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "2x-8i11",
+    "url": "https://github.com/2x-8i11"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/2x-8i11/dsh-session-tidy.git"
+  },
+  "homepage": "https://github.com/2x-8i11/dsh-session-tidy#readme",
+  "bugs": {
+    "url": "https://github.com/2x-8i11/dsh-session-tidy/issues"
+  },
+  "engines": {
+    "dsh": ">=0.4.0-rc.1 <0.5.0",
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "cleanup",
+    "session-files",
+    "triage",
+    "trash"
+  ],
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./dist/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "dist/",
+    "src/",
+    "cordis.patch.yml",
+    "locale/",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build-client.mjs",
+    "build:watch": "node scripts/build-client.mjs --watch",
+    "build:check": "node scripts/build-client.mjs --check",
+    "check": "node --input-type=module -e \"import fs from 'node:fs'; if (!fs.existsSync('./dist/client.js')) throw new Error('missing dist/client.js; run npm run build'); import('./src/index.js').then(m => { if (!m.name || typeof m.apply !== 'function') throw new Error('host half must export name and apply'); console.log('ok: ' + m.name) })\"",
+    "test": "node test/ledger.test.js && node test/trash.test.js && node test/preferences.test.js && node test/analyze.test.js && node test/plugin.test.js && node test/client.test.js && node test/check-dsh-node-engine.test.js"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ],
+      "platform": "web"
+    }
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

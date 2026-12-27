@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="session-clean-h-bin" gradientUnits="userSpaceOnUse" x1="6" y1="6" x2="30" y2="30">
+      <stop stop-color="#67C7FE"/>
+      <stop offset="1" stop-color="#3F77D8"/>
+    </linearGradient>
+    <mask id="session-clean-h-gap" maskUnits="userSpaceOnUse" x="0" y="0" width="36" height="36">
+      <rect width="36" height="36" fill="#fff"/>
+      <rect x="5.5" y="17" width="25" height="8.5" rx="4.25" fill="#000"/>
+    </mask>
+  </defs>
+  <!-- 纸张：实心，右上切角，两道白色横线；与桶沿之间留 1.5 单位透明缝 -->
+  <g mask="url(#session-clean-h-gap)">
+    <path fill="url(#session-clean-h-bin)" d="M15.28 7.69L9.07 10.2A1.8 1.8 -22 0 0 8.07 12.54L12.64 23.85L26.57 23.62L21.14 10.17Z"/>
+    <path stroke="#fff" stroke-width="1.7" stroke-linecap="round" d="M11.43 12.31L16.21 10.38M12.52 15L18.64 12.53"/>
+  </g>
+  <!-- 桶身 + 三道白色竖槽 -->
+  <path fill="url(#session-clean-h-bin)" d="M9 23H27L25.63 28.49A2 2 0 0 1 23.69 30H12.31A2 2 0 0 1 10.37 28.49Z"/>
+  <path stroke="#fff" stroke-width="2" stroke-linecap="round" d="M13.5 25V27.8M18 25V27.8M22.5 25V27.8"/>
+  <!-- 桶沿 + 白色投纸口 -->
+  <path fill="url(#session-clean-h-bin)" d="M9.75 18.5H26.25A2.75 2.75 0 0 1 26.25 24H9.75A2.75 2.75 0 0 1 9.75 18.5Z"/>
+  <path stroke="#fff" stroke-width="1.8" stroke-linecap="round" d="M10.9 21.25H25.1"/>
+  <!-- 闪光 -->
+  <path fill="#51CFDB" stroke="#51CFDB" stroke-width="0.6" stroke-linejoin="round" d="M27 6.3L28.25 8.45L30.4 9.7L28.25 10.95L27 13.1L25.75 10.95L23.6 9.7L25.75 8.45Z"/>
+</svg>

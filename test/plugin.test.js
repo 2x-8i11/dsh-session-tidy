@@ -1,0 +1,1420 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-plugin-home-'))
+process.env.DSH_HOME = home
+
+const { apply, name: pluginName } = await import('../src/index.js')
+
+/** The smallest cordis context the plugin actually uses. */
+function fakeContext() {
+  const tools = []
+  const ctx = {
+    logger: { warn() {}, info() {} },
+    on() {},
+    effect(fn) {
+      const dispose = typeof fn === 'function' ? fn() : undefined
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    get() {
+      return undefined
+    },
+    inject(_names, callback) {
+      // Cordis hands the injected context its own `effect`; the tool row rides it.
+      callback({
+        effect: (fn) => {
+          const dispose = typeof fn === 'function' ? fn() : undefined
+          return typeof dispose === 'function' ? dispose : () => {}
+        },
+        tools: { register: (definition) => { tools.push(definition); return () => {} } },
+      })
+    },
+  }
+  return { ctx, tools }
+}
+
+function workspace() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-plugin-ws-'))
+  fs.writeFileSync(path.join(root, 'kept.md'), 'deliverable')
+  return root
+}
+
+test('the manifest exposes the display name, description and icon', () => {
+  const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+  assert.equal(manifest.name, 'dsh-session-tidy')
+  assert.equal(pluginName, 'session-tidy')
+  const patch = fs.readFileSync('cordis.patch.yml', 'utf8')
+  assert.match(patch, /id:\s*session-tidy/)
+  assert.match(patch, /name:\s*'dsh-session-tidy'/)
+  assert.equal(manifest.exports['./client'], './dist/client.js')
+  assert.equal(manifest.exports['./icon'], './icon.svg')
+  assert.equal(manifest.exports['./locale/*.json'], './locale/*.json')
+  assert.ok(manifest.files.includes('dist/'))
+  assert.ok(fs.existsSync('dist/client.js'), 'the built client bundle exists')
+  assert.ok(manifest.files.includes('icon.svg'))
+  assert.ok(manifest.files.includes('locale/'))
+
+  const zh = JSON.parse(fs.readFileSync(path.join('locale', 'zh.json'), 'utf8'))
+  const en = JSON.parse(fs.readFileSync(path.join('locale', 'en.json'), 'utf8'))
+  assert.equal(zh.meta.title, '会话清扫')
+  assert.ok(zh.meta.description.length > 20)
+  assert.equal(en.meta.title, 'Session tidy')
+  assert.ok(en.meta.description.length > 20)
+
+  const icon = fs.readFileSync('icon.svg', 'utf8')
+  assert.match(icon, /viewBox="0 0 36 36"/)
+  assert.match(icon, /width="36"/)
+  assert.ok(fs.statSync('icon.svg').size < 256 * 1024, 'the icon stays under the host limit')
+})
+
+test('the host half registers one tool whose parameters are a JSON Schema', () => {
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  assert.equal(tools.length, 1)
+  const [tool] = tools
+  assert.equal(tool.name, 'cleanup_files')
+  assert.equal(tool.parameters.type, 'object')
+  assert.deepEqual(tool.parameters.properties.mode.type, 'string')
+  assert.equal(typeof tool.output.render, 'function')
+  assert.equal(typeof tool.execute, 'function')
+})
+
+test('list, purge and restore run end to end through the registered tool', async () => {
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const [tool] = tools
+  const root = workspace()
+  const exec = { session: { id: 'session-plugin-test', header: { cwd: root } } }
+
+  // A baseline as the turn hook would have written it, then the session writes.
+  const { captureBaseline } = await import('../src/ledger.js')
+  const baseline = await captureBaseline(root)
+  const { baselinesDir } = await import('../src/trash.js')
+  fs.mkdirSync(baselinesDir(), { recursive: true })
+  fs.writeFileSync(path.join(baselinesDir(), 'session-plugin-test.json'), JSON.stringify(baseline))
+  fs.mkdirSync(path.join(root, '_tmp'), { recursive: true })
+  fs.writeFileSync(path.join(root, '_tmp', 'scratch.log'), 'scratch')
+
+  const listed = await tool.execute({ mode: 'list' }, exec)
+  assert.match(listed, /created: 1/)
+  assert.match(listed, /\+ _tmp\/scratch\.log/)
+
+  const purged = await tool.execute({ mode: 'purge', paths: ['_tmp/scratch.log'] }, exec)
+  assert.match(purged, /moved into trash: 1/)
+  assert.equal(fs.existsSync(path.join(root, '_tmp', 'scratch.log')), false)
+  assert.equal(fs.existsSync(path.join(root, 'kept.md')), true)
+
+  const restored = await tool.execute({ mode: 'restore', paths: ['_tmp/scratch.log'] }, exec)
+  assert.match(restored, /restored: 1/)
+  assert.equal(fs.readFileSync(path.join(root, '_tmp', 'scratch.log'), 'utf8'), 'scratch')
+})
+
+async function blockExpiredBatch(t) {
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-sweep-warning-'))
+  t.after(() => { process.env.DSH_HOME = previousHome })
+  const { moveToTrash, trashRoot } = await import('../src/trash.js')
+  const root = workspace()
+  const { manifest } = moveToTrash({ root, sessionId: 'private-session-marker', paths: ['kept.md'] })
+  const batch = path.join(trashRoot(), manifest.id)
+  const manifestPath = path.join(batch, 'manifest.json')
+  fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, createdAt: '2000-01-01T00:00:00.000Z' }))
+  const copy = path.join(batch, 'files', 'kept.md')
+  const unlink = fs.unlinkSync
+  let attempts = 0
+  t.mock.method(fs, 'unlinkSync', (file) => {
+    if (file === copy) {
+      attempts += 1
+      throw new Error('private error marker ' + copy)
+    }
+    unlink(file)
+  })
+  return { copy, moveToTrash, id: manifest.id, attempts: () => attempts }
+}
+
+test('the startup sweep logs an incomplete batch without private details', async (t) => {
+  const { copy, moveToTrash } = await blockExpiredBatch(t)
+  moveToTrash({ root: workspace(), sessionId: 'newer', paths: ['kept.md'] })
+  const { ctx } = fakeContextWithWeb()
+  const warnings = []
+  ctx.logger.warn = (message) => warnings.push(message)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  apply(ctx, {})
+  t.mock.timers.tick(2999)
+  assert.deepEqual(warnings, [])
+  t.mock.timers.tick(1)
+  assert.deepEqual(warnings, ['session-tidy: trash sweep incomplete for 1 batch(es)'])
+  assert.equal(fs.readFileSync(copy, 'utf8'), 'deliverable')
+})
+
+test('startup and tool purge pause on unavailable retention and resume on the next confirmed purge', async (t) => {
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-paused-'))
+  t.after(() => { process.env.DSH_HOME = previousHome })
+  const { moveToTrash, retentionFile, trashRoot } = await import('../src/trash.js')
+  const { manifest } = moveToTrash({ root: workspace(), sessionId: 'older', paths: ['kept.md'] })
+  const old = path.join(trashRoot(), manifest.id)
+  fs.writeFileSync(path.join(old, 'manifest.json'), JSON.stringify({ ...manifest, createdAt: '2000-01-01T00:00:00.000Z' }))
+  const copy = path.join(old, 'files', 'kept.md')
+  const config = retentionFile()
+  fs.writeFileSync(config, '{ "private-config-marker"')
+
+  const pendingRoot = workspace()
+  const link = fs.linkSync
+  const publication = t.mock.method(fs, 'linkSync', (from, to) => {
+    if (path.basename(to) === 'manifest.json') throw new Error('private publication error')
+    return link(from, to)
+  })
+  assert.equal(moveToTrash({ root: pendingRoot, sessionId: 'pending', paths: ['kept.md'] }).pending, true)
+  publication.mock.restore()
+
+  const { ctx, web, tools } = fakeContextWithWeb()
+  const warnings = []
+  ctx.logger.warn = (message) => warnings.push(message)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  apply(ctx, {})
+  t.mock.timers.tick(3000)
+  assert.match(warnings.join('\n'), /自动清退已暂停.*配置文件格式无效/)
+  assert.equal(fs.readFileSync(copy, 'utf8'), 'deliverable')
+  const route = '/plugins/dsh-session-tidy/retention'
+  const headers = { host: '127.0.0.1:3080' }
+  const unreadable = await callRoute(web.routes, 'GET', route + '?policyOnly=1', headers)
+  assert.equal(unreadable.status, 500)
+  assert.deepEqual(unreadable.body, { error: 'invalid configuration' })
+  assert.equal(fs.readFileSync(config, 'utf8'), '{ "private-config-marker"')
+
+  fs.writeFileSync(config, JSON.stringify({ trash: { maxDays: 1, maxBytes: 1 } }))
+  const open = fs.openSync
+  const deny = t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (file === config) throw Object.assign(new Error('private-config-marker ' + file), { code: 'EACCES' })
+    return open(file, ...args)
+  })
+  const [tool] = tools
+  const root = workspace()
+  const exec = { session: { id: 'paused', header: { cwd: root, createdAt: Date.now() - 60_000 } } }
+  fs.writeFileSync(path.join(root, 'scratch.log'), 'scratch')
+  const paused = await tool.execute({ mode: 'purge', paths: ['scratch.log'] }, exec)
+  assert.match(paused, /moved into trash: 1/)
+  assert.match(paused, /自动清退已暂停/)
+  const status = await tool.execute({ mode: 'trash' }, exec)
+  assert.match(status, /无法读取保留策略，自动清退已暂停.*没有权限/)
+  assert.doesNotMatch([paused, status, ...warnings].join('\n'), /private-config-marker/)
+  assert.equal(fs.readFileSync(copy, 'utf8'), 'deliverable')
+  assert.match(await tool.execute({ mode: 'restore', paths: ['scratch.log'] }, exec), /restored: 1/)
+  assert.equal(fs.readFileSync(path.join(root, 'scratch.log'), 'utf8'), 'scratch')
+  deny.mock.restore()
+
+  const repaired = await callRoute(web.routes, 'GET', route, headers)
+  assert.deepEqual(repaired.body.sweep, { status: 'policy-unavailable' })
+  assert.equal(repaired.body.trash.pending, 0, 'reconciliation still completes')
+  assert.equal(fs.readFileSync(copy, 'utf8'), 'deliverable', 'reading a repaired policy does not trigger expiry')
+  const resumed = await tool.execute({ mode: 'purge', paths: ['scratch.log'] }, exec)
+  assert.match(resumed, /自动清退已处理/)
+  assert.doesNotMatch(resumed, /已暂停/)
+  assert.equal(fs.existsSync(copy), false)
+  assert.match(await tool.execute({ mode: 'restore', paths: ['scratch.log'] }, exec), /restored: 1/)
+})
+
+test('apply reconciles current operations before the startup sweep', async (t) => {
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-startup-reconcile-'))
+  t.after(() => { process.env.DSH_HOME = previousHome })
+  const { moveToTrash, trashRoot } = await import('../src/trash.js')
+  const root = workspace()
+  const link = fs.linkSync
+  const broken = t.mock.method(fs, 'linkSync', (from, to) => {
+    if (path.basename(to) === 'manifest.json') throw new Error('private path')
+    return link(from, to)
+  })
+  const moved = moveToTrash({ root, paths: ['kept.md'] })
+  assert.equal(moved.pending, true)
+  const batch = path.join(trashRoot(), moved.batchId)
+  const record = path.join(batch, 'operation.json')
+  broken.mock.restore()
+
+  const { ctx } = fakeContextWithWeb()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  apply(ctx, {})
+  assert.equal(fs.existsSync(record), false)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(batch, 'manifest.json'), 'utf8')).files[0].path, 'kept.md')
+  t.mock.timers.tick(3000)
+  assert.equal(fs.readFileSync(path.join(batch, 'files', 'kept.md'), 'utf8'), 'deliverable')
+})
+
+test('tool receipts distinguish transferred files from a pending manifest', async (t) => {
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-tool-reconcile-'))
+  t.after(() => { process.env.DSH_HOME = previousHome })
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const root = workspace()
+  const exec = { session: { id: 'pending-tool', header: { cwd: root, createdAt: Date.now() - 60_000 } } }
+  fs.writeFileSync(path.join(root, 'scratch.log'), 'scratch')
+  const link = fs.linkSync
+  const broken = t.mock.method(fs, 'linkSync', (from, to) => {
+    if (path.basename(to) === 'manifest.json') throw new Error('private path')
+    return link(from, to)
+  })
+  const purged = await tools[0].execute({ mode: 'purge', paths: ['scratch.log'] }, exec)
+  assert.match(purged, /moved into trash: 1/)
+  assert.match(purged, /manifest awaiting verification/)
+  assert.doesNotMatch(purged, /nothing was moved|restore with|private path/)
+  broken.mock.restore()
+
+  apply(ctx, {})
+  const rename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.basename(to) === 'manifest.json') throw new Error('private path')
+    return rename(from, to)
+  })
+  const restored = await tools[0].execute({ mode: 'restore', paths: ['scratch.log'] }, exec)
+  assert.match(restored, /moved back \(trash manifest awaiting verification\): 1/)
+  assert.doesNotMatch(restored, /^restored:|private path/m)
+  assert.equal(fs.readFileSync(path.join(root, 'scratch.log'), 'utf8'), 'scratch')
+})
+
+test('tool purge keeps its move receipt when retention reports an incomplete batch', async (t) => {
+  const { copy, id } = await blockExpiredBatch(t)
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const root = workspace()
+  const exec = { session: { id: 'sweep-tool', header: { cwd: root, createdAt: Date.now() - 60_000 } } }
+  fs.writeFileSync(path.join(root, 'scratch.log'), 'scratch')
+  const result = await tools[0].execute({ mode: 'purge', paths: ['scratch.log'] }, exec)
+  assert.match(result, /moved into trash: 1/)
+  assert.match(result, /^warning: 最近一次自动清退未完成，1 批处理失败。$/m)
+  for (const privateDetail of [copy, id, 'private error marker', 'private-session-marker']) {
+    assert.equal(result.includes(privateDetail), false)
+  }
+  assert.equal(fs.existsSync(path.join(root, 'scratch.log')), false)
+  assert.equal(fs.readFileSync(copy, 'utf8'), 'deliverable')
+})
+
+test('3D: a pending tool purge skips sweep, and a thrown sweep keeps a confirmed receipt', async (t) => {
+  const { moveToTrash, attempts } = await blockExpiredBatch(t)
+  moveToTrash({ root: workspace(), sessionId: 'newer', paths: ['kept.md'] })
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const root = workspace()
+  const exec = { session: { id: 'sweep-3d', header: { cwd: root, createdAt: Date.now() - 60_000 } } }
+  fs.writeFileSync(path.join(root, 'pending.log'), 'pending')
+  fs.writeFileSync(path.join(root, 'confirmed.log'), 'confirmed')
+  const link = fs.linkSync
+  const publication = t.mock.method(fs, 'linkSync', (from, to) => {
+    if (path.basename(to) === 'manifest.json') throw new Error('private publication error')
+    return link(from, to)
+  })
+  const pending = await tools[0].execute({ mode: 'purge', paths: ['pending.log'] }, exec)
+  assert.match(pending, /回收站清单待核实/)
+  assert.match(pending, /先核对工作区和回收站两份可能不完整的文件/)
+  assert.doesNotMatch(pending, /可用 cleanup_files|private/)
+  assert.equal(attempts(), 0)
+  publication.mock.restore()
+
+  const rmdir = fs.rmdirSync
+  let released = false
+  t.mock.method(fs, 'rmdirSync', (dir) => {
+    const result = rmdir(dir)
+    if (path.basename(dir).startsWith('.operation-')) released = true
+    return result
+  })
+  const now = Date.now
+  const time = t.mock.method(Date, 'now', () => {
+    if (released) throw new Error('private sweep error ' + root)
+    return now()
+  })
+  const confirmed = await tools[0].execute({ mode: 'purge', paths: ['confirmed.log'] }, exec)
+  time.mock.restore()
+  assert.match(confirmed, /moved into trash: 1/)
+  assert.match(confirmed, /自动清退出错/)
+  assert.doesNotMatch(confirmed, /private|pending\.log.*awaiting verification/)
+  assert.equal(fs.existsSync(path.join(root, 'confirmed.log')), false)
+  const status = await tools[0].execute({ mode: 'trash' }, exec)
+  assert.match(status, /自动清退出错/)
+})
+
+test('without a baseline, files touched after the session started are listed and can be purged', async () => {
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const [tool] = tools
+  const root = workspace()
+  const startedAt = Date.now() - 60_000
+  const exec = { session: { id: 'session-late-1', header: { cwd: root, createdAt: startedAt } } }
+
+  // A file that predates the session must not be offered.
+  const old = path.join(root, 'kept.md')
+  fs.utimesSync(old, new Date('2026-01-01T00:00:00.000Z'), new Date('2026-01-01T00:00:00.000Z'))
+  fs.mkdirSync(path.join(root, '_tmp'), { recursive: true })
+  fs.writeFileSync(path.join(root, '_tmp', 'scratch.log'), 'scratch')
+
+  const listed = await tool.execute({ mode: 'list' }, exec)
+  assert.match(listed, /baseline captured: never/)
+  assert.match(listed, /\? _tmp\/scratch\.log/)
+  assert.doesNotMatch(listed, /kept\.md/, 'a file older than the session is not a candidate')
+
+  const purged = await tool.execute({ mode: 'purge', paths: ['_tmp/scratch.log'] }, exec)
+  assert.match(purged, /moved into trash: 1/)
+  assert.equal(fs.existsSync(path.join(root, '_tmp', 'scratch.log')), false)
+})
+
+test('a baseline taken after the session already wrote still reports those files', async () => {
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const [tool] = tools
+  const root = workspace()
+  const { captureBaseline } = await import('../src/ledger.js')
+  const { baselinesDir } = await import('../src/trash.js')
+
+  // The session wrote first; the snapshot was taken ten minutes later.
+  fs.mkdirSync(path.join(root, '_tmp'), { recursive: true })
+  fs.writeFileSync(path.join(root, '_tmp', 'early.log'), 'written before the snapshot')
+  const baseline = await captureBaseline(root)
+  fs.mkdirSync(baselinesDir(), { recursive: true })
+  fs.writeFileSync(path.join(baselinesDir(), 'session-late-2.json'), JSON.stringify(baseline))
+
+  const exec = {
+    session: { id: 'session-late-2', header: { cwd: root, createdAt: Date.now() - 10 * 60_000 } },
+  }
+  const listed = await tool.execute({ mode: 'list' }, exec)
+  assert.match(listed, /taken about 10 minute\(s\) after the session started/)
+  assert.match(listed, /\? _tmp\/early\.log/)
+
+  const purged = await tool.execute({ mode: 'purge', paths: ['_tmp/early.log'] }, exec)
+  assert.match(purged, /moved into trash: 1/)
+})
+
+test('purging a path the listing never reported moves nothing', async () => {
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const [tool] = tools
+  const root = workspace()
+  const exec = { session: { id: 'session-plugin-test-2', header: { cwd: root } } }
+
+  const { captureBaseline } = await import('../src/ledger.js')
+  const { baselinesDir } = await import('../src/trash.js')
+  const baseline = await captureBaseline(root)
+  fs.mkdirSync(baselinesDir(), { recursive: true })
+  fs.writeFileSync(path.join(baselinesDir(), 'session-plugin-test-2.json'), JSON.stringify(baseline))
+
+  const out = await tool.execute({ mode: 'purge', paths: ['kept.md'] }, exec)
+  assert.match(out, /所选路径均未列入本会话清单，全部拒绝/)
+  assert.equal(fs.existsSync(path.join(root, 'kept.md')), true)
+})
+
+test('A02-4: cleanup_files deduplicates exact and win32 case/separator variants without trimming, moves the listed spelling once, and reports an unknown path once; restore shares the rule', async () => {
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const [tool] = tools
+  const root = workspace()
+  const sessionId = 'session-plugin-dedupe'
+  const exec = { session: { id: sessionId, header: { cwd: root } } }
+  const { captureBaseline } = await import('../src/ledger.js')
+  const { baselinesDir, listBatches, trashSummary } = await import('../src/trash.js')
+  const baseline = await captureBaseline(root)
+  fs.mkdirSync(baselinesDir(), { recursive: true })
+  fs.writeFileSync(path.join(baselinesDir(), sessionId + '.json'), JSON.stringify(baseline))
+  fs.mkdirSync(path.join(root, '_tmp', 'run'), { recursive: true })
+  fs.writeFileSync(path.join(root, '_tmp', 'run', 'notes.log'), 'scratch')
+  fs.writeFileSync(path.join(root, ' name.log'), 'leading space')
+  fs.writeFileSync(path.join(root, 'name.log'), 'ordinary')
+  const filesBefore = trashSummary().files
+
+  const real = '_tmp/run/notes.log'
+  const variant = process.platform === 'win32' ? real.toUpperCase() : real
+  const slashVariant = process.platform === 'win32' ? real.replaceAll('/', '\\') : real
+  if (process.platform === 'win32') assert.notEqual(variant, real, 'the case variant is distinct text on win32')
+  const ghost = '_tmp/run/ghost.log'
+  const ghostVariant = process.platform === 'win32' ? ghost.toUpperCase() : ghost
+
+  // Non-strings and leading-space variants must never fold onto another file.
+  const out = await tool.execute({
+    mode: 'purge',
+    paths: [variant, real, slashVariant, ghost, ghostVariant, ['name.log']],
+  }, exec)
+  assert.match(out, /moved into trash: 1 \(/)
+  assert.equal((out.match(/not listed/g) || []).length, 2, 'ghost once plus non-string entry refused once')
+  assert.match(out, /refused: _tmp\/run\/ghost\.log \(not listed\)/)
+  assert.doesNotMatch(out, /failed:/, 'duplicates never turn into a second lstat failure')
+  assert.equal(fs.existsSync(path.join(root, real)), false, 'the listed file itself is moved')
+  assert.equal(fs.readFileSync(path.join(root, ' name.log'), 'utf8'), 'leading space')
+  assert.equal(fs.readFileSync(path.join(root, 'name.log'), 'utf8'), 'ordinary')
+  const ownBatch = listBatches().find((manifest) => manifest.sessionId === sessionId)
+  assert.ok(ownBatch, 'the dedupe purge wrote its own batch')
+  assert.deepEqual(ownBatch.files.map((file) => file.path), [real], 'the manifest records the listing spelling exactly once')
+  assert.equal(trashSummary().files, filesBefore + 1, 'the batch counts one moved file')
+
+  // Requesting ' name.log' touches only ' name.log', never 'name.log'.
+  const spacePurge = await tool.execute({ mode: 'purge', paths: [' name.log'] }, exec)
+  assert.match(spacePurge, /moved into trash: 1 \(/)
+  assert.equal(fs.existsSync(path.join(root, ' name.log')), false)
+  assert.equal(fs.readFileSync(path.join(root, 'name.log'), 'utf8'), 'ordinary')
+
+  const restored = await tool.execute({
+    mode: 'restore',
+    paths: [variant, real, slashVariant, ghost, ghostVariant, ['name.log']],
+  }, exec)
+  assert.match(restored, /restored: 1/)
+  assert.equal((restored.match(/failed: _tmp\/run\/ghost\.log/g) || []).length, 1, 'an unknown restore path is reported once')
+  assert.equal(fs.existsSync(path.join(root, real)), true)
+  assert.equal(fs.readFileSync(path.join(root, real), 'utf8'), 'scratch')
+})
+
+test('A02-1/A02-2: POST /purge validates the digest, reports per-item outcomes and leaves sweep to its scheduled triggers', async (t) => {
+  const { attempts, moveToTrash } = await blockExpiredBatch(t)
+  moveToTrash({ root: workspace(), sessionId: 'newer', paths: ['kept.md'] })
+  const root = workspace()
+  const sessionId = 'session-route-purge'
+  const sessions = [{ id: sessionId, header: { cwd: root, createdAt: Date.now() - 60_000 } }]
+  const { ctx, web } = fakeContextWithWeb({
+    sessions: { get: (id) => sessions.find((session) => session.id === id), list: () => sessions },
+  })
+  apply(ctx, {})
+  fs.mkdirSync(path.join(root, '_tmp', 'run'), { recursive: true })
+  fs.writeFileSync(path.join(root, '_tmp', 'run', 'ok.log'), 'okay')
+  fs.writeFileSync(path.join(root, '_tmp', 'run', 'dir.log'), 'x')
+  fs.writeFileSync(path.join(root, '_tmp', 'run', 'gone.log'), 'x')
+  fs.writeFileSync(path.join(root, ' name.log'), 'leading space')
+  fs.writeFileSync(path.join(root, 'name.log'), 'ordinary')
+  if (process.platform !== 'win32') {
+    // On a case-insensitive volume the second spelling names the same file.
+    const caseTwin = path.join(root, 'NAME.log')
+    if (!fs.existsSync(caseTwin)) fs.writeFileSync(caseTwin, 'uppercase')
+  }
+  const headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+  const base = '/plugins/dsh-session-tidy'
+
+  const started = await callRoute(web.routes, 'POST', base + '/analyze', headers, JSON.stringify({ sessionId }))
+  assert.equal(started.status, 200)
+  let polled = null
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    polled = await callRoute(web.routes, 'GET', base + '/analysis?id=' + started.body.analysisId, headers)
+    if (polled.body.state === 'done') break
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(polled.body.state, 'done')
+  const listed = polled.body.result.entries.map((entry) => entry.path)
+  for (const relative of ['_tmp/run/ok.log', '_tmp/run/dir.log', '_tmp/run/gone.log', ' name.log', 'name.log']) {
+    assert.ok(listed.includes(relative), relative + ' is in the listing')
+  }
+  const digest = polled.body.result.digest
+
+  fs.rmSync(path.join(root, '_tmp', 'run', 'dir.log'))
+  fs.mkdirSync(path.join(root, '_tmp', 'run', 'dir.log'))
+  fs.rmSync(path.join(root, '_tmp', 'run', 'gone.log'))
+
+  const privatePath = path.join(root, 'private-token.log')
+  const unlisted = await callRoute(web.routes, 'POST', base + '/purge', headers,
+    JSON.stringify({ analysisId: started.body.analysisId, paths: ['_tmp/run/ok.log', privatePath], digest }))
+  assert.equal(unlisted.status, 400, 'one unlisted path still rejects the whole request')
+  assert.match(unlisted.body.error, /not in this analysis/)
+  assert.doesNotMatch(JSON.stringify(unlisted.body), /private-token/)
+  assert.equal(polled.body.result.root, root)
+  assert.equal(fs.existsSync(path.join(root, '_tmp', 'run', 'ok.log')), true, 'the rejected request moves nothing')
+
+  const requestPurge = (paths, currentDigest = digest) => callRoute(web.routes, 'POST', base + '/purge', headers,
+    JSON.stringify({ analysisId: started.body.analysisId, paths, digest: currentDigest }))
+  for (const paths of [[' name.log'], ['_tmp/run/ok.log', ' name.log'], ['_tmp/run/ok.log', 'name.log '],
+    ['_tmp/run/ok.log', ['name.log']], ['_tmp/run/ok.log', null]]) {
+    const invalid = await requestPurge(paths)
+    assert.equal(invalid.status, 400)
+    assert.deepEqual(invalid.body, { error: 'selected paths must be nonempty strings without surrounding whitespace' })
+    assert.equal(fs.readFileSync(path.join(root, ' name.log'), 'utf8'), 'leading space')
+    assert.equal(fs.readFileSync(path.join(root, 'name.log'), 'utf8'), 'ordinary')
+    assert.equal(fs.readFileSync(path.join(root, '_tmp', 'run', 'ok.log'), 'utf8'), 'okay')
+  }
+
+  const stale = await callRoute(web.routes, 'POST', base + '/purge', headers,
+    JSON.stringify({ analysisId: started.body.analysisId, paths: ['_tmp/run/ok.log'], digest: 'not-the-digest' }))
+  assert.equal(stale.status, 409)
+  assert.match(stale.body.error, /changed since this analysis/)
+  assert.equal(fs.existsSync(path.join(root, '_tmp', 'run', 'ok.log')), true, 'the stale request moves nothing')
+
+  const purged = await requestPurge(['_tmp/run/ok.log', '_tmp/run/dir.log', '_tmp/run/gone.log', '_tmp/run/ok.log'])
+  assert.equal(purged.status, 200, 'a valid digest is not turned into a generic 500 when only some items move')
+  assert.equal(purged.body.manifest.files, 1)
+  assert.ok(purged.body.manifest.id)
+  assert.deepEqual(purged.body.moved.map((file) => file.path), ['_tmp/run/ok.log'])
+  assert.equal(purged.body.refused.length, 1)
+  assert.equal(purged.body.refused[0].path, '_tmp/run/dir.log')
+  assert.ok(purged.body.refused[0].error)
+  assert.equal(purged.body.failed.length, 1)
+  assert.equal(purged.body.failed[0].path, '_tmp/run/gone.log')
+  assert.match(purged.body.failed[0].error, /no longer exists/)
+  assert.equal(typeof purged.body.digest, 'string')
+  assert.notEqual(purged.body.digest, digest)
+  const saved = await callRoute(web.routes, 'POST', base + '/retention', headers, JSON.stringify({ maxDays: 1, maxBytes: 1 }))
+  assert.equal(saved.body.saved, true)
+  assert.equal(attempts(), 0, 'HTTP purge and saving retention never try to unlink an expired batch')
+  assert.equal(fs.existsSync(path.join(root, '_tmp', 'run', 'ok.log')), false)
+
+  const variants = await requestPurge(['name.log', 'NAME.log'], purged.body.digest)
+  if (process.platform === 'win32') {
+    assert.equal(variants.status, 400)
+    assert.deepEqual(variants.body, { error: 'selected paths conflict after case folding' })
+    assert.equal(fs.readFileSync(path.join(root, 'name.log'), 'utf8'), 'ordinary')
+  } else if (listed.includes('NAME.log')) {
+    assert.equal(variants.status, 200)
+    assert.deepEqual(variants.body.moved.map(({ path }) => path), ['name.log', 'NAME.log'])
+  } else {
+    assert.equal(variants.status, 400)
+    assert.deepEqual(variants.body, { error: 'paths are not in this analysis' })
+    assert.equal(fs.readFileSync(path.join(root, 'name.log'), 'utf8'), 'ordinary')
+  }
+  assert.equal(fs.readFileSync(path.join(root, ' name.log'), 'utf8'), 'leading space')
+})
+
+/** Invoke one registered route with a fake request/response pair. */
+async function callRoute(routes, method, url, headers, body) {
+  const { EventEmitter } = await import('node:events')
+  const pathname = url.split('?')[0]
+  const definition = [...routes.values()].find((route) => route.path === pathname)
+  assert.ok(definition, 'route ' + pathname + ' is registered')
+  const req = new EventEmitter()
+  req.method = method
+  req.url = url
+  req.headers = headers
+  const chunks = []
+  const res = {
+    statusCode: 0,
+    headers: null,
+    writableEnded: false,
+    headersSent: false,
+    writeHead(status, extra) {
+      this.statusCode = status
+      this.headers = extra
+      this.headersSent = true
+      return this
+    },
+    end(chunk) {
+      if (chunk !== undefined) chunks.push(Buffer.from(String(chunk)))
+      this.writableEnded = true
+      return this
+    },
+  }
+  const done = definition.handler(req, res)
+  if (body !== undefined) {
+    req.emit('data', Buffer.from(body))
+  }
+  req.emit('end')
+  await done
+  const text = Buffer.concat(chunks).toString('utf8')
+  let parsed
+  try {
+    parsed = JSON.parse(text || '{}')
+  } catch {
+    parsed = { text }
+  }
+  return { status: res.statusCode, body: parsed }
+}
+
+test('the settings route reads and writes the retention policy', async () => {
+  const { ctx, tools: registered, web } = fakeContextWithWeb()
+  apply(ctx, {})
+  assert.equal(registered.length, 1)
+  const headers = { host: '127.0.0.1:3080' }
+
+  const read = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/retention', headers)
+  assert.equal(read.status, 200)
+  assert.deepEqual(read.body.policy, { maxDays: 30, maxBytes: 1024 * 1024 * 1024 })
+  assert.equal(typeof read.body.file, 'string')
+
+  const written = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/retention',
+    { ...headers, 'content-type': 'application/json' },
+    JSON.stringify({ maxDays: 7, maxBytes: 209715200 }))
+  assert.equal(written.status, 200)
+  assert.equal(written.body.saved, true)
+  assert.deepEqual(written.body.policy, { maxDays: 7, maxBytes: 209715200 })
+
+  const again = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/retention', headers)
+  assert.deepEqual(again.body.policy, { maxDays: 7, maxBytes: 209715200 }, 'the change persists')
+})
+
+test('3D: policy-only reads skip trash IO and unreadable statistics never look empty', async (t) => {
+  const previousHome = process.env.DSH_HOME
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-stats-'))
+  t.after(() => { process.env.DSH_HOME = previousHome })
+  const { moveToTrash, trashRoot } = await import('../src/trash.js')
+  const root = workspace()
+  const { manifest } = moveToTrash({ root, sessionId: 'stats', paths: ['kept.md'] })
+  fs.mkdirSync(path.join(trashRoot(), 'unknown'))
+  fs.mkdirSync(path.join(trashRoot(), 'pending'))
+  fs.writeFileSync(path.join(trashRoot(), 'pending', 'operation.json'), 'private record')
+  const { ctx, web, tools } = fakeContextWithWeb()
+  apply(ctx, {})
+  const route = '/plugins/dsh-session-tidy/retention'
+  const headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+  const view = await callRoute(web.routes, 'GET', route, headers)
+  assert.deepEqual(view.body.trash, {
+    available: true, batches: 1, files: 1, bytes: manifest.bytes,
+    abnormal: 2, pending: 1, eligibleBatches: 1, eligibleBytes: manifest.bytes,
+  })
+  assert.equal(view.body.file, 'config.json')
+  const exec = { session: { id: 'stats', header: { cwd: root } } }
+  const toolStats = await tools[0].execute({ mode: 'trash' }, exec)
+  assert.match(toolStats, /异常 2 项（含待核实 1 项）.*计入容量上限 1 批/)
+  assert.doesNotMatch(toolStats, /private record|operation\.json/)
+  const listing = await tools[0].execute({ mode: 'list' }, exec)
+  assert.equal(listing.includes(root), false)
+
+  const readdir = fs.readdirSync
+  let reads = 0
+  t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+    if (dir === trashRoot()) {
+      reads += 1
+      throw Object.assign(new Error('private diagnostic ' + root), { code: 'EACCES' })
+    }
+    return readdir(dir, ...args)
+  })
+  const policy = await callRoute(web.routes, 'GET', route + '?policyOnly=1', headers)
+  assert.deepEqual(policy.body, { policy: view.body.policy })
+  assert.equal(reads, 0)
+  const unavailable = await callRoute(web.routes, 'GET', route, headers)
+  assert.deepEqual(unavailable.body.trash, { available: false, error: 'permission denied' })
+  assert.match(await tools[0].execute({ mode: 'trash' }, exec), /统计无法读取/)
+  const saved = await callRoute(web.routes, 'POST', route, headers, JSON.stringify({ maxDays: 2, maxBytes: 1024 }))
+  assert.equal(saved.body.saved, true)
+  assert.deepEqual(saved.body.trash, unavailable.body.trash)
+
+  const config = path.join(path.dirname(trashRoot()), 'config.json')
+  const unknownConfig = '{ token: "private-config-value"'
+  fs.writeFileSync(config, unknownConfig)
+  const badRead = await callRoute(web.routes, 'GET', route + '?policyOnly=1', headers)
+  assert.deepEqual(badRead.body, { error: 'invalid configuration' })
+  const badWrite = await callRoute(web.routes, 'POST', route, headers, JSON.stringify({ maxDays: 3, maxBytes: 1024 }))
+  assert.deepEqual(badWrite.body, { error: 'invalid configuration' })
+  assert.equal(fs.readFileSync(config, 'utf8'), unknownConfig)
+})
+
+test('the settings route refuses bad input and foreign origins', async () => {
+  const { ctx, web } = fakeContextWithWeb()
+  apply(ctx, {})
+  const headers = { host: '127.0.0.1:3080' }
+
+  const bad = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/retention',
+    { ...headers, 'content-type': 'application/json' }, JSON.stringify({ maxDays: -5, maxBytes: 0 }))
+  assert.equal(bad.status, 400)
+  assert.match(bad.body.error, /maxDays/)
+
+  const wrongType = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/retention',
+    { ...headers, 'content-type': 'text/plain' }, 'x')
+  assert.equal(wrongType.status, 415)
+
+  const foreign = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/retention',
+    { host: '127.0.0.1:3080', origin: 'http://evil.example' })
+  assert.equal(foreign.status, 403)
+
+  const rebinding = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/retention',
+    { host: 'attacker.example' })
+  assert.equal(rebinding.status, 403)
+})
+
+function fakeContextWithWeb(services = {}) {
+  const registered = []
+  const web = { routes: new Map(), register(definition) { web.routes.set(definition.path, definition); return () => {} } }
+  const ctx = {
+    logger: { warn() {}, info() {} },
+    on() {},
+    effect(fn) {
+      const dispose = typeof fn === 'function' ? fn() : undefined
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    get(name) {
+      if (name === 'webServer') return web
+      return services[name]
+    },
+    inject(names, callback) {
+      const sub = {
+        effect: (fn) => {
+          const dispose = typeof fn === 'function' ? fn() : undefined
+          return typeof dispose === 'function' ? dispose : () => {}
+        },
+        get: (name) => (name === 'webServer' ? web : services[name]),
+        webServer: web,
+        tools: { register: (definition) => { registered.push(definition); return () => {} } },
+      }
+      if (names.includes('webServer')) { callback(sub); return }
+      callback(sub)
+    },
+  }
+  return { ctx, tools: registered, web }
+}
+
+test('the analysis routes start a job, poll it and refuse unknown ids', async () => {
+  const sessions = [{ id: 'session-route-1', header: { cwd: process.cwd(), createdAt: Date.now(), title: '路由测试' } }]
+  const { ctx, web } = fakeContextWithWeb({
+    sessions: { get: (id) => sessions.find((session) => session.id === id), list: () => sessions },
+  })
+  apply(ctx, {})
+  const headers = { host: '127.0.0.1:3080' }
+
+  const listed = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/sessions', headers)
+  assert.equal(listed.status, 200)
+  assert.ok(Array.isArray(listed.body.sessions))
+  assert.equal(listed.body.sessions.some((row) => row.sessionId === 'session-route-1'), true)
+
+  const started = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/analyze',
+    { ...headers, 'content-type': 'application/json' }, JSON.stringify({ sessionId: 'session-route-1' }))
+  assert.equal(started.status, 200)
+  assert.match(started.body.analysisId, /^[0-9a-f-]{20,}$/)
+
+  const polled = await callRoute(web.routes, 'GET',
+    '/plugins/dsh-session-tidy/analysis?id=' + started.body.analysisId, headers)
+  assert.equal(polled.status, 200)
+  assert.ok(['running', 'done', 'failed'].includes(polled.body.state))
+
+  const missing = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/analysis?id=nope', headers)
+  assert.equal(missing.status, 404)
+
+  const purged = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/purge',
+    { ...headers, 'content-type': 'application/json' },
+    JSON.stringify({ analysisId: 'nope', paths: ['a.txt'], digest: 'd0' }))
+  assert.equal(purged.status, 409)
+  assert.match(purged.body.error, /unknown or has expired/)
+})
+
+test('the session list route defaults to unarchived, serves archived and all, and refuses an unknown mode', async () => {
+  const now = 1_700_000_000_000
+  const sessions = [
+    { id: 'session-route-u1', header: { cwd: 'E:/work', createdAt: now + 5000, title: '未归档一' } },
+    { id: 'session-route-a1', header: { cwd: 'E:/work', createdAt: now + 4000, title: '已归档一' } },
+    { id: 'route-bare-a2', header: { cwd: 'E:/work', createdAt: now + 3000, title: '已归档二（裸 id）' } },
+    { id: 'session-route-u2', header: { cwd: 'E:/work', createdAt: now + 2000, title: '未归档二' } },
+  ]
+  let archiveReads = 0
+  const workspaceRegistry = {
+    get archivedSessionIds() { archiveReads += 1; return ['session-route-a1', 'session-route-bare-a2'] },
+    list: () => [],
+    archiveSession() { throw new Error('the list route must not archive') },
+    unarchiveSession() { throw new Error('the list route must not unarchive') },
+  }
+  const { ctx, web } = fakeContextWithWeb({
+    sessions: { get: (id) => sessions.find((session) => session.id === id), list: () => sessions },
+    workspaceRegistry,
+  })
+  apply(ctx, {})
+  const headers = { host: '127.0.0.1:3080' }
+  const base = '/plugins/dsh-session-tidy/sessions'
+
+  const plain = await callRoute(web.routes, 'GET', base, headers)
+  assert.equal(plain.status, 200)
+  assert.deepEqual(plain.body.sessions.map((row) => row.sessionId), ['session-route-u1', 'session-route-u2'])
+  assert.deepEqual(plain.body.sessions.map((row) => row.archived), [false, false])
+  assert.equal(archiveReads >= 1, true, 'the default list reads the host archive set')
+
+  const empty = await callRoute(web.routes, 'GET', base + '?archive=', headers)
+  assert.deepEqual(empty.body.sessions.map((row) => row.sessionId), ['session-route-u1', 'session-route-u2'], 'an empty archive value falls back to the default')
+
+  const archived = await callRoute(web.routes, 'GET', base + '?archive=archived', headers)
+  assert.equal(archived.status, 200)
+  assert.deepEqual(archived.body.sessions.map((row) => [row.sessionId, row.archived]), [
+    ['session-route-a1', true],
+    ['route-bare-a2', true],
+  ])
+
+  const all = await callRoute(web.routes, 'GET', base + '?archive=all', headers)
+  assert.equal(all.status, 200)
+  assert.deepEqual(all.body.sessions.map((row) => [row.sessionId, row.archived]), [
+    ['session-route-u1', false],
+    ['session-route-a1', true],
+    ['route-bare-a2', true],
+    ['session-route-u2', false],
+  ])
+
+  const invalid = await callRoute(web.routes, 'GET', base + '?archive=everything', headers)
+  assert.equal(invalid.status, 400)
+  assert.match(invalid.body.error, /archive/)
+  assert.equal(Array.isArray(invalid.body.sessions), false, 'an unknown mode returns an error, not a silently complete list')
+})
+
+test('the sessions route caps at 100 after archive filtering and hasMore is true only above 100', async () => {
+  const now = 1_700_000_000_000
+  for (const count of [99, 100, 101]) {
+    const unarchived = Array.from({ length: count }, (_, index) => ({
+      id: 'session-count-u-' + String(index).padStart(3, '0'),
+      header: { cwd: 'E:/work', createdAt: now + index * 1000, title: '未归档计数 ' + index },
+    }))
+    // Archived sessions are newer than every unarchived one: filtering has to
+    // happen before the cap or the counts below would be crowded out.
+    const archived = Array.from({ length: 3 }, (_, index) => ({
+      id: 'session-count-a-' + index,
+      header: { cwd: 'E:/work', createdAt: now + (count + index) * 1000, title: '已归档计数 ' + index },
+    }))
+    const sessions = [...unarchived, ...archived]
+    const workspaceRegistry = {
+      archivedSessionIds: archived.map((session) => session.id),
+      list: () => [],
+      archiveSession() { throw new Error('the list route must not archive') },
+      unarchiveSession() { throw new Error('the list route must not unarchive') },
+    }
+    const { ctx, web } = fakeContextWithWeb({
+      sessions: { get: (id) => sessions.find((session) => session.id === id), list: () => sessions },
+      workspaceRegistry,
+    })
+    apply(ctx, {})
+    const headers = { host: '127.0.0.1:3080' }
+    const base = '/plugins/dsh-session-tidy/sessions'
+
+    const plain = await callRoute(web.routes, 'GET', base, headers)
+    assert.equal(plain.status, 200)
+    assert.equal(plain.body.sessions.length, Math.min(count, 100), 'unarchived rows after filtering and capping at ' + count)
+    assert.equal(plain.body.hasMore, count > 100, 'hasMore is strictly more than 100 at ' + count)
+    assert.equal(plain.body.sessions.every((row) => row.archived === false), true, 'newer archived rows never leak into the default view')
+    assert.equal(plain.body.sessions[0].sessionId, 'session-count-u-' + String(count - 1).padStart(3, '0'))
+    assert.equal(plain.body.sessions.some((row) => row.sessionId === 'session-count-a-0'), false)
+
+    const onlyArchived = await callRoute(web.routes, 'GET', base + '?archive=archived', headers)
+    assert.equal(onlyArchived.status, 200)
+    assert.equal(onlyArchived.body.sessions.length, 3)
+    assert.equal(onlyArchived.body.hasMore, false, 'a short archived view is never capped wording')
+    assert.deepEqual(onlyArchived.body.sessions.map((row) => row.archived), [true, true, true])
+
+    const all = await callRoute(web.routes, 'GET', base + '?archive=all', headers)
+    assert.equal(all.status, 200)
+    assert.equal(all.body.sessions.length, 100)
+    assert.equal(all.body.hasMore, true, 'the combined view exceeds 100 at ' + count)
+    assert.equal(all.body.sessions[0].sessionId, 'session-count-a-2', 'newest overall row first')
+    assert.equal(all.body.sessions.filter((row) => row.archived).length, 3)
+  }
+})
+
+test('the sessions route searches the whole archive scope by title, cwd and sessionId before capping', async () => {
+  const now = 1_700_000_000_000
+  const sessions = Array.from({ length: 120 }, (_, index) => ({
+    id: 'route-q-new-' + index,
+    header: { cwd: 'E:/route/new/' + index, createdAt: now + 10_000 + index, title: '较新不匹配 ' + index },
+  }))
+  sessions.push(
+    { id: 'route-q-title', header: { cwd: 'E:/route/other/logs', createdAt: now + 1000, title: '电脑黑屏提示设置' } },
+    { id: 'route-q-cwd', header: { cwd: 'E:/route/电脑黑屏提示设置/logs', createdAt: now + 2000, title: '旧路径' } },
+    { id: 'route-q-电脑黑屏-id', header: { cwd: 'E:/route/id', createdAt: now + 3000, title: '旧编号' } },
+    { id: 'route-q-archived', header: { cwd: 'E:/route/arch', createdAt: now + 4000, title: '已归档 电脑黑屏' } },
+    { id: 'route-q-archived-other', header: { cwd: 'E:/route/arch-other', createdAt: now + 5000, title: '已归档其他' } },
+    { id: 'route-q-special', header: { cwd: 'E:/route/special', createdAt: now + 6000, title: '进度 100% & a+b #hash' } },
+    { id: 'route-q-decoy', header: { cwd: 'E:/route/decoy', createdAt: now + 7000, title: '进度 100x & aab #hash' } },
+  )
+  const workspaceRegistry = {
+    archivedSessionIds: ['route-q-archived', 'route-q-archived-other'],
+    list: () => [],
+    archiveSession() { throw new Error('the search route must not archive') },
+    unarchiveSession() { throw new Error('the search route must not unarchive') },
+  }
+  const { ctx, web } = fakeContextWithWeb({
+    sessions: { list: () => sessions, get: () => { throw new Error('the search route must not open a session') } },
+    workspaceRegistry,
+    sessionPersistence: {
+      list: async () => { throw new Error('the search route must not list conversations') },
+      stat: async () => { throw new Error('the search route must not read a conversation') },
+    },
+  })
+  apply(ctx, {})
+  const headers = { host: '127.0.0.1:3080' }
+  const base = '/plugins/dsh-session-tidy/sessions'
+  const q = encodeURIComponent('  电脑黑屏  ')
+
+  const plain = await callRoute(web.routes, 'GET', base, headers)
+  assert.equal(plain.status, 200)
+  assert.equal(plain.body.sessions.length, 100)
+  assert.equal(plain.body.hasMore, true)
+  assert.equal(plain.body.total, 125, 'without a query total is the unfiltered archive-scope size')
+  assert.equal(plain.body.sessions[0].sessionId, 'route-q-new-119')
+  assert.equal(plain.body.sessions.some((row) => row.sessionId === 'route-q-title'), false, 'the old match is outside the newest 100 without a query')
+
+  const searched = await callRoute(web.routes, 'GET', base + '?q=' + q, headers)
+  assert.equal(searched.status, 200)
+  assert.deepEqual(searched.body.sessions.map((row) => row.sessionId), ['route-q-电脑黑屏-id', 'route-q-cwd', 'route-q-title'], 'trimmed, case-insensitive matching across id, cwd and title before the cap')
+  assert.deepEqual([searched.body.total, searched.body.hasMore], [3, false])
+  assert.deepEqual(searched.body.sessions.slice(1).map((row) => row.cwd), [
+    'E:/route/电脑黑屏提示设置/logs', 'E:/route/other/logs',
+  ])
+  const parent = await callRoute(web.routes, 'GET', base + '?q=' + encodeURIComponent('/电脑黑屏提示设置/'), headers)
+  assert.deepEqual(parent.body.sessions.map(({ cwd }) => cwd), ['E:/route/电脑黑屏提示设置/logs'])
+  assert.deepEqual(searched.body.sessions.map((row) => row.archived), [false, false, false])
+
+  const archived = await callRoute(web.routes, 'GET', base + '?archive=archived&q=' + q, headers)
+  assert.deepEqual(archived.body.sessions.map((row) => row.sessionId), ['route-q-archived'])
+  assert.deepEqual([archived.body.total, archived.body.hasMore], [1, false])
+  assert.equal(archived.body.sessions[0].archived, true)
+
+  const all = await callRoute(web.routes, 'GET', base + '?archive=all&q=' + q, headers)
+  assert.deepEqual(all.body.sessions.map((row) => row.sessionId), ['route-q-archived', 'route-q-电脑黑屏-id', 'route-q-cwd', 'route-q-title'])
+  assert.deepEqual([all.body.total, all.body.hasMore], [4, false])
+  assert.equal(all.body.sessions.some((row) => row.sessionId === 'route-q-archived-other'), false)
+
+  const special = await callRoute(web.routes, 'GET', base + '?q=' + encodeURIComponent(' 100% & a+b #hash '), headers)
+  assert.equal(special.status, 200)
+  assert.deepEqual(special.body.sessions.map((row) => row.sessionId), ['route-q-special'], 'encoded %, &, + and # stay one literal substring')
+  assert.deepEqual([special.body.total, special.body.hasMore], [1, false])
+  const percent = await callRoute(web.routes, 'GET', base + '?q=' + encodeURIComponent('100%'), headers)
+  assert.deepEqual(percent.body.sessions.map((row) => row.sessionId), ['route-q-special'], '% is not a wildcard')
+
+  const blank = await callRoute(web.routes, 'GET', base + '?q=' + encodeURIComponent('   '), headers)
+  assert.deepEqual(blank.body, plain.body, 'a whitespace-only q is the same unfiltered response as no q')
+  const badArchive = await callRoute(web.routes, 'GET', base + '?archive=everything&q=x', headers)
+  assert.equal(badArchive.status, 400)
+})
+
+test('the sessions route search total and hasMore cover exactly 100 and 101 matches', async () => {
+  const now = 1_700_000_000_000
+  const headers = { host: '127.0.0.1:3080' }
+  for (const count of [100, 101]) {
+    const matches = Array.from({ length: count }, (_, index) => ({
+      id: 'route-search-count-match-' + String(index).padStart(3, '0'),
+      header: { cwd: 'E:/route/match', createdAt: now + 1000 + index, title: '计数组 命中 ' + index },
+    }))
+    const newer = Array.from({ length: 120 }, (_, index) => ({
+      id: 'route-search-count-new-' + index,
+      header: { cwd: 'E:/route/new', createdAt: now + 100_000 + index, title: '较新不匹配 ' + index },
+    }))
+    const { ctx, web } = fakeContextWithWeb({ sessions: { list: () => [...newer, ...matches] } })
+    apply(ctx, {})
+    const response = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/sessions?q=' + encodeURIComponent('计数组'), headers)
+    assert.equal(response.status, 200)
+    assert.equal(response.body.total, count, 'total is the full match count at ' + count)
+    assert.equal(response.body.hasMore, count > 100, 'hasMore is strictly above 100 at ' + count)
+    assert.equal(response.body.sessions.length, 100)
+    assert.equal(response.body.sessions[0].sessionId, 'route-search-count-match-' + String(count - 1).padStart(3, '0'), 'newest match first')
+    assert.equal(response.body.sessions.at(-1).sessionId, 'route-search-count-match-' + String(count - 100).padStart(3, '0'))
+    assert.equal(response.body.sessions.some((row) => row.sessionId === 'route-search-count-match-000'), count === 100, 'a 101st match pushes the oldest match out of the page')
+  }
+})
+test('the detail title route reads the sidebar title by id from host metadata and reports a missing title as null', async () => {
+  const live = { id: 'session-title-route-live', header: { id: 'session-title-route-live' } }
+  const coldHeader = { id: 'session-title-route-cold', version: 4, createdAt: 10, cwd: 'E:/work', isSeeded: false }
+  let listed = 0
+  const { ctx, web } = fakeContextWithWeb({
+    sessions: {
+      get: (id) => (id === live.id ? live : undefined),
+      list: () => { listed += 1; throw new Error('the title route must not list sessions') },
+    },
+    sessionProjections: {
+      getProjections: (session, keys) => (session.id === live.id && keys.join(',') === 'title' ? { values: { title: '实时宿主标题' } } : { values: {} }),
+      getProjectionsFromCache: (header, keys) => (header.id === coldHeader.id && keys.join(',') === 'title' ? { values: { title: '缓存侧边栏标题' } } : undefined),
+    },
+    sessionPersistence: {
+      stat: async (id) => (id === coldHeader.id ? { header: coldHeader, revision: 'r1', eventCount: 5 } : undefined),
+      list: async () => { listed += 1; throw new Error('the title route must not list persisted sessions') },
+    },
+  })
+  apply(ctx, {})
+  const headers = { host: '127.0.0.1:3080' }
+  const route = (id) => '/plugins/dsh-session-tidy/session-title' + (id === undefined ? '' : '?id=' + encodeURIComponent(id))
+
+  const liveRead = await callRoute(web.routes, 'GET', route(live.id), headers)
+  assert.equal(liveRead.status, 200)
+  assert.deepEqual(liveRead.body, { sessionId: live.id, title: '实时宿主标题', source: 'live' })
+
+  const coldRead = await callRoute(web.routes, 'GET', route(coldHeader.id), headers)
+  assert.equal(coldRead.status, 200)
+  assert.deepEqual(coldRead.body, { sessionId: coldHeader.id, title: '缓存侧边栏标题', source: 'cache' })
+
+  const missing = await callRoute(web.routes, 'GET', route('session-title-route-missing'), headers)
+  assert.equal(missing.status, 200)
+  assert.deepEqual(missing.body, { sessionId: 'session-title-route-missing', title: null, source: null })
+
+  const blank = await callRoute(web.routes, 'GET', route('   '), headers)
+  assert.equal(blank.status, 400)
+  assert.match(blank.body.error, /id is required/)
+
+  const foreign = await callRoute(web.routes, 'GET', route(live.id), { host: '127.0.0.1:3080', origin: 'http://evil.example' })
+  assert.equal(foreign.status, 403)
+  assert.equal(listed, 0, 'the title route never reads a session list')
+})
+test('the preferences route stores analysis settings and keeps the trash policy', async () => {
+  const { ctx, web } = fakeContextWithWeb()
+  apply(ctx, {})
+  const headers = { host: '127.0.0.1:3080' }
+  const json = { ...headers, 'content-type': 'application/json' }
+
+  const read = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/preferences', headers)
+  assert.equal(read.status, 200)
+  assert.deepEqual(read.body.preferences, { autoAnalyze: true, modelMode: 'follow', provider: null, model: null, strategy: 'basic' })
+  assert.equal(typeof read.body.file, 'string')
+
+  const written = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/preferences', json,
+    JSON.stringify({ autoAnalyze: false, modelMode: 'fixed', provider: 'p', model: 'm', strategy: 'deep' }))
+  assert.equal(written.status, 200)
+  assert.equal(written.body.saved, true)
+  assert.deepEqual(written.body.preferences, { autoAnalyze: false, modelMode: 'fixed', provider: 'p', model: 'm', strategy: 'deep' })
+
+  // A trash write must not erase the analysis section, and vice versa.
+  const policy = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/retention', json,
+    JSON.stringify({ maxDays: 5, maxBytes: 1024 }))
+  assert.equal(policy.status, 200)
+  const prefsAgain = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/preferences', headers)
+  assert.equal(prefsAgain.body.preferences.modelMode, 'fixed')
+  assert.equal(prefsAgain.body.preferences.provider, 'p')
+  assert.equal(prefsAgain.body.preferences.strategy, 'deep')
+  const retentionAgain = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/retention', headers)
+  assert.deepEqual(retentionAgain.body.policy, { maxDays: 5, maxBytes: 1024 })
+
+  const bad = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/preferences', json,
+    JSON.stringify({ autoAnalyze: 'yes' }))
+  assert.equal(bad.status, 400)
+  assert.match(bad.body.error, /boolean/)
+  const afterBad = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/preferences', headers)
+  assert.deepEqual(afterBad.body.preferences, { autoAnalyze: false, modelMode: 'fixed', provider: 'p', model: 'm', strategy: 'deep' })
+})
+
+test('the reveal-trash route opens only the plugin trash root', async () => {
+  let opened = null
+  const { ctx, web } = fakeContextWithWeb()
+  apply(ctx, { openTrash: async (dir) => { opened = dir } })
+  const headers = { host: '127.0.0.1:3080' }
+
+  const res = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/reveal-trash',
+    { ...headers, 'content-type': 'application/json' }, '{}')
+  assert.equal(res.status, 200)
+  assert.equal(res.body.opened, true)
+  assert.deepEqual(res.body, { opened: true })
+  assert.match(opened, /(\\|\/)trash$/, 'only the plugin-owned trash root can be opened')
+
+  const wrongMethod = await callRoute(web.routes, 'GET', '/plugins/dsh-session-tidy/reveal-trash', headers)
+  assert.equal(wrongMethod.status, 405)
+
+  const failing = fakeContextWithWeb()
+  apply(failing.ctx, { openTrash: async () => { throw new Error('no file manager') } })
+  const failed = await callRoute(failing.web.routes, 'POST', '/plugins/dsh-session-tidy/reveal-trash',
+    { ...headers, 'content-type': 'application/json' }, '{}')
+  assert.equal(failed.status, 500)
+  assert.deepEqual(failed.body, { error: 'operation failed' })
+})
+
+test('the model catalog route mirrors the host directory and degrades without llm', async () => {
+  const live = fakeContextWithWeb({
+    llm: {
+      listProviders: () => [{ id: 'alpha', name: 'Alpha' }],
+      listModels: async () => [{ id: 'm1', name: 'Model One' }],
+    },
+  })
+  apply(live.ctx, {})
+  const headers = { host: '127.0.0.1:3080' }
+  const catalog = await callRoute(live.web.routes, 'GET', '/plugins/dsh-session-tidy/models', headers)
+  assert.equal(catalog.status, 200)
+  assert.equal(catalog.body.available, true)
+  assert.deepEqual(catalog.body.providers, [{ id: 'alpha', name: 'Alpha', models: [{ id: 'm1', name: 'Model One' }] }])
+
+  const absent = fakeContextWithWeb()
+  apply(absent.ctx, {})
+  const degraded = await callRoute(absent.web.routes, 'GET', '/plugins/dsh-session-tidy/models', headers)
+  assert.equal(degraded.status, 200)
+  assert.equal(degraded.body.available, false)
+  assert.match(degraded.body.error, /listProviders/)
+})
+
+function eventContext() {
+  const handlers = {}
+  const warnings = []
+  const ctx = {
+    logger: { warn: (message) => warnings.push(String(message)), info() {} },
+    on(name, fn) { handlers[name] = fn },
+    effect(fn) {
+      const dispose = typeof fn === 'function' ? fn() : undefined
+      return typeof dispose === 'function' ? dispose : () => {}
+    },
+    get() { return undefined },
+    inject() {},
+  }
+  return { ctx, handlers, warnings }
+}
+
+const UNSAFE_TOOL_SESSION_IDS = [
+  '../outside',
+  '..\\outside',
+  'a/b',
+  'a\\b',
+  '/abs',
+  'C:\\x',
+  '.',
+  '..',
+  '',
+  'session-..',
+  'C:x',
+]
+
+test('cleanup_files refuses unsafe session ids before touching baseline paths', async () => {
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const [tool] = tools
+  const root = workspace()
+  for (const sessionId of UNSAFE_TOOL_SESSION_IDS.filter(Boolean)) {
+    await assert.rejects(
+      () => tool.execute({ mode: 'list', sessionId }, { session: { header: { cwd: root, createdAt: Date.now() } } }),
+      /session id/i,
+      'explicit id ' + JSON.stringify(sessionId),
+    )
+  }
+  await assert.rejects(
+    () => tool.execute({ mode: 'list' }, { session: { id: '../outside', header: { cwd: root, createdAt: Date.now() } } }),
+    /session id/i,
+    'the id inherited from the calling session is checked too',
+  )
+  assert.equal(fs.existsSync(path.join(home, 'session-tidy', 'outside.json')), false)
+})
+
+test('session/event ignores unsafe session ids without logging or touching baseline storage', async () => {
+  const saved = process.env.DSH_HOME
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-event-home-'))
+  process.env.DSH_HOME = dir
+  try {
+    const { ctx, handlers, warnings } = eventContext()
+    apply(ctx, {})
+    assert.equal(typeof handlers['session/event'], 'function')
+    const root = workspace()
+    for (const id of UNSAFE_TOOL_SESSION_IDS.filter(Boolean)) {
+      assert.doesNotThrow(() => handlers['session/event']({ id, header: { cwd: root, createdAt: Date.now() } }, { type: 'turn/start' }))
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.deepEqual(warnings, [])
+    assert.equal(fs.existsSync(path.join(dir, 'session-tidy')), false, 'unsafe events never reach baseline storage')
+  } finally {
+    process.env.DSH_HOME = saved
+  }
+})
+
+test('turn start skips corrupt and null baselines before scanning the workspace', async (t) => {
+  const saved = process.env.DSH_HOME
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-event-preserve-'))
+  t.after(() => { process.env.DSH_HOME = saved })
+  const { baselinesDir, baselinePath, readBaseline } = await import('../src/trash.js')
+  fs.mkdirSync(baselinesDir(), { recursive: true })
+  const fixtures = [['corrupt-baseline', '{broken'], ['null-baseline', 'null']]
+  for (const [id, raw] of fixtures) fs.writeFileSync(baselinePath(id), raw)
+
+  const { ctx, handlers, warnings } = eventContext()
+  apply(ctx, {})
+  const root = workspace()
+  const readdir = fs.readdirSync
+  const scans = []
+  t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+    if (dir === root) scans.push(dir)
+    return readdir(dir, ...args)
+  })
+  for (const id of [...fixtures.map(([id]) => id), 'fresh-baseline']) {
+    handlers['session/event']({ id, header: { cwd: root } }, { type: 'turn/start' })
+  }
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(scans, [root])
+  for (const [id, raw] of fixtures) assert.equal(fs.readFileSync(baselinePath(id), 'utf8'), raw)
+  assert.equal(readBaseline('fresh-baseline').files['kept.md'][0], 'deliverable'.length)
+  assert.deepEqual(warnings, [])
+})
+
+test('a baseline write failure is reported and does not escape the host event handler', async () => {
+  const saved = process.env.DSH_HOME
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-event-warn-'))
+  process.env.DSH_HOME = dir
+  try {
+    fs.mkdirSync(path.join(dir, 'session-tidy'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'session-tidy', 'baselines'), 'not a directory')
+    const { ctx, handlers, warnings } = eventContext()
+    apply(ctx, {})
+    const root = workspace()
+    handlers['session/event']({ id: 'session-write-fails-1', header: { cwd: root, createdAt: Date.now() } }, { type: 'turn/start' })
+    const deadline = Date.now() + 2000
+    while (warnings.length === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.ok(warnings.length > 0, 'the host warning path is used')
+    assert.match(warnings[0], /baseline for session-write-fails-1 failed/)
+    assert.equal(warnings[0].includes(dir), false, 'baseline warning must not expose absolute paths')
+  } finally {
+    process.env.DSH_HOME = saved
+  }
+})
+
+test('the analyze route answers 400 for unsafe session ids', async () => {
+  const { ctx, web } = fakeContextWithWeb({ sessions: { get: () => undefined, list: () => [] } })
+  apply(ctx, {})
+  const headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+  for (const sessionId of UNSAFE_TOOL_SESSION_IDS) {
+    const res = await callRoute(web.routes, 'POST', '/plugins/dsh-session-tidy/analyze', headers, JSON.stringify({ sessionId }))
+    assert.equal(res.status, 400, 'rejects ' + JSON.stringify(sessionId))
+    assert.match(String(res.body.error), /sessionId/)
+  }
+})
+
+test('baseline file paths are built in exactly one place', () => {
+  const hits = []
+  for (const name of fs.readdirSync('src').filter((file) => file.endsWith('.js'))) {
+    const text = fs.readFileSync(path.join('src', name), 'utf8')
+    for (const [index, line] of text.split(/\r?\n/).entries()) {
+      if (!/baselinesDir\s*\(/.test(line)) continue
+      if (/export\s+function\s+baselinesDir\s*\(/.test(line)) continue
+      hits.push(name + ':' + (index + 1) + ': ' + line.trim())
+    }
+  }
+  assert.equal(hits.length, 1, 'one shared baseline path builder, found:\n' + hits.join('\n'))
+  assert.match(hits[0], /^trash\.js:/)
+  const index = fs.readFileSync(path.join('src', 'index.js'), 'utf8')
+  const analyze = fs.readFileSync(path.join('src', 'analyze.js'), 'utf8')
+  assert.match(index, /\bhasBaseline\s*\(/)
+  assert.match(index, /\bwriteBaseline\s*\(/)
+  assert.match(analyze, /\breadBaseline\s*\(/)
+  assert.match(analyze, /\bhasBaseline\s*\(/)
+  for (const [name, text] of [['index.js', index], ['analyze.js', analyze]]) {
+    assert.doesNotMatch(text, /baselinesDir\s*\(/, name + ' must go through the shared baseline helpers')
+  }
+})
+
+test('startup inspects only the current plugin directory', async (t) => {
+  const previousHome = process.env.DSH_HOME
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-startup-isolation-'))
+  process.env.DSH_HOME = home
+  t.after(() => { process.env.DSH_HOME = previousHome })
+  const { pluginHome } = await import('../src/trash.js')
+  const sibling = path.join(home, 'previous-data')
+  fs.mkdirSync(path.join(sibling, 'trash'), { recursive: true })
+  const config = path.join(sibling, 'config.json')
+  fs.writeFileSync(config, '{"trash":{"maxDays":10,"maxBytes":4096}}')
+  const lstat = fs.lstatSync
+  const inspected = []
+  t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    if (typeof file === 'string' && path.dirname(file) === home && file !== pluginHome()) inspected.push(file)
+    return lstat(file, ...args)
+  })
+
+  const { ctx } = fakeContextWithWeb()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  apply(ctx, {})
+  t.mock.timers.tick(3000)
+
+  assert.deepEqual(inspected, [])
+  assert.deepEqual(fs.readdirSync(sibling).sort(), ['config.json', 'trash'])
+  assert.equal(fs.readFileSync(config, 'utf8'), '{"trash":{"maxDays":10,"maxBytes":4096}}')
+  assert.deepEqual(fs.readdirSync(path.join(sibling, 'trash')), [])
+  assert.equal(fs.existsSync(pluginHome()), false)
+})
+
+test('3C: cleanup_files handles EXDEV purge and restore and reports pending zero-restore accurately', async (t) => {
+  const saved = process.env.DSH_HOME
+  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-tool-exdev-'))
+  t.after(() => { process.env.DSH_HOME = saved })
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const [tool] = tools
+  const root = workspace()
+  const file = path.join(root, 'exdev.log')
+  fs.writeFileSync(file, 'cross-device tool payload')
+  const exec = { session: { id: 'tool-exdev', header: { cwd: root, createdAt: Date.now() - 60_000 } } }
+  const rename = fs.renameSync
+  const unlink = fs.unlinkSync
+  const exdev = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.basename(from) === 'exdev.log' && path.basename(to) !== 'manifest.json') {
+      throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' })
+    }
+    return rename(from, to)
+  })
+
+  const purged = await tool.execute({ mode: 'purge', paths: ['exdev.log'] }, exec)
+  assert.match(purged, /moved into trash: 1/)
+  assert.equal(fs.existsSync(file), false)
+
+  // Auto-rename conflict across EXDEV restore.
+  fs.writeFileSync(file, 'already here')
+  const restored = await tool.execute({ mode: 'restore', paths: ['exdev.log'] }, exec)
+  assert.match(restored, /restored: 1/)
+  assert.match(restored, /exdev \(restored 1\)\.log/)
+  assert.equal(fs.readFileSync(file, 'utf8'), 'already here')
+  assert.equal(fs.readFileSync(path.join(root, 'exdev (restored 1).log'), 'utf8'), 'cross-device tool payload')
+
+  // Zero-restored pending: unlink fails after EXDEV copy receipt during restore.
+  await tool.execute({ mode: 'purge', paths: ['exdev.log'] }, exec)
+  const blockUnlink = t.mock.method(fs, 'unlinkSync', (target) => {
+    if (target.includes(path.sep + 'files' + path.sep) && path.basename(target) === 'exdev.log') {
+      throw Object.assign(new Error('locked'), { code: 'EPERM' })
+    }
+    return unlink(target)
+  })
+  const pendingRestore = await tool.execute({ mode: 'restore', paths: ['exdev.log'] }, exec)
+  assert.match(pendingRestore, /restore: transfer awaiting verification/)
+  assert.doesNotMatch(pendingRestore, /^restored:/m)
+  assert.doesNotMatch(pendingRestore, /moved back \(trash manifest awaiting verification\): 0/)
+  blockUnlink.mock.restore()
+  exdev.mock.restore()
+})
+
+test('P2-3: connection.requestRejection primary path, missing Host, reveal-trash content-type, and non-object JSON', async () => {
+  const seen = []
+  let reply = 401
+  const { ctx, web } = fakeContextWithWeb({
+    connection: {
+      requestRejection(req) {
+        seen.push(req.url)
+        if (reply === 'throw') throw new Error('boom')
+        return reply
+      },
+    },
+  })
+  apply(ctx, { openTrash: async () => {} })
+  const headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+  const base = '/plugins/dsh-session-tidy'
+
+  reply = 401
+  const r401 = await callRoute(web.routes, 'GET', base + '/retention', headers)
+  assert.equal(r401.status, 401)
+  assert.equal(r401.body.text, 'unauthorized')
+
+  reply = 403
+  const r403 = await callRoute(web.routes, 'GET', base + '/retention', headers)
+  assert.equal(r403.status, 403)
+  assert.equal(r403.body.text, 'forbidden')
+
+  reply = undefined
+  const ok = await callRoute(web.routes, 'GET', base + '/retention', headers)
+  assert.equal(ok.status, 200)
+
+  reply = 'throw'
+  const noHost = await callRoute(web.routes, 'GET', base + '/retention', {})
+  assert.equal(noHost.status, 403)
+  const crossSite = await callRoute(web.routes, 'GET', base + '/retention', { host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site' })
+  assert.equal(crossSite.status, 403)
+  assert.ok(seen.length >= 5)
+
+  reply = undefined
+  const wrongType = await callRoute(web.routes, 'POST', base + '/reveal-trash', { host: '127.0.0.1:3080' }, '{}')
+  assert.equal(wrongType.status, 415)
+  for (const raw of ['null', '[]', '"str"', '123']) {
+    const badBody = await callRoute(web.routes, 'POST', base + '/analyze', headers, raw)
+    assert.equal(badBody.status, 400, raw)
+  }
+})
+
+test('4A: cold no-baseline session present only in session_projcache works in both POST /analyze and cleanup_files list', async () => {
+  const root = workspace()
+  const sessionId = 'cold-projcache-4a'
+  const createdAt = Date.now() - 120_000
+  fs.writeFileSync(path.join(root, 'cold-artifact.log'), 'hello-cold')
+  const { ctx, web, tools } = fakeContextWithWeb({
+    storageDomain: {
+      get: (domain) => domain === 'session_projcache'
+        ? {
+            table: (tableName) => tableName === 'sessions'
+              ? { get: (id) => id === sessionId ? { identity: { cwd: root, createdAt }, rows: { title: { val: 'Cold Session' } } } : undefined }
+              : undefined,
+          }
+        : undefined,
+    },
+  })
+  apply(ctx, {})
+  const headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+  const base = '/plugins/dsh-session-tidy'
+
+  const started = await callRoute(web.routes, 'POST', base + '/analyze', headers, JSON.stringify({ sessionId }))
+  assert.equal(started.status, 200)
+  let polled = null
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    polled = await callRoute(web.routes, 'GET', base + '/analysis?id=' + started.body.analysisId, headers)
+    if (polled.body.state === 'done' || polled.body.state === 'failed') break
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(polled.body.state, 'done')
+  assert.equal(polled.body.result.root, path.resolve(root))
+  assert.equal(polled.body.result.approximate, true)
+  assert.ok(polled.body.result.entries.some((entry) => entry.path === 'cold-artifact.log' && entry.approx === true))
+
+  const [tool] = tools
+  const listing = await tool.execute({ mode: 'list', sessionId }, {})
+  assert.match(listing, /baseline captured: never/)
+  assert.match(listing, /cold-artifact\.log/)
+})
