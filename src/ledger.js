@@ -110,7 +110,7 @@ export function resolveInside(root, relative) {
  * Links are neither recorded nor followed; the walk is bounded by entry count
  * and by wall-clock budget so a huge workspace cannot stall the session.
  */
-export async function captureBaseline(root, { maxEntries = 200_000, budgetMs = 20_000 } = {}) {
+export async function captureBaseline(root, { maxEntries = 200_000, budgetMs = 20_000, identities } = {}) {
   const startedAt = Date.now()
   const realRoot = realOrNull(path.resolve(root)) ?? path.resolve(root)
   const visited = new Set([process.platform === 'win32' ? realRoot.toLowerCase() : realRoot])
@@ -151,8 +151,19 @@ export async function captureBaseline(root, { maxEntries = 200_000, budgetMs = 2
       }
       if (!entry.isFile() || ignoredEntry(entry.name, false)) continue
       try {
-        const stat = fs.statSync(path.join(root, child))
-        files[normalizeKey(child)] = [stat.size, Math.round(stat.mtimeMs)]
+        const key = normalizeKey(child)
+        const stat = fs.lstatSync(path.join(root, child), { bigint: Boolean(identities) })
+        if (!stat.isFile()) continue
+        // Convert seconds and the fractional second separately, as Node does
+        // for number Stats, before rounding to the baseline's milliseconds.
+        let mtimeMs = stat.mtimeMs
+        if (identities) {
+          const nsPerSecond = 1_000_000_000n
+          const nanos = (stat.mtimeNs % nsPerSecond + nsPerSecond) % nsPerSecond
+          mtimeMs = Number((stat.mtimeNs - nanos) / nsPerSecond) * 1000 + Number(nanos) / 1e6
+        }
+        files[key] = [Number(stat.size), Math.round(mtimeMs)]
+        identities?.set(key, fingerprint(stat))
         count += 1
       } catch {
         /* a path that vanished mid-walk is simply not in the snapshot */
@@ -174,6 +185,12 @@ export async function captureBaseline(root, { maxEntries = 200_000, budgetMs = 2
     truncated,
     files,
   }
+}
+
+/** Shared metadata fingerprint from one BigInt stat. */
+export function fingerprint(stat) {
+  return Object.fromEntries(['dev', 'ino', 'birthtimeNs', 'size', 'mtimeNs', 'ctimeNs', 'mode', 'uid', 'gid']
+    .map((key) => [key, String(stat[key])]))
 }
 
 /**

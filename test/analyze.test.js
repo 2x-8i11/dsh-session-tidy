@@ -334,7 +334,328 @@ async function settleJob(analyzer, analysisId) {
   return job
 }
 
-test('A02-1/A02-2: only moved entries leave the listing; refused and failed entries keep reasons and the fresh digest allows a retry', async () => {
+test('analysis expires at 30 minutes after completion independently at every entry point', async (t) => {
+  const root = workspace()
+  const sessionId = 'expiry-boundary'
+  await seedBaseline(sessionId, root)
+  const relative = '_tmp/run/expiry.log'
+  fs.writeFileSync(path.join(root, relative), 'expires')
+  const session = { id: sessionId, header: { cwd: root, createdAt: Date.now() - 60_000 } }
+  const analyzer = createAnalyzer(fakeCtx({ sessions: [session] }))
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const jobs = []
+  for (let index = 0; index < 3; index += 1) {
+    const { analysisId } = analyzer.start({ sessionId })
+    now += 60_000
+    const job = await settleJob(analyzer, analysisId)
+    assert.ok(job.finishedAt > job.startedAt)
+    assert.equal(job.finishedAt, now)
+    jobs.push(job)
+  }
+  const selection = (job) => ({ analysisId: job.analysisId, paths: [relative], digest: job.result.digest })
+  const ttl = 30 * 60_000
+  for (const [index, job] of jobs.entries()) {
+    now = job.finishedAt + ttl - 1
+    assert.equal(analyzer.get(job.analysisId).state, 'done')
+    assert.deepEqual(analyzer.cancel(job.analysisId), { cancelled: false, reason: 'analysis already settled' })
+    assert.throws(() => analyzer.purge({ ...selection(job), paths: [] }), { status: 400 })
+    now += 1
+    if (index === 0) assert.equal(analyzer.get(job.analysisId), null)
+    if (index === 1) assert.deepEqual(analyzer.cancel(job.analysisId), { cancelled: false, reason: 'no such analysis' })
+    if (index === 2) assert.throws(() => analyzer.purge(selection(job)), { status: 409 })
+    assert.equal(analyzer.get(job.analysisId), null)
+  }
+  assert.equal(fs.readFileSync(path.join(root, relative), 'utf8'), 'expires')
+})
+
+test('a replacement during trash journal publication rejects the selected batch before any move', async (t) => {
+  const root = workspace()
+  const sessionId = 'replace-during-plan'
+  await seedBaseline(sessionId, root)
+  const paths = ['_tmp/run/first.log', '_tmp/run/second.log']
+  const second = path.join(root, paths[1])
+  for (const relative of paths) fs.writeFileSync(path.join(root, relative), 'old')
+  const analyzer = createAnalyzer(fakeCtx({
+    sessions: [{ id: sessionId, header: { cwd: root, createdAt: Date.now() - 60_000 } }],
+  }))
+  const { analysisId } = analyzer.start({ sessionId })
+  const { result: { digest } } = await settleJob(analyzer, analysisId)
+  const link = fs.linkSync
+  let replaced = false
+  t.mock.method(fs, 'linkSync', (from, to) => {
+    const result = link(from, to)
+    if (!replaced && path.basename(to) === 'operation.json') {
+      fs.renameSync(second, second + '.old')
+      fs.writeFileSync(second, 'new')
+      replaced = true
+    }
+    return result
+  })
+  assert.throws(() => analyzer.purge({ analysisId, paths, digest }), { status: 409 })
+  assert.equal(replaced, true)
+  assert.equal(fs.readFileSync(path.join(root, paths[0]), 'utf8'), 'old')
+  assert.equal(fs.readFileSync(second, 'utf8'), 'new')
+  assert.equal(analyzer.get(analysisId).result.digest, digest)
+  assert.deepEqual(analyzer.purge({ analysisId, paths: paths.slice(0, 1), digest }).moved, [{ path: paths[0], size: 3 }])
+})
+
+async function confirmedFiles(t, names = ['first.log', 'second.log']) {
+  const root = workspace()
+  const sessionId = 'confirmed-transfer'
+  const currentHome = process.env.DSH_HOME
+  const isolatedHome = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-confirmed-'))
+  process.env.DSH_HOME = isolatedHome
+  t.after(() => { process.env.DSH_HOME = currentHome })
+  await seedBaseline(sessionId, root)
+  const files = names.map((name) => path.join(root, name))
+  for (const file of files) fs.writeFileSync(file, 'old')
+  const analyzer = createAnalyzer(fakeCtx({
+    sessions: [{ id: sessionId, header: { cwd: root, createdAt: Date.now() - 60_000 } }],
+  }))
+  const { analysisId } = analyzer.start({ sessionId })
+  const { result: { digest, entries } } = await settleJob(analyzer, analysisId)
+  return { root, files, digest, entries, purge: () => analyzer.purge({ analysisId, paths: names, digest }) }
+}
+
+test('the first transfer recheck rejects a replacement made during the batch recheck', async (t) => {
+  const { files: [first, second], purge } = await confirmedFiles(t)
+  let journal
+  const link = fs.linkSync
+  t.mock.method(fs, 'linkSync', (from, to) => {
+    link(from, to)
+    if (path.basename(to) === 'operation.json') journal = to
+  })
+  let replaced = false
+  const stat = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (journal && !replaced && file === second && options?.bigint) {
+      fs.renameSync(first, first + '.old')
+      fs.writeFileSync(first, 'new')
+      replaced = true
+    }
+    return stat(file, options)
+  })
+  assert.throws(purge, { status: 409 })
+  assert.equal(replaced, true)
+  assert.equal(fs.existsSync(journal), false)
+  assert.equal(fs.readFileSync(first, 'utf8'), 'new')
+  assert.equal(fs.readFileSync(second, 'utf8'), 'old')
+})
+
+test('replacing the second file while reserving the first rejects the whole three-file batch with no residue', async (t) => {
+  const { files: [first, second, third], purge } = await confirmedFiles(t, ['first.log', 'second.log', 'third.log'])
+  let trashDir
+  const link = fs.linkSync
+  t.mock.method(fs, 'linkSync', (from, to) => {
+    link(from, to)
+    if (path.basename(to) === 'operation.json') trashDir = path.dirname(path.dirname(to))
+  })
+  let replaced = false
+  const open = fs.openSync
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    const fd = open(file, ...args)
+    if (trashDir && !replaced && args[0] === 'wx' && typeof file === 'string' && file.endsWith(path.sep + 'first.log')) {
+      fs.renameSync(second, second + '.old')
+      fs.writeFileSync(second, 'new')
+      replaced = true
+    }
+    return fd
+  })
+  assert.throws(purge, { status: 409 })
+  assert.equal(replaced, true)
+  assert.deepEqual(fs.readdirSync(trashDir), [])
+  assert.equal(fs.readFileSync(first, 'utf8'), 'old')
+  assert.equal(fs.readFileSync(second, 'utf8'), 'new')
+  assert.equal(fs.readFileSync(third, 'utf8'), 'old')
+})
+
+test('replacing the first file while checking the third rejects the whole three-file batch before any move', async (t) => {
+  const { files: [first, second, third], purge } = await confirmedFiles(t, ['first.log', 'second.log', 'third.log'])
+  let journal
+  const link = fs.linkSync
+  t.mock.method(fs, 'linkSync', (from, to) => {
+    link(from, to)
+    if (path.basename(to) === 'operation.json') journal = to
+  })
+  let replaced = false
+  const stat = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (journal && !replaced && file === third && options?.bigint) {
+      fs.renameSync(first, first + '.old')
+      fs.writeFileSync(first, 'new')
+      replaced = true
+    }
+    return stat(file, options)
+  })
+  assert.throws(purge, { status: 409 })
+  assert.equal(replaced, true)
+  assert.equal(fs.existsSync(journal), false)
+  assert.equal(fs.readFileSync(first, 'utf8'), 'new')
+  assert.equal(fs.readFileSync(second, 'utf8'), 'old')
+  assert.equal(fs.readFileSync(third, 'utf8'), 'old')
+})
+
+test('replacing the second file during the final three-file check stops before the third and preserves receipts', async (t) => {
+  const { files: [first, second, third], entries, purge } = await confirmedFiles(t, ['first.log', 'second.log', 'third.log'])
+  let journal
+  const link = fs.linkSync
+  t.mock.method(fs, 'linkSync', (from, to) => {
+    link(from, to)
+    if (path.basename(to) === 'operation.json') journal = to
+  })
+  let replaced = false
+  const stat = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (journal && !replaced && file === third && options?.bigint) {
+      fs.renameSync(second, second + '.old')
+      fs.writeFileSync(second, 'new')
+      replaced = true
+    }
+    return stat(file, options)
+  })
+  assert.deepEqual(purge(), {
+    pending: true,
+    manifest: null,
+    moved: [{ path: 'first.log', size: 3 }],
+    refused: [],
+    failed: [
+      { path: 'second.log', error: 'the file list changed since this analysis; run it again' },
+      { path: 'third.log', error: 'the file list changed since this analysis; run it again' },
+    ],
+    digest: digestOfEntries(entries.filter(({ path }) => path !== 'first.log')),
+  })
+  assert.equal(replaced, true)
+  assert.equal(fs.existsSync(first), false)
+  assert.equal(fs.readFileSync(second, 'utf8'), 'new')
+  assert.equal(fs.readFileSync(third, 'utf8'), 'old')
+  assert.equal(fs.existsSync(journal), true)
+})
+
+test('preflight fails closed when a selected identity cannot be read', async (t) => {
+  const { files: [first, second], purge } = await confirmedFiles(t)
+  const stat = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (file, options) => {
+    if (file === second && options?.bigint) throw Object.assign(new Error('denied'), { code: 'EACCES' })
+    return stat(file, options)
+  })
+  assert.throws(purge, { status: 409 })
+  assert.equal(fs.readFileSync(first, 'utf8'), 'old')
+})
+
+test('a rename of a replacement keeps the journal and earlier receipts, then stops', async (t) => {
+  const { files: [first, second, third], entries, purge } = await confirmedFiles(t, ['first.log', 'second.log', 'third.log'])
+  const rename = fs.renameSync
+  let target
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === second) {
+      rename(second, second + '.old')
+      fs.writeFileSync(second, 'new')
+      target = to
+    }
+    return rename(from, to)
+  })
+  assert.deepEqual(purge(), {
+    pending: true,
+    manifest: null,
+    moved: [{ path: 'first.log', size: 3 }],
+    refused: [],
+    failed: [
+      { path: 'second.log', error: 'trash manifest update is awaiting verification' },
+      { path: 'third.log', error: 'trash manifest update is awaiting verification' },
+    ],
+    digest: digestOfEntries(entries.filter(({ path }) => path !== 'first.log')),
+  })
+  assert.equal(fs.existsSync(first), false)
+  assert.equal(fs.readFileSync(target, 'utf8'), 'new')
+  assert.equal(fs.readFileSync(third, 'utf8'), 'old')
+  assert.equal(fs.existsSync(path.join(path.dirname(target), '..', 'operation.json')), true)
+})
+
+test('EXDEV source replacement after the copy keeps both files and stops the batch', async (t) => {
+  const { files: [first, second], digest, purge } = await confirmedFiles(t)
+  const rename = fs.renameSync
+  let target
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from !== first) return rename(from, to)
+    target = to
+    throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' })
+  })
+  const open = fs.openSync
+  t.mock.method(fs, 'openSync', (file, ...args) => {
+    if (typeof file === 'string' && path.basename(file).startsWith('.copies-') && args[0] === 'wx') {
+      rename(first, first + '.old')
+      fs.writeFileSync(first, 'new')
+    }
+    return open(file, ...args)
+  })
+  assert.deepEqual(purge(), {
+    pending: true,
+    manifest: null,
+    moved: [],
+    refused: [],
+    failed: [
+      { path: 'first.log', error: 'trash manifest update is awaiting verification' },
+      { path: 'second.log', error: 'trash manifest update is awaiting verification' },
+    ],
+    digest,
+  })
+  assert.equal(fs.readFileSync(first, 'utf8'), 'new')
+  assert.equal(fs.readFileSync(target, 'utf8'), 'old')
+  assert.equal(fs.readFileSync(second, 'utf8'), 'old')
+  assert.equal(fs.existsSync(path.join(path.dirname(target), '..', 'operation.json')), true)
+})
+
+test('a POSIX name with a literal backslash is refused without blocking a valid file', { skip: process.platform === 'win32' }, async (t) => {
+  const forbidden = 'literal\\name.log'
+  const { files: [first, second], purge } = await confirmedFiles(t, ['first.log', forbidden])
+  const receipt = purge()
+  assert.deepEqual(receipt.moved, [{ path: 'first.log', size: 3 }])
+  assert.deepEqual(receipt.refused.map(({ path }) => path), [forbidden])
+  assert.equal(fs.existsSync(first), false)
+  assert.equal(fs.readFileSync(second, 'utf8'), 'old')
+})
+
+test('the panel records identity during the metadata scan before model review', async (t) => {
+  const root = workspace()
+  const sessionId = 'replace-during-analysis'
+  await seedBaseline(sessionId, root)
+  const relative = 'ambiguous.txt'
+  const file = path.join(root, relative)
+  fs.writeFileSync(file, 'private fixture contents')
+  const open = fs.openSync
+  let contentOpens = 0
+  const reads = t.mock.method(fs, 'openSync', (target, ...args) => {
+    if (target === file) contentOpens += 1
+    return open(target, ...args)
+  })
+  let modelInput
+  const session = { id: sessionId, header: { cwd: root, createdAt: Date.now() - 60_000 } }
+  const ctx = fakeCtx({ sessions: [session] })
+  const get = ctx.get.bind(ctx)
+  ctx.get = (name) => name === 'llm' ? {
+    prepareCall: async () => ({
+      stream: async function* ({ messages }) {
+        modelInput = JSON.stringify(messages)
+        reads.mock.restore()
+        fs.renameSync(file, file + '.old')
+        fs.writeFileSync(file, 'new')
+        yield { type: 'text-delta', text: '{"items":[{"id":"i1","verdict":"keep"}]}' }
+      },
+    }),
+  } : get(name)
+  const analyzer = createAnalyzer(ctx)
+  const { analysisId } = analyzer.start({ sessionId })
+  const { result } = await settleJob(analyzer, analysisId)
+  assert.equal(contentOpens, 0)
+  assert.equal(result.entries[0].by, 'model')
+  assert.match(modelInput, /ambiguous\.txt/)
+  assert.doesNotMatch(modelInput, /private fixture contents|birthtimeNs|ctimeNs|mtimeNs/)
+  assert.throws(() => analyzer.purge({ analysisId, paths: [relative], digest: result.digest }), { status: 409 })
+  assert.equal(fs.readFileSync(file, 'utf8'), 'new')
+})
+
+test('A02-1/A02-2: only moved entries leave the listing and the fresh digest allows retry after IO failure', async (t) => {
   const root = workspace()
   const sessionId = 'session-analyze-purge-mixed'
   const startedAt = Date.now() - 11 * 60_000
@@ -353,8 +674,7 @@ test('A02-1/A02-2: only moved entries leave the listing; refused and failed entr
   fs.writeFileSync(baselineFile, JSON.stringify(baseline))
 
   fs.writeFileSync(path.join(root, '_tmp', 'run', 'ok.log'), 'okay')
-  fs.writeFileSync(path.join(root, '_tmp', 'run', 'dir.log'), 'becomes a directory')
-  fs.writeFileSync(path.join(root, '_tmp', 'run', 'gone.log'), 'will disappear')
+  fs.writeFileSync(path.join(root, '_tmp', 'run', 'busy.log'), 'temporarily busy')
 
   const analyzer = createAnalyzer(fakeCtx({ sessions: [session], answer: null }))
   const { analysisId } = analyzer.start({ sessionId })
@@ -364,18 +684,20 @@ test('A02-1/A02-2: only moved entries leave the listing; refused and failed entr
   assert.ok(earlyEntry, 'the late-baseline window contributes an approximate entry')
   assert.equal(earlyEntry.approx, true)
   assert.equal(initial.approximate, true)
-  assert.equal(initial.entries.length, 4)
+  assert.equal(initial.entries.length, 3)
   const initialDigest = initial.digest
 
-  // Change the disk behind the still-valid listing: one path turns into a
-  // directory (policy refusal), one disappears (IO failure).
-  fs.rmSync(path.join(root, '_tmp', 'run', 'dir.log'))
-  fs.mkdirSync(path.join(root, '_tmp', 'run', 'dir.log'))
-  fs.rmSync(path.join(root, '_tmp', 'run', 'gone.log'))
+  const rename = fs.renameSync
+  const fail = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === path.join(root, '_tmp', 'run', 'busy.log')) {
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    }
+    return rename(from, to)
+  })
 
   const done = analyzer.purge({
     analysisId,
-    paths: ['_tmp/run/ok.log', '_tmp/run/dir.log', '_tmp/run/gone.log', '_tmp/run/early.log'],
+    paths: ['_tmp/run/ok.log', '_tmp/run/busy.log', '_tmp/run/early.log'],
     digest: initialDigest,
   })
 
@@ -383,41 +705,34 @@ test('A02-1/A02-2: only moved entries leave the listing; refused and failed entr
   assert.equal(done.manifest.files, 2)
   assert.equal(done.manifest.bytes, done.moved.reduce((sum, file) => sum + file.size, 0))
   assert.deepEqual(done.moved.map((file) => file.path).sort(), ['_tmp/run/early.log', '_tmp/run/ok.log'])
-  assert.equal(done.refused.length, 1)
-  assert.equal(done.refused[0].path, '_tmp/run/dir.log')
-  assert.ok(done.refused[0].error, 'the refusal carries a reason')
-  assert.equal(done.failed.length, 1)
-  assert.equal(done.failed[0].path, '_tmp/run/gone.log')
-  assert.match(done.failed[0].error, /no longer exists/, 'a missing file is an explicit per-item failure')
+  assert.deepEqual(done.refused, [])
+  assert.deepEqual(done.failed, [{ path: '_tmp/run/busy.log', error: 'file busy' }])
 
   const after = analyzer.get(analysisId).result
-  assert.deepEqual(after.entries.map((entry) => entry.path).sort(), ['_tmp/run/dir.log', '_tmp/run/gone.log'], 'unmoved entries stay in the result')
-  const refusedEntry = after.entries.find((entry) => entry.path === '_tmp/run/dir.log')
-  assert.equal(refusedEntry.verdict, 'purge', 'the original verdict of an unmoved entry is preserved')
+  assert.deepEqual(after.entries.map((entry) => entry.path), ['_tmp/run/busy.log'], 'unmoved entries stay in the result')
+  assert.equal(after.entries[0].verdict, 'purge', 'the original verdict of an unmoved entry is preserved')
   assert.equal(done.digest, after.digest, 'the reply digest matches the stored result digest')
   assert.equal(after.digest, digestOfEntries(after.entries), 'the digest covers exactly the remaining entries')
   assert.deepEqual(after.counts, countsOf(after.entries))
-  assert.deepEqual(after.counts, { purge: 2, keep: 0, unsure: 0 })
+  assert.deepEqual(after.counts, { purge: 1, keep: 0, unsure: 0 })
   assert.equal(after.approximate, false, 'no approximate entries remain, so the approximate flag follows the remaining entries')
   assert.equal(after.approximate, after.entries.some((entry) => entry.approx === true))
 
-  // The failed path is still in the listing; once it exists again, the latest
-  // digest accepts a retry that removes only it.
-  fs.writeFileSync(path.join(root, '_tmp', 'run', 'gone.log'), 'will disappear')
-  const retried = analyzer.purge({ analysisId, paths: ['_tmp/run/gone.log'], digest: done.digest })
+  fail.mock.restore()
+  const retried = analyzer.purge({ analysisId, paths: ['_tmp/run/busy.log'], digest: done.digest })
   assert.equal(retried.manifest.files, 1)
-  assert.deepEqual(retried.moved.map((file) => file.path), ['_tmp/run/gone.log'])
+  assert.deepEqual(retried.moved.map((file) => file.path), ['_tmp/run/busy.log'])
   assert.deepEqual(retried.refused, [])
   assert.deepEqual(retried.failed, [])
   const final = analyzer.get(analysisId).result
-  assert.deepEqual(final.entries.map((entry) => entry.path), ['_tmp/run/dir.log'])
+  assert.deepEqual(final.entries, [])
   assert.equal(final.digest, retried.digest)
   assert.equal(final.digest, digestOfEntries(final.entries))
   assert.deepEqual(final.counts, countsOf(final.entries))
-  assert.deepEqual(final.counts, { purge: 1, keep: 0, unsure: 0 })
+  assert.deepEqual(final.counts, { purge: 0, keep: 0, unsure: 0 })
 })
 
-test('A02-2: a purge that moves nothing returns a null manifest with every refusal and failure visible', async () => {
+test('A02-2: a purge that moves nothing returns a null manifest with every IO failure visible', async (t) => {
   const root = workspace()
   const sessionId = 'session-analyze-purge-none'
   const session = { id: sessionId, header: { cwd: root, createdAt: Date.now() - 60_000 } }
@@ -431,9 +746,12 @@ test('A02-2: a purge that moves nothing returns a null manifest with every refus
   const before = job.result
   assert.deepEqual(before.entries.map((entry) => entry.path).sort(), ['_tmp/run/late-dir.log', '_tmp/run/late-gone.log'])
 
-  fs.rmSync(path.join(root, '_tmp', 'run', 'late-dir.log'))
-  fs.mkdirSync(path.join(root, '_tmp', 'run', 'late-dir.log'))
-  fs.rmSync(path.join(root, '_tmp', 'run', 'late-gone.log'))
+  const rename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === path.join(root, '_tmp', 'run', 'late-dir.log')) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    if (from === path.join(root, '_tmp', 'run', 'late-gone.log')) throw Object.assign(new Error('permission'), { code: 'EACCES' })
+    return rename(from, to)
+  })
 
   const done = analyzer.purge({
     analysisId,
@@ -442,12 +760,11 @@ test('A02-2: a purge that moves nothing returns a null manifest with every refus
   })
   assert.equal(done.manifest, null, 'nothing moved means no fake success manifest')
   assert.deepEqual(done.moved, [])
-  assert.equal(done.refused.length, 1)
-  assert.equal(done.refused[0].path, '_tmp/run/late-dir.log')
-  assert.equal(done.failed.length, 1)
-  assert.equal(done.failed[0].path, '_tmp/run/late-gone.log')
-  assert.match(done.failed[0].error, /no longer exists/)
-  assert.ok(done.refused[0].error.length > 0 && done.failed[0].error.length > 0)
+  assert.deepEqual(done.refused, [])
+  assert.deepEqual(done.failed, [
+    { path: '_tmp/run/late-dir.log', error: 'file busy' },
+    { path: '_tmp/run/late-gone.log', error: 'permission denied' },
+  ])
   assert.equal(done.digest, before.digest)
 
   const after = analyzer.get(analysisId).result

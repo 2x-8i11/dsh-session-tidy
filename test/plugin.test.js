@@ -462,7 +462,7 @@ test('A02-4: cleanup_files deduplicates exact and win32 case/separator variants 
   assert.equal(fs.readFileSync(path.join(root, real), 'utf8'), 'scratch')
 })
 
-test('A02-1/A02-2: POST /purge validates the digest, reports per-item outcomes and leaves sweep to its scheduled triggers', async (t) => {
+test('A02-1/A02-2: POST /purge rejects stale selections, reports partial IO outcomes and leaves sweep scheduled', async (t) => {
   const { attempts, moveToTrash } = await blockExpiredBatch(t)
   moveToTrash({ root: workspace(), sessionId: 'newer', paths: ['kept.md'] })
   const root = workspace()
@@ -476,6 +476,16 @@ test('A02-1/A02-2: POST /purge validates the digest, reports per-item outcomes a
   fs.writeFileSync(path.join(root, '_tmp', 'run', 'ok.log'), 'okay')
   fs.writeFileSync(path.join(root, '_tmp', 'run', 'dir.log'), 'x')
   fs.writeFileSync(path.join(root, '_tmp', 'run', 'gone.log'), 'x')
+  fs.writeFileSync(path.join(root, '_tmp', 'run', 'busy.log'), 'busy')
+  const linkedParent = path.join(root, 'linked-parent')
+  const actualParent = path.join(root, 'actual-parent')
+  fs.mkdirSync(linkedParent)
+  fs.writeFileSync(path.join(linkedParent, 'link.log'), 'through a link')
+  const replaced = path.join(root, '_tmp', 'run', 'replaced.log')
+  const mtime = new Date(Math.floor(Date.now() / 1000) * 1000)
+  fs.writeFileSync(replaced, 'old')
+  fs.utimesSync(replaced, mtime, mtime)
+  const original = fs.statSync(replaced, { bigint: true })
   fs.writeFileSync(path.join(root, ' name.log'), 'leading space')
   fs.writeFileSync(path.join(root, 'name.log'), 'ordinary')
   if (process.platform !== 'win32') {
@@ -500,10 +510,20 @@ test('A02-1/A02-2: POST /purge validates the digest, reports per-item outcomes a
     assert.ok(listed.includes(relative), relative + ' is in the listing')
   }
   const digest = polled.body.result.digest
+  assert.doesNotMatch(JSON.stringify(polled.body), /"(?:dev|ino|birthtimeNs|mtimeNs|ctimeNs|confirmation)"/)
 
   fs.rmSync(path.join(root, '_tmp', 'run', 'dir.log'))
   fs.mkdirSync(path.join(root, '_tmp', 'run', 'dir.log'))
   fs.rmSync(path.join(root, '_tmp', 'run', 'gone.log'))
+  fs.renameSync(linkedParent, actualParent)
+  fs.symlinkSync(actualParent, linkedParent, process.platform === 'win32' ? 'junction' : 'dir')
+  fs.renameSync(replaced, replaced + '.old')
+  fs.writeFileSync(replaced, 'new')
+  fs.utimesSync(replaced, mtime, mtime)
+  const replacement = fs.statSync(replaced, { bigint: true })
+  assert.equal(replacement.size, original.size)
+  assert.equal(replacement.mtimeNs, original.mtimeNs)
+  assert.notEqual(replacement.ino, original.ino)
 
   const privatePath = path.join(root, 'private-token.log')
   const unlisted = await callRoute(web.routes, 'POST', base + '/purge', headers,
@@ -532,17 +552,28 @@ test('A02-1/A02-2: POST /purge validates the digest, reports per-item outcomes a
   assert.match(stale.body.error, /changed since this analysis/)
   assert.equal(fs.existsSync(path.join(root, '_tmp', 'run', 'ok.log')), true, 'the stale request moves nothing')
 
-  const purged = await requestPurge(['_tmp/run/ok.log', '_tmp/run/dir.log', '_tmp/run/gone.log', '_tmp/run/ok.log'])
+  for (const relative of ['_tmp/run/dir.log', '_tmp/run/gone.log', '_tmp/run/replaced.log', 'linked-parent/link.log']) {
+    const changed = await requestPurge(['_tmp/run/ok.log', relative])
+    assert.equal(changed.status, 409)
+    assert.deepEqual(changed.body, { error: 'the file list changed since this analysis; run it again' })
+    assert.equal(fs.readFileSync(path.join(root, '_tmp', 'run', 'ok.log'), 'utf8'), 'okay')
+    assert.equal(fs.readFileSync(replaced, 'utf8'), 'new')
+    assert.equal(fs.readFileSync(path.join(actualParent, 'link.log'), 'utf8'), 'through a link')
+  }
+  const rename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (from === path.join(root, '_tmp', 'run', 'busy.log')) {
+      throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    }
+    return rename(from, to)
+  })
+  const purged = await requestPurge(['_tmp/run/ok.log', '_tmp/run/busy.log', '_tmp/run/ok.log'])
   assert.equal(purged.status, 200, 'a valid digest is not turned into a generic 500 when only some items move')
   assert.equal(purged.body.manifest.files, 1)
   assert.ok(purged.body.manifest.id)
   assert.deepEqual(purged.body.moved.map((file) => file.path), ['_tmp/run/ok.log'])
-  assert.equal(purged.body.refused.length, 1)
-  assert.equal(purged.body.refused[0].path, '_tmp/run/dir.log')
-  assert.ok(purged.body.refused[0].error)
-  assert.equal(purged.body.failed.length, 1)
-  assert.equal(purged.body.failed[0].path, '_tmp/run/gone.log')
-  assert.match(purged.body.failed[0].error, /no longer exists/)
+  assert.deepEqual(purged.body.refused, [])
+  assert.deepEqual(purged.body.failed, [{ path: '_tmp/run/busy.log', error: 'file busy' }])
   assert.equal(typeof purged.body.digest, 'string')
   assert.notEqual(purged.body.digest, digest)
   const saved = await callRoute(web.routes, 'POST', base + '/retention', headers, JSON.stringify({ maxDays: 1, maxBytes: 1 }))
@@ -564,6 +595,17 @@ test('A02-1/A02-2: POST /purge validates the digest, reports per-item outcomes a
     assert.equal(fs.readFileSync(path.join(root, 'name.log'), 'utf8'), 'ordinary')
   }
   assert.equal(fs.readFileSync(path.join(root, ' name.log'), 'utf8'), 'leading space')
+  const clock = t.mock.method(Date, 'now', () => polled.body.finishedAt + 30 * 60_000)
+  try {
+    const expired = await requestPurge(['_tmp/run/busy.log'], purged.body.digest)
+    assert.equal(expired.status, 409)
+    assert.match(expired.body.error, /unknown or has expired/)
+    const missing = await callRoute(web.routes, 'GET', base + '/analysis?id=' + started.body.analysisId, headers)
+    assert.equal(missing.status, 404)
+    assert.equal(fs.readFileSync(path.join(root, '_tmp/run/busy.log'), 'utf8'), 'busy')
+  } finally {
+    clock.mock.restore()
+  }
 })
 
 /** Invoke one registered route with a fake request/response pair. */

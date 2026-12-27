@@ -25,6 +25,25 @@ test('the walk records files and skips dependency and VCS directories', async ()
   assert.equal(snapshot.truncated, false)
 })
 
+test('identity scans and ordinary scans round near-half-millisecond mtime identically', async (t) => {
+  const root = tempWorkspace()
+  const file = path.join(root, 'root.md')
+  const lstat = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', (target, options) => {
+    const stat = lstat(target, options)
+    if (target !== file) return stat
+    if (options?.bigint) stat.mtimeNs = 1_798_416_000_000_499_850n
+    else stat.mtimeMs = 1_798_416_000_000 + 0.49985
+    return stat
+  })
+  const baseline = await captureBaseline(root)
+  const identities = new Map()
+  const scan = await captureBaseline(root, { identities })
+  assert.deepEqual(diffSnapshots(baseline, scan).modified, [])
+  assert.equal(scan.files['root.md'][1], 1_798_416_000_000)
+  assert.equal(identities.get('root.md').mtimeNs, '1798416000000499850')
+})
+
 test('the diff reports what appeared, what changed, and what vanished', async () => {
   const root = tempWorkspace()
   const before = await captureBaseline(root)

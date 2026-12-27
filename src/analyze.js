@@ -299,11 +299,12 @@ function requireSafeSessionId(sessionId) {
 }
 
 /** The files this session touched, with their rule verdict, before any model call. */
-export async function collectCandidates(ctx, { sessionId, maxEntries = 200_000, budgetMs = 20_000 }) {
+export async function collectCandidates(ctx, { sessionId, maxEntries = 200_000, budgetMs = 20_000, confirmation }) {
   requireSafeSessionId(sessionId)
   const { baseline, root, startedAt } = await resolveSessionMetadata(ctx, sessionId)
   if (root === null) throw new Error('this session has no known working directory')
-  const current = await captureBaseline(root, { maxEntries, budgetMs })
+  const identities = confirmation ? new Map() : undefined
+  const current = await captureBaseline(root, { maxEntries, budgetMs, identities })
 
   let rows = []
   let approximate = false
@@ -328,6 +329,7 @@ export async function collectCandidates(ctx, { sessionId, maxEntries = 200_000, 
   const visible = rows.slice(0, MAX_ENTRIES)
   const rules = readRules(root)
   const entries = visible.map((file, index) => {
+    confirmation?.set(file.path, identities.get(file.path))
     const verdict = classifyByRule(file.path, file.size, rules)
     return {
       id: 'i' + (index + 1),
@@ -727,8 +729,8 @@ function digestOf(entries) {
  * One analysis, from candidate set to a result the panel can render.
  * Exported for tests; production goes through createAnalyzer().
  */
-export async function runAnalysis(ctx, { sessionId, note = '', strategy = 'basic', signal, onProgress = () => {}, onModelStage = () => {}, maxEntries, budgetMs, modelTimeoutMs, modelGraceMs }) {
-  const collected = await collectCandidates(ctx, { sessionId, maxEntries, budgetMs })
+export async function runAnalysis(ctx, { sessionId, note = '', strategy = 'basic', signal, onProgress = () => {}, onModelStage = () => {}, maxEntries, budgetMs, modelTimeoutMs, modelGraceMs, confirmation }) {
+  const collected = await collectCandidates(ctx, { sessionId, maxEntries, budgetMs, confirmation })
   const entries = collected.entries
   const ambiguous = entries.filter((entry) => entry.verdict === 'unsure')
   onProgress({ phase: 'rules', done: entries.length, total: entries.length, ambiguous: ambiguous.length })
@@ -881,11 +883,21 @@ export function createAnalyzer(ctx, options = {}) {
   // that stops answering, or an aborted call all settle here.
   const jobTimeoutMs = options.jobTimeoutMs || 5 * 60 * 1000
 
+  const expired = (job, now) => job.state !== 'running' && now - job.finishedAt >= maxAgeMs
   const prune = () => {
     const now = Date.now()
     for (const [id, job] of jobs) {
-      if (job.state !== 'running' && now - job.finishedAt > maxAgeMs) jobs.delete(id)
+      if (expired(job, now)) jobs.delete(id)
     }
+  }
+  const findJob = (analysisId) => {
+    const id = String(analysisId || '')
+    const job = jobs.get(id)
+    if (job && expired(job, Date.now())) {
+      jobs.delete(id)
+      return undefined
+    }
+    return job
   }
 
   return {
@@ -898,6 +910,7 @@ export function createAnalyzer(ctx, options = {}) {
       const chosenStrategy = strategy === 'basic' || strategy === 'deep' ? strategy : configuredStrategy
       const id = randomUUID()
       const controller = new AbortController()
+      const confirmation = new Map()
       const job = { id, sessionId, state: 'running', startedAt: Date.now(), finishedAt: 0, progress: { phase: 'collecting' }, result: null, error: null, controller }
       jobs.set(id, job)
       const watchdog = setTimeout(() => {
@@ -917,6 +930,7 @@ export function createAnalyzer(ctx, options = {}) {
         signal: controller.signal,
         modelTimeoutMs,
         modelGraceMs,
+        confirmation,
         onProgress: (progress) => {
           job.progress = progress
           if (progress && progress.phase === 'model' && !job.modelStartedAt) job.modelStartedAt = Date.now()
@@ -932,6 +946,7 @@ export function createAnalyzer(ctx, options = {}) {
         // A settled job (cancelled, or killed by the watchdog) keeps its verdict.
         if (job.state !== 'running') return
         job.result = result
+        job.confirmation = confirmation
         job.state = 'done'
         job.finishedAt = Date.now()
       }).catch((error) => {
@@ -944,7 +959,7 @@ export function createAnalyzer(ctx, options = {}) {
       return { analysisId: id }
     },
     get(analysisId) {
-      const job = jobs.get(String(analysisId || ''))
+      const job = findJob(analysisId)
       if (!job) return null
       return {
         analysisId: job.id,
@@ -961,7 +976,7 @@ export function createAnalyzer(ctx, options = {}) {
       }
     },
     cancel(analysisId) {
-      const job = jobs.get(String(analysisId || ''))
+      const job = findJob(analysisId)
       if (!job) return { cancelled: false, reason: 'no such analysis' }
       if (job.state !== 'running') return { cancelled: false, reason: 'analysis already settled' }
       // Settle at once rather than waiting for the model stream to notice the
@@ -974,7 +989,7 @@ export function createAnalyzer(ctx, options = {}) {
     },
     /** Move the confirmed subset into the trash, refusing anything the analysis did not list. */
     purge({ analysisId, paths, digest } = {}) {
-      const job = jobs.get(String(analysisId || ''))
+      const job = findJob(analysisId)
       if (!job) throw Object.assign(new Error('this analysis is unknown or has expired; run it again'), { status: 409 })
       if (job.state !== 'done' || !job.result) throw Object.assign(new Error('this analysis is not finished yet'), { status: 409 })
       if (typeof digest !== 'string' || digest !== job.result.digest) {
@@ -999,12 +1014,14 @@ export function createAnalyzer(ctx, options = {}) {
       }
       const outcome = moveToTrash({
         root: job.result.root, sessionId: job.sessionId, paths: requested, note: 'panel analysis', logger: ctx.logger,
+        confirmation: job.confirmation,
       })
       // Only entries that actually moved leave the listing. Refused (policy)
       // and failed (IO) items keep their verdict, position and selection so the
       // caller can retry them once the cause is dealt with.
       const moved = Array.isArray(outcome.moved) ? outcome.moved : []
       const movedPaths = new Set(moved.map((file) => file.path))
+      for (const relative of movedPaths) job.confirmation.delete(relative)
       const remaining = job.result.entries.filter((entry) => !movedPaths.has(entry.path))
       const digestAfter = digestOf(remaining)
       const counts = { purge: 0, keep: 0, unsure: 0 }

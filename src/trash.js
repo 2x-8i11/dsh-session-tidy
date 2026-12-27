@@ -8,7 +8,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { samePath, withinRoot } from './ledger.js'
+import { fingerprint, samePath, withinRoot } from './ledger.js'
 import { diagnostic } from './diagnostics.js'
 
 export function dshHome() {
@@ -179,11 +179,11 @@ function directory(dir, create = false, boundary = dir, ancestor = false, allowM
   return stat
 }
 
-function regularFile(file, boundary) {
+function regularFile(file, boundary, bigint = false) {
   directory(path.dirname(file), false, boundary)
-  const stat = fs.lstatSync(file)
+  const stat = fs.lstatSync(file, { bigint })
   checkRealPath(file, stat, false, true)
-  if (!stat.isFile() || stat.nlink !== 1) throw unsafePath('not a regular file')
+  if (!stat.isFile() || stat.nlink !== (bigint ? 1n : 1)) throw unsafePath('not a regular file')
   return stat
 }
 
@@ -984,11 +984,6 @@ function isPrewrite(name) {
   return name.startsWith(PREWRITE) && name.endsWith('.tmp') && UUID.test(name.slice(PREWRITE.length, -4))
 }
 
-function fingerprint(stat) {
-  return Object.fromEntries(['dev', 'ino', 'birthtimeNs', 'size', 'mtimeNs', 'ctimeNs', 'mode', 'uid', 'gid']
-    .map((key) => [key, String(stat[key])]))
-}
-
 function dirIdentity(dir) {
   const before = directory(dir)
   const stat = fs.lstatSync(dir, { bigint: true })
@@ -1003,16 +998,20 @@ function matchesIdentity(actual, expected, renamed = false) {
   return Object.keys(actual).every((key) => (renamed && key === 'ctimeNs') || actual[key] === expected[key])
 }
 
-function fileIdentity(file, boundary = undefined) {
+function fileIdentity(file, boundary = undefined, expected) {
   return readRegularFile(file, (fd) => {
-    const before = fingerprint(fs.fstatSync(fd, { bigint: true }))
+    const stat = fs.fstatSync(fd, { bigint: true })
+    const before = fingerprint(stat)
+    if (expected && (stat.nlink !== 1n || !matchesIdentity(before, expected))) throw staleConfirmation()
     const digest = crypto.createHash('sha256')
     const buffer = Buffer.allocUnsafe(64 * 1024)
     let count
     while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) !== 0) {
       digest.update(buffer.subarray(0, count))
     }
-    if (!matchesIdentity(fingerprint(fs.fstatSync(fd, { bigint: true })), before)) throw new Error('file changed')
+    if (!matchesIdentity(fingerprint(fs.fstatSync(fd, { bigint: true })), before)) {
+      throw expected ? staleConfirmation() : new Error('file changed')
+    }
     return { ...before, hash: digest.digest('hex') }
   }, 'r', boundary)
 }
@@ -1624,8 +1623,9 @@ function mayPrecedeUnknown(batch, dir) {
   return !Number.isFinite(created) || Date.parse(batch.manifest.createdAt) <= created
 }
 
-function copyFileVerified(source, target, sourceStat, expectedIdentity, { sourceBoundary, targetBoundary, privateTarget }) {
-  if (!sameFile(sourceStat, regularFile(source, sourceBoundary))) throw new Error('source changed')
+function copyFileVerified(source, target, sourceStat, expectedIdentity, { sourceBoundary, targetBoundary, privateTarget, onTransferStarted }) {
+  if (onTransferStarted) verifySourceIdentity(source, sourceBoundary, expectedIdentity)
+  else if (!sameFile(sourceStat, regularFile(source, sourceBoundary))) throw new Error('source changed')
   directory(path.dirname(target), false, targetBoundary)
   let srcFd = -1
   let dstFd = -1
@@ -1633,14 +1633,20 @@ function copyFileVerified(source, target, sourceStat, expectedIdentity, { source
   let lastKnownDstStat = null
   let failed = false
   try {
-    srcFd = fs.openSync(source, 'r')
+    try {
+      srcFd = fs.openSync(source, 'r')
+    } catch (error) {
+      if (onTransferStarted && isStaleSource(error)) throw staleConfirmation()
+      throw error
+    }
     if (!sameFile(sourceStat, fs.fstatSync(srcFd))
         || !matchesIdentity(fingerprint(fs.fstatSync(srcFd, { bigint: true })), expectedIdentity)) {
-      throw new Error('source changed')
+      throw onTransferStarted ? staleConfirmation() : new Error('source changed')
     }
     const finalMode = sourceStat.mode & 0o777
     const writableMode = finalMode | 0o200
     dstFd = fs.openSync(target, 'wx+', writableMode)
+    onTransferStarted?.()
     dstCreatedStat = fs.fstatSync(dstFd)
     lastKnownDstStat = dstCreatedStat
     const buffer = Buffer.allocUnsafe(COPY_BUFFER_SIZE)
@@ -1739,7 +1745,7 @@ function copyFileVerified(source, target, sourceStat, expectedIdentity, { source
   }
 }
 
-function moveFile(source, target, sourceStat, expectedIdentity, { sourceBoundary, targetBoundary, privateTarget, onCopied } = {}) {
+function moveFile(source, target, sourceStat, expectedIdentity, { sourceBoundary, targetBoundary, privateTarget, onCopied, onTransferStarted, verifyBeforeFirstTransfer } = {}) {
   directory(path.dirname(target), false, targetBoundary)
   const fd = fs.openSync(target, 'wx')
   let reservation
@@ -1749,9 +1755,12 @@ function moveFile(source, target, sourceStat, expectedIdentity, { sourceBoundary
     fs.closeSync(fd)
   }
   try {
-    if (!sameFile(sourceStat, regularFile(source, sourceBoundary)) || !sameFile(reservation, regularFile(target, targetBoundary))) {
+    if (!sameFile(reservation, regularFile(target, targetBoundary))) {
       throw new Error('source or destination changed')
     }
+    if (verifyBeforeFirstTransfer) verifyBeforeFirstTransfer()
+    else if (onTransferStarted) verifySourceIdentity(source, sourceBoundary, expectedIdentity)
+    else if (!sameFile(sourceStat, regularFile(source, sourceBoundary))) throw new Error('source or destination changed')
     fs.renameSync(source, target)
   } catch (error) {
     removeFileIfUnchanged(target, reservation, targetBoundary)
@@ -1762,16 +1771,38 @@ function moveFile(source, target, sourceStat, expectedIdentity, { sourceBoundary
     let copied
     try {
       copied = copyFileVerified(source, target, sourceStat, expectedIdentity, {
-        sourceBoundary, targetBoundary, privateTarget,
+        sourceBoundary, targetBoundary, privateTarget, onTransferStarted,
       })
     } catch (copyError) {
+      if (copyError.status === 409) throw copyError
       throw new Error(diagnostic(copyError, 'cross-device copy failed'))
     }
     onCopied(copied.value)
-    if (!sameFile(sourceStat, regularFile(source, sourceBoundary)) || !sameFile(copied.stat, regularFile(target, targetBoundary))) {
+    if (onTransferStarted) {
+      verifyTransferred(() => {
+        verifySourceIdentity(target, targetBoundary, copied.value)
+        verifySourceIdentity(source, sourceBoundary, expectedIdentity)
+      })
+    } else if (!sameFile(copied.stat, regularFile(target, targetBoundary)) || !sameFile(sourceStat, regularFile(source, sourceBoundary))) {
       throw new Error('source or destination changed during copy')
     }
     fs.unlinkSync(source)
+    return
+  }
+  if (onTransferStarted) {
+    onTransferStarted()
+    verifyTransferred(() => {
+      const { value } = fileIdentity(target, targetBoundary)
+      if (!matchesIdentity(value, expectedIdentity, true)) throw new Error(PENDING)
+    })
+  }
+}
+
+function verifyTransferred(check) {
+  try {
+    check()
+  } catch {
+    throw Object.assign(new Error(PENDING), { code: 'TRANSFER_UNCERTAIN' })
   }
 }
 
@@ -1799,12 +1830,16 @@ function settleOperation(batch, state, logger, expectedTransferred = null) {
   return false
 }
 
-function runTransfer(batch, state, plan, onMoved, failed, logger, verifyGuard) {
+function runTransfer(batch, state, plan, onMoved, failed, logger, verifyGuard, confirmationContext = null) {
   const op = state.operation
+  const confirmed = Boolean(confirmationContext)
   const expectedTransferred = new Set()
-  for (const { item, stat } of plan) {
+  let started = false
+  const onTransferStarted = confirmed ? () => { started = true } : undefined
+  for (const [index, { item, stat }] of plan.entries()) {
     try {
       verifyGuard?.(BUSY)
+      if (confirmed && started) verifySourceIdentity(path.resolve(op.base.root, item.path), op.base.root, item.identity)
       const filesDir = verifyOperationDirectories(batch, op)
       const [source, target] = endpoints(filesDir, op, item)
       const sourceBoundary = op.kind === 'purge' ? op.base.root : filesDir
@@ -1812,37 +1847,113 @@ function runTransfer(batch, state, plan, onMoved, failed, logger, verifyGuard) {
       const journal = operationPath(batch)
       if (!sameFile(state.stat, regularFile(journal, batch.dir))) throw new Error(PENDING)
       if (state.copyLogBroken) throw new Error(PENDING)
-      const { stat: currentSource, value } = readRegularFile(source, (fd) => fingerprint(fs.fstatSync(fd, { bigint: true })), 'r', sourceBoundary)
-      if (!sameFile(stat, currentSource) || !matchesIdentity(value, item.identity)) throw new Error('source changed')
+      if (!confirmed) {
+        const { stat: currentSource, value } = readRegularFile(source, (fd) => fingerprint(fs.fstatSync(fd, { bigint: true })), 'r', sourceBoundary)
+        if (!sameFile(stat, currentSource) || !matchesIdentity(value, item.identity)) throw new Error('source changed')
+      }
       if (op.kind === 'restore') {
         checkBatch(batch)
         directory(path.dirname(target), true, op.base.root)
       }
+      const verifyBeforeFirstTransfer = confirmed && !started
+        ? () => {
+          verifyConfirmation(op.base.root, confirmationContext.paths, confirmationContext.confirmation, item.path)
+          verifySourceIdentity(source, sourceBoundary, item.identity)
+        }
+        : undefined
       moveFile(source, target, stat, item.identity, {
         sourceBoundary,
         targetBoundary,
         privateTarget: op.kind === 'purge',
+        onTransferStarted,
+        verifyBeforeFirstTransfer,
         onCopied: (copyIdentity) => appendCopyReceipt(batch, state, item, copyIdentity),
       })
       expectedTransferred.add(item.path)
       onMoved(item, target)
     } catch (error) {
+      if (confirmed && error.status === 409) {
+        if (!started) {
+          abortUnstartedPurge(batch, state, verifyGuard, logger)
+          throw error
+        }
+        const reason = ioErrorReason(error)
+        for (const { item: remaining } of plan.slice(index)) {
+          failed.push({ path: remaining.path, error: reason })
+        }
+        break
+      }
       failed.push({ path: item.path, error: ioErrorReason(error) })
+      if (error.code === 'TRANSFER_UNCERTAIN') {
+        for (const { item: unattempted } of plan.slice(index + 1)) {
+          failed.push({ path: unattempted.path, error: PENDING })
+        }
+        reportRecovery(1, logger)
+        return false
+      }
     }
   }
   return settleOperation(batch, state, logger, expectedTransferred)
 }
 
-export function moveToTrash({ root, sessionId, paths, note = null, logger }) {
+function staleConfirmation() {
+  return Object.assign(new Error('the file list changed since this analysis; run it again'), { status: 409 })
+}
+
+function isStaleSource(error) {
+  return error.status === 409 || ['ENOENT', 'ENOTDIR', 'ELOOP', 'UNSAFE_PATH'].includes(error.code)
+    || error.message.startsWith('file changed:')
+}
+
+function verifySourceIdentity(file, boundary, expected) {
+  try {
+    const stat = regularFile(file, boundary, true)
+    if (expected && matchesIdentity(fingerprint(stat), expected)) return
+  } catch {
+    // Confirmation requires affirmative evidence, including when stat fails.
+  }
+  throw staleConfirmation()
+}
+
+function verifyConfirmation(root, paths, confirmation, skipRelative = null) {
+  const skipKey = skipRelative === null ? null : relativeKey(skipRelative)
+  for (const relative of paths) {
+    const key = relativeKey(relative)
+    if (key === null || (skipKey !== null && key === skipKey)) continue
+    try {
+      verifySourceIdentity(workspacePath(root, relative), root, confirmation.get(relative))
+    } catch {
+      throw staleConfirmation()
+    }
+  }
+}
+
+function abortUnstartedPurge(batch, state, verifyGuard, logger) {
+  // The guard still excludes other plugin transfers, and this journal has no moves.
+  try {
+    verifyGuard?.(BUSY)
+    if (!sameEntry(batch.stat, directory(batch.dir))) throw new Error(PENDING)
+    const journal = operationPath(batch)
+    const latest = readMetadata(journal, batch.dir)
+    if (!sameFile(latest.stat, state.stat) || latest.raw !== state.raw) throw new Error(PENDING)
+    fs.unlinkSync(journal)
+    syncDirectory(batch.dir)
+    discardEmptyUnstartedBatch(batch.dir, trashRoot())
+  } catch {
+    reportRecovery(1, logger)
+  }
+}
+
+export function moveToTrash({ root, sessionId, paths, note = null, logger, confirmation }) {
   if (note !== null && typeof note !== 'string') throw new TypeError('note must be a string or null')
   const wanted = dedupePaths(paths)
-  return withTrashGuard(true, (verifyGuard) => moveIntoBatch(path.resolve(root), String(sessionId), wanted, note, logger, verifyGuard),
+  return withTrashGuard(true, (verifyGuard) => moveIntoBatch(path.resolve(root), String(sessionId), wanted, note, logger, verifyGuard, confirmation),
     (_blocked, error) => ({
       manifest: null, moved: [], refused: [], failed: wanted.map((file) => ({ path: file, error: error ? ioErrorReason(error) : BUSY })),
     }))
 }
 
-function moveIntoBatch(root, sessionId, paths, note, logger, verifyGuard) {
+function moveIntoBatch(root, sessionId, paths, note, logger, verifyGuard, confirmation) {
   try {
     verifyGuard?.(BUSY)
   } catch (error) {
@@ -1850,6 +1961,7 @@ function moveIntoBatch(root, sessionId, paths, note, logger, verifyGuard) {
       manifest: null, moved: [], refused: [], failed: paths.map((file) => ({ path: file, error: ioErrorReason(error) })),
     }
   }
+  if (confirmation) verifyConfirmation(root, paths, confirmation)
   const conflicts = pendingConflicts()
   const batch = reserveBatch()
   const dir = path.join(batch.dir, 'files')
@@ -1867,13 +1979,24 @@ function moveIntoBatch(root, sessionId, paths, note, logger, verifyGuard) {
       if (seen.has(key)) continue
       seen.add(key)
       if (conflicts(root, relative)) throw new Error(PENDING)
-      const { stat, value: identity } = fileIdentity(absolute, root)
+      let source
+      try {
+        source = fileIdentity(absolute, root, confirmation?.get(relative))
+      } catch (error) {
+        if (confirmation && isStaleSource(error)) throw staleConfirmation()
+        throw error
+      }
+      const { stat, value: identity } = source
       if (!validSize(stat.size) || !validSize(bytes + stat.size)) throw new Error('batch size exceeds safe integer range')
       const portable = relative.replaceAll('\\', '/')
       directory(path.dirname(path.resolve(dir, portable)), true, dir)
       plan.push({ stat, item: { path: portable, target: portable, identity } })
       bytes += stat.size
     } catch (error) {
+      if (confirmation && error.status === 409) {
+        discardEmptyUnstartedBatch(batch.dir, trashRoot())
+        throw error
+      }
       const result = error.code === 'UNSAFE_PATH' ? refused : failed
       result.push({ path: relative, error: ioErrorReason(error) })
     }
@@ -1898,7 +2021,7 @@ function moveIntoBatch(root, sessionId, paths, note, logger, verifyGuard) {
     if (state) {
       pending = !runTransfer(batch, state, plan, (item) => {
         moved.push({ path: item.path, size: Number(item.identity.size) })
-      }, failed, logger, verifyGuard)
+      }, failed, logger, verifyGuard, confirmation ? { paths, confirmation } : null)
       for (const { path: relative } of moved) pruneEmptyParents(root, relative)
     }
   }
