@@ -1,5 +1,11 @@
 # <img src="./icon.svg" width="24" height="24" alt=""> 会话清扫 · Session tidy
 
+[![CI](https://github.com/2x-8i11/dsh-session-tidy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/2x-8i11/dsh-session-tidy/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey)](https://github.com/2x-8i11/dsh-session-tidy/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/node-%5E24.22.3%20%7C%7C%20%3E%3D26.13.1-339933)](https://github.com/2x-8i11/dsh-session-tidy/blob/main/package.json)
+[![License: MIT](https://img.shields.io/github/license/2x-8i11/dsh-session-tidy)](https://github.com/2x-8i11/dsh-session-tidy/blob/main/LICENSE)
+[![Release](https://img.shields.io/github/v/release/2x-8i11/dsh-session-tidy)](https://github.com/2x-8i11/dsh-session-tidy/releases)
+
 会话清扫是 DeepSeek Harness（DSH）插件。会话结束后，可以用它找出工作区里新增或改动的文件，整理临时脚本、日志和中间产物。
 
 兼容 DSH `>=0.4.0-rc.1 <0.5.0`，Node.js 版本要求跟随兼容的 DSH 官方版本。安装说明见[开发文档](https://github.com/2x-8i11/dsh-session-tidy/blob/main/docs/DEVELOPMENT.md#8-安装)。
