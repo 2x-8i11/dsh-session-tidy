@@ -8,7 +8,15 @@
 
 会话清扫是 DeepSeek Harness（DSH）插件。它可以结合工作区规则与LLM智能分析，找出工作区里新增或改动的文件，整理临时脚本、日志和中间产物。
 
-兼容 DSH `>=0.4.0-rc.1 <0.5.0`，Node.js 版本要求跟随兼容的 DSH 官方版本。安装说明见[开发文档](https://github.com/2x-8i11/dsh-session-tidy/blob/main/docs/DEVELOPMENT.md#8-安装)。
+兼容 DSH `>=0.4.0-rc.1 <0.5.0`，Node.js 版本要求跟随兼容的 DSH 官方版本。
+
+快速安装（安装前请先完全退出 DSH 桌面应用）：
+
+```sh
+dsh plugin --profile desktop add @2x-8i11/dsh-session-tidy
+```
+
+源码安装、其他 profile 及详细说明见[开发文档](https://github.com/2x-8i11/dsh-session-tidy/blob/main/docs/DEVELOPMENT.md#8-安装)。
 
 *以下截图使用模拟的 DSH 深色主题和演示数据。*
 
