@@ -4012,3 +4012,116 @@ test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
     assert.equal(fs.existsSync(batch.dir), false)
   })
 })
+
+test.describe('D2d restoreTrashBatch safety regressions', () => {
+  let root
+  const batchId = 'selected'
+  test.beforeEach(() => {
+    freshHome()
+    root = workspace()
+  })
+
+  function attempt(paths) {
+    try {
+      return { receipt: restoreTrashBatch({ root, batchId, paths }) }
+    } catch (error) {
+      if (error.status === undefined) throw error
+      return { status: error.status, message: error.message }
+    }
+  }
+
+  function assertIntact(batch, manifest) {
+    assert.deepEqual(fs.readdirSync(trashRootOf()), [batchId])
+    assert.deepEqual(fs.readdirSync(batch.dir).sort(), ['files', 'manifest.json'])
+    assert.deepEqual(fs.readFileSync(batch.manifest), manifest)
+    assert.equal(fs.readFileSync(path.join(batch.files, 'a.log'), 'utf8'), 'abc')
+    assert.equal(fs.existsSync(path.join(root, 'a.log')), false)
+  }
+
+  test('D2-T41 a write after reservation must survive same-volume publication', (t) => {
+    const batch = storedBatch(root, batchId)
+    const destination = path.join(root, 'a.log')
+    const source = path.join(batch.files, 'a.log')
+    let raced = false
+    // Interleave at publication, after the last userspace check. Also cover
+    // exclusive link publication if it replaces the reservation + rename.
+    for (const method of ['renameSync', 'linkSync']) {
+      const publish = fs[method]
+      t.mock.method(fs, method, (from, to, ...args) => {
+        if (!raced && to === destination) {
+          fs.writeFileSync(to, 'competitor')
+          raced = true
+        }
+        return publish(from, to, ...args)
+      })
+    }
+    const result = attempt(['a.log'])
+    assert.equal(raced, true, 'the concurrent write must reach the publication window')
+    assert.equal(fs.readFileSync(destination, 'utf8'), 'competitor')
+    assert.equal(fs.readFileSync(source, 'utf8'), 'abc')
+    assert.deepEqual(result.receipt.restored, [])
+    assert.deepEqual(result.receipt.failed.map(({ path }) => path), ['a.log'])
+    assert.equal(result.receipt.pending, true)
+    assert.equal(reconcileTrash(), 1)
+    assert.equal(fs.readFileSync(destination, 'utf8'), 'competitor')
+    assert.equal(fs.readFileSync(source, 'utf8'), 'abc')
+  })
+
+  for (const [title, parentChanged] of [
+    ['D2-T42 a parent becoming a file during preflight blocks every move', true],
+    ['D2-T43 a planned target claimed during preflight blocks every move', false],
+  ]) {
+    test(title, (t) => {
+      const second = 'sub/b.log'
+      const batch = storedBatch(root, batchId, {
+        files: [{ path: 'a.log', size: 3 }, { path: second, size: 3 }],
+      })
+      fs.mkdirSync(path.join(batch.files, 'sub'))
+      fs.writeFileSync(path.join(batch.files, second), 'xyz')
+      const manifest = fs.readFileSync(batch.manifest)
+      const destination = path.join(root, second)
+      const competitor = parentChanged ? path.dirname(destination) : destination
+      if (!parentChanged) fs.mkdirSync(path.dirname(destination))
+      const lstat = fs.lstatSync
+      let raced = false
+      // The planner has observed a vacant second destination. Return that
+      // observation while another writer changes it before the journal starts.
+      t.mock.method(fs, 'lstatSync', (file, ...args) => {
+        const stat = lstat(file, ...args)
+        if (!raced && file === destination && !stat) {
+          fs.writeFileSync(competitor, 'competitor', { flag: 'wx' })
+          raced = true
+        }
+        return stat
+      })
+      const result = attempt(['a.log', second])
+      assert.equal(raced, true, 'the second target must change during preflight')
+      assert.equal(fs.readFileSync(competitor, 'utf8'), 'competitor')
+      assert.equal(result.status, 409, JSON.stringify(result))
+      assertIntact(batch, manifest)
+      assert.equal(fs.readFileSync(path.join(batch.files, second), 'utf8'), 'xyz')
+      if (!parentChanged) assert.deepEqual(fs.readdirSync(path.dirname(destination)), ['b.log'])
+    })
+  }
+
+  for (const [id, code] of [['D2-T44', 'EACCES'], ['D2-T45', 'EIO']]) {
+    test(id + ' manifest open failure ' + code + ' returns a sanitized 500 without moving files', (t) => {
+      const batch = storedBatch(root, batchId)
+      const manifest = fs.readFileSync(batch.manifest)
+      const open = fs.openSync
+      let injected = false
+      const mock = t.mock.method(fs, 'openSync', (file, ...args) => {
+        if (file === batch.manifest) {
+          injected = true
+          throw Object.assign(new Error(code + ': cannot read ' + file), { code })
+        }
+        return open(file, ...args)
+      })
+      const result = attempt(['a.log'])
+      mock.mock.restore()
+      assert.equal(injected, true)
+      assertIntact(batch, manifest)
+      assert.deepEqual(result, { status: 500, message: 'operation failed' })
+    })
+  }
+})
