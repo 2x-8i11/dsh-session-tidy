@@ -9,7 +9,7 @@ import test from 'node:test'
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-home-'))
 process.env.DSH_HOME = home
 
-const { moveToTrash, restoreFromTrash, listBatches, listRestorableBatches, sweepTrash, trashSummary, readRetention, reconcileTrash, writeRetention, retentionFile, baselinesDir, isSafeSessionId, baselinePath, readBaseline, writeBaseline, hasBaseline, pruneEmptyParents, pluginHome } = await import('../src/trash.js')
+const { moveToTrash, restoreFromTrash, restoreTrashBatch, listBatches, listRestorableBatches, sweepTrash, trashSummary, readRetention, reconcileTrash, writeRetention, retentionFile, baselinesDir, isSafeSessionId, baselinePath, readBaseline, writeBaseline, hasBaseline, pruneEmptyParents, pluginHome } = await import('../src/trash.js')
 
 function workspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-ws-'))
@@ -3295,5 +3295,314 @@ test.describe('D2a restoreFromTrash compatibility', () => {
     assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), 'scratch')
     assert.equal(fs.existsSync(path.join(root, 'deliverable.md')), false)
     assert.equal(trashSummary().bytes, 4)
+  })
+})
+
+// D2b: exact batch + exact file selection. Keep the D2a tool contract independent.
+test.describe('D2b restoreTrashBatch', () => {
+  let root
+  test.beforeEach(() => {
+    freshHome()
+    root = workspace()
+  })
+
+  function seed(contents = { 'a.log': 'abc' }, { id = 'selected', sequence = 1, owner = root } = {}) {
+    const files = Object.entries(contents).map(([name, data]) => ({ path: name, size: Buffer.byteLength(data) }))
+    const batch = storedBatch(owner, id, { files, sequence })
+    fs.unlinkSync(path.join(batch.files, 'a.log'))
+    for (const [name, data] of Object.entries(contents)) {
+      const target = path.join(batch.files, name)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, data)
+    }
+    return batch
+  }
+
+  function versions() {
+    seed({ 'a.log': 'old' }, { id: 'old' })
+    seed({ 'a.log': 'new' }, { id: 'new', sequence: 2 })
+  }
+
+  function request(paths = ['a.log'], batchId = 'selected') {
+    return { batchId, root, paths }
+  }
+
+  // Do not traverse a redirected subtree, even in test assertions.
+  function snapshot(file) {
+    const stat = fs.lstatSync(file)
+    if (stat.isSymbolicLink()) return { link: fs.readlinkSync(file) }
+    if (!stat.isDirectory()) return fs.readFileSync(file)
+    return fs.readdirSync(file).sort().map((name) => [name, snapshot(path.join(file, name))])
+  }
+
+  function expectStatus(input, status) {
+    assert.throws(() => restoreTrashBatch(input), (error) => {
+      // Preserve unexpected exceptions (including an unimplemented export) verbatim.
+      if (error.status === undefined) throw error
+      assert.equal(error.status, status)
+      return true
+    })
+  }
+
+  function rejectUnchanged(input, status, ...extraRoots) {
+    const trees = [trashRootOf(), root, ...extraRoots]
+    const before = trees.map(snapshot)
+    expectStatus(input, status)
+    assert.deepEqual(trees.map(snapshot), before, 'rejection must preserve all copies, manifests and workspaces')
+  }
+
+  function restored(input) {
+    const result = restoreTrashBatch(input)
+    assert.deepEqual(result.failed, [])
+    assert.equal(result.pending, false)
+    assert.equal(result.batchId, input.batchId)
+    assert.deepEqual(result.restored.map(({ path }) => path).sort(), [...input.paths].sort())
+    return result.restored
+  }
+
+  test('D2-T01 selecting an older version never substitutes the newest match', () => {
+    versions()
+    restored(request(['a.log'], 'old'))
+    assert.equal(fs.readFileSync(path.join(root, 'a.log'), 'utf8'), 'old')
+    assert.deepEqual(listBatches().map(({ id }) => id), ['new'])
+    assert.equal(fs.readFileSync(path.join(trashRootOf(), 'new/files/a.log'), 'utf8'), 'new')
+  })
+
+  test('D2-T02 selecting the newer version leaves the older batch intact', () => {
+    versions()
+    const older = path.join(trashRootOf(), 'old')
+    const before = snapshot(older)
+    restored(request(['a.log'], 'new'))
+    assert.equal(fs.readFileSync(path.join(root, 'a.log'), 'utf8'), 'new')
+    assert.deepEqual(snapshot(older), before)
+    assert.deepEqual(listBatches().map(({ id }) => id), ['old'])
+  })
+
+  test('D2-T03 a vanished batch conflicts even if another batch still holds the path', () => {
+    versions()
+    const selected = listRestorableBatches().batches[0]
+    assert.equal(selected.batchId, 'new')
+    assert.equal(restoreFromTrash({ root, paths: ['a.log'] }).restored.length, 1)
+    assert.deepEqual(listBatches().map(({ id }) => id), ['old'])
+    rejectUnchanged(request(['a.log'], selected.batchId), 409)
+  })
+
+  test('D2-T04 same relative path across workspaces restores only in the selected workspace', () => {
+    const other = workspace()
+    seed()
+    const foreign = seed({ 'a.log': 'other' }, { owner: other, id: 'foreign', sequence: 2 })
+    const before = snapshot(foreign.dir)
+    restored(request())
+    assert.equal(fs.readFileSync(path.join(root, 'a.log'), 'utf8'), 'abc')
+    assert.equal(fs.existsSync(path.join(other, 'a.log')), false)
+    assert.deepEqual(snapshot(foreign.dir), before)
+  })
+
+  test('D2-T05 partial restore invalidates removed paths but the remainder is selectable', () => {
+    seed({ 'a.log': 'abc', 'b.log': 'remaining' })
+    assert.equal(restoreFromTrash({ root, paths: ['a.log'] }).restored.length, 1)
+    rejectUnchanged(request(['b.log', 'a.log']), 400)
+    restored(request(['b.log']))
+    assert.equal(fs.readFileSync(path.join(root, 'b.log'), 'utf8'), 'remaining')
+    assert.equal(fs.readFileSync(path.join(root, 'a.log'), 'utf8'), 'abc')
+  })
+
+  test('D2-T06 unsafe batch identifiers are invalid before directory lookup', () => {
+    seed()
+    for (const batchId of ['', null, 7, '.', '..', '../selected', 'x/../selected', 'x\\selected', 'NUL', 'bad\0id']) {
+      rejectUnchanged({ ...request(), batchId }, 400)
+    }
+  })
+
+  test('D2-T07 malformed roots are invalid and a different absolute workspace conflicts', () => {
+    seed()
+    const other = workspace()
+    rejectUnchanged({ ...request(), root: other }, 409, other)
+    for (const value of ['', null, 123, 'relative/root']) rejectUnchanged({ ...request(), root: value }, 400)
+  })
+
+  test('D2-T08 invalid selections cannot be trimmed, coerced or silently filtered', () => {
+    seed()
+    for (const paths of [[], null, 'a.log', {}, [''], [' '], [' a.log'], ['a.log '], ['a.log', null], [1]]) {
+      rejectUnchanged(request(paths), 400)
+    }
+  })
+
+  test('D2-T09 a directory prefix cannot expand into one or more selected files', () => {
+    seed({ 'dir/a.log': 'a', 'dir/sub/b.log': 'b' })
+    for (const prefix of ['dir', 'dir/', 'dir/sub']) rejectUnchanged(request([prefix]), 400)
+  })
+
+  test('D2-T10 duplicates, case collisions and non-exact spelling are rejected', () => {
+    seed()
+    for (const paths of [['a.log', 'a.log'], ['a.log', 'A.LOG'], ['A.LOG']]) rejectUnchanged(request(paths), 400)
+  })
+
+  test('D2-T11 only canonical forward-slash relative paths are accepted', () => {
+    seed({ 'dir/a.log': 'a' })
+    for (const name of [path.join(root, 'dir', 'a.log'), '/dir/a.log', 'C:/dir/a.log', '../dir/a.log',
+      'dir/../dir/a.log', './dir/a.log', 'dir//a.log', 'dir\\a.log', 'dir/a.log\0']) {
+      rejectUnchanged(request([name]), 400)
+    }
+  })
+
+  test('D2-T12 a valid first item plus a path from another batch rejects the entire selection', () => {
+    seed({ 'nested/first.txt': 'first' })
+    seed({ 'elsewhere.txt': 'other' }, { id: 'other' })
+    rejectUnchanged(request(['nested/first.txt', 'elsewhere.txt']), 400)
+  })
+
+  test('D2-T13 missing selected copy conflicts without falling back to an older batch', () => {
+    seed({ 'a.log': 'old' }, { id: 'old' })
+    const batch = seed({ 'a.log': 'new' }, { sequence: 2 })
+    fs.unlinkSync(path.join(batch.files, 'a.log'))
+    rejectUnchanged(request(), 409)
+  })
+
+  test('D2-T14 missing unselected copies and unregistered files invalidate the entire tree', () => {
+    const batch = seed({ 'a.log': 'abc', 'b.log': 'b' })
+    const sibling = path.join(batch.files, 'b.log')
+    fs.unlinkSync(sibling)
+    rejectUnchanged(request(), 409)
+    fs.writeFileSync(sibling, 'b')
+    fs.writeFileSync(path.join(batch.files, 'extra.log'), 'unexpected')
+    rejectUnchanged(request(), 409)
+  })
+
+  test('D2-T15 a resized second copy prevents the first transfer', () => {
+    const batch = seed({ 'first.txt': 'ok', 'a.log': 'abc' })
+    fs.appendFileSync(path.join(batch.files, 'a.log'), 'changed')
+    rejectUnchanged(request(['first.txt', 'a.log']), 409)
+  })
+
+  test('D2-T16 redirected copy directories and non-regular copies invalidate a batch', () => {
+    const batch = seed({ 'sub/a.log': 'abc' })
+    const sub = path.join(batch.files, 'sub')
+    const target = path.join(process.env.DSH_HOME, 'redirect')
+    fs.renameSync(sub, target)
+    fs.symlinkSync(target, sub, process.platform === 'win32' ? 'junction' : 'dir')
+    rejectUnchanged(request(['sub/a.log']), 409, target)
+    const second = seed({ 'a.log': 'abc' }, { id: 'second' })
+    const file = path.join(second.files, 'a.log')
+    fs.unlinkSync(file)
+    fs.mkdirSync(file)
+    rejectUnchanged(request(['a.log'], 'second'), 409)
+  })
+
+  test('D2-T17 a manifest changed during copy enumeration is rejected and never overwritten', (t) => {
+    const batch = seed()
+    const replacement = JSON.stringify({ ...JSON.parse(fs.readFileSync(batch.manifest, 'utf8')), sequence: 2 })
+    const before = snapshot(root)
+    const read = fs.readdirSync
+    let changed = false
+    t.mock.method(fs, 'readdirSync', (dir, options) => {
+      const entries = read(dir, options)
+      if (!changed && dir === batch.files) {
+        changed = true
+        fs.writeFileSync(batch.manifest, replacement)
+      }
+      return entries
+    })
+    expectStatus(request(), 409)
+    assert.equal(changed, true)
+    assert.deepEqual(snapshot(root), before)
+    assert.equal(fs.readFileSync(batch.manifest, 'utf8'), replacement)
+    assert.equal(fs.readFileSync(path.join(batch.files, 'a.log'), 'utf8'), 'abc')
+    assert.deepEqual(fs.readdirSync(batch.dir).sort(), ['files', 'manifest.json'])
+  })
+
+  test('D2-T18 unsafe second parent blocks the entire plan before directory or journal creation', (t) => {
+    const paths = ['missing/first.txt', 'redirect/second.txt']
+    const batch = seed({ [paths[0]]: 'first', [paths[1]]: 'second' })
+    const outside = workspace()
+    fs.symlinkSync(outside, path.join(root, 'redirect'), process.platform === 'win32' ? 'junction' : 'dir')
+    const writes = []
+    const mkdir = fs.mkdirSync
+    const open = fs.openSync
+    t.mock.method(fs, 'mkdirSync', (dir, ...args) => {
+      if (dir === path.join(root, 'missing')) writes.push(dir)
+      return mkdir(dir, ...args)
+    })
+    t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+      const writable = typeof flags === 'number'
+        ? flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_TRUNC)
+        : /[wa+]/.test(flags)
+      if (writable && path.dirname(file) === batch.dir) writes.push(file)
+      return open(file, flags, ...args)
+    })
+    rejectUnchanged(request(paths), 409, outside)
+    assert.deepEqual(writes, [])
+  })
+
+  test('D2-T19 a single file is restored to its original relative path', () => {
+    seed()
+    assert.deepEqual(restoreTrashBatch(request()), {
+      batchId: 'selected', restored: [{ path: 'a.log', to: 'a.log' }], failed: [], pending: false,
+    })
+    assert.equal(fs.readFileSync(path.join(root, 'a.log'), 'utf8'), 'abc')
+  })
+
+  test('D2-T20 restores multiple exact files including an empty copy and missing parents', () => {
+    const contents = { 'notes/a.txt': '笔记', 'sub/deep/empty.txt': '', 'b.log': 'second' }
+    seed(contents)
+    const rows = restored(request(Object.keys(contents).reverse()))
+    for (const row of rows) {
+      assert.equal(row.to, row.path)
+      assert.equal(fs.readFileSync(path.join(root, row.path), 'utf8'), contents[row.path])
+    }
+  })
+
+  test('D2-T21 existing original and first alternate are preserved on automatic rename', () => {
+    seed()
+    fs.writeFileSync(path.join(root, 'a.log'), 'current')
+    fs.writeFileSync(path.join(root, 'a (restored 1).log'), 'previous')
+    assert.deepEqual(restored(request()), [{ path: 'a.log', to: 'a (restored 2).log' }])
+    assert.equal(fs.readFileSync(path.join(root, 'a.log'), 'utf8'), 'current')
+    assert.equal(fs.readFileSync(path.join(root, 'a (restored 1).log'), 'utf8'), 'previous')
+    assert.equal(fs.readFileSync(path.join(root, 'a (restored 2).log'), 'utf8'), 'abc')
+  })
+
+  test('D2-T22 reserved destinations cannot collide with a second selected filename', () => {
+    const contents = { 'a.log': 'first', 'a (restored 1).log': 'second' }
+    seed(contents)
+    fs.writeFileSync(path.join(root, 'a.log'), 'current')
+    const rows = restored(request(Object.keys(contents)))
+    assert.equal(new Set(rows.map(({ to }) => to)).size, 2)
+    assert.equal(fs.readFileSync(path.join(root, 'a.log'), 'utf8'), 'current')
+    for (const row of rows) assert.equal(fs.readFileSync(path.join(root, row.to), 'utf8'), contents[row.path])
+  })
+
+  test('D2-T23 partial restore leaves exactly the unselected entries and remaining bytes', () => {
+    const batch = seed({ 'a.log': 'abc', 'sub/b.txt': 'keep', 'c.log': '12345' })
+    restored(request(['a.log', 'c.log']))
+    const manifest = JSON.parse(fs.readFileSync(batch.manifest, 'utf8'))
+    assert.deepEqual(manifest.files, [{ path: 'sub/b.txt', size: 4 }])
+    assert.equal(manifest.bytes, 4)
+    assert.equal(fs.readFileSync(path.join(batch.files, 'sub/b.txt'), 'utf8'), 'keep')
+    assert.equal(fs.existsSync(path.join(root, 'sub/b.txt')), false)
+    assert.deepEqual(listRestorableBatches().summary, { batches: 1, files: 1, bytes: 4, abnormal: 0, pending: 0 })
+  })
+
+  test('D2-T24 restoring the final copy removes the exhausted batch and its records', () => {
+    const batch = seed({ 'sub/deep/a.log': 'abc' })
+    restored(request(['sub/deep/a.log']))
+    assert.equal(fs.readFileSync(path.join(root, 'sub/deep/a.log'), 'utf8'), 'abc')
+    assert.equal(fs.existsSync(batch.dir), false)
+    assert.deepEqual(fs.readdirSync(trashRootOf()), [])
+    assert.deepEqual(listRestorableBatches().summary, { batches: 0, files: 0, bytes: 0, abnormal: 0, pending: 0 })
+  })
+
+  test('D2-T25 real purge round trip reports only forward-slash relative paths, including renames', () => {
+    const file = '_tmp/run/notes.log'
+    const { manifest } = moveToTrash({ root, sessionId: 'round-trip', paths: [file] })
+    assert.ok(manifest)
+    fs.mkdirSync(path.join(root, '_tmp/run'), { recursive: true })
+    fs.writeFileSync(path.join(root, file), 'replacement')
+    const to = '_tmp/run/notes (restored 1).log'
+    assert.deepEqual(restoreTrashBatch(request([file], manifest.id)), {
+      batchId: manifest.id, restored: [{ path: file, to }], failed: [], pending: false,
+    })
+    assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), 'replacement')
+    assert.equal(fs.readFileSync(path.join(root, to), 'utf8'), 'scratch')
   })
 })

@@ -2048,6 +2048,10 @@ function freeTarget(absolute, reserved) {
   throw new Error('no free restore name')
 }
 
+export function restoreTrashBatch({ batchId, root, paths, logger }) {
+  throw new Error('NOT_IMPLEMENTED: restoreTrashBatch')
+}
+
 export function restoreFromTrash({ root, paths, logger }) {
   const wanted = dedupePaths(paths)
   return withTrashGuard(false, (verifyGuard) => restoreBatches(path.resolve(root), wanted, logger, verifyGuard), (blocked, error) => {
