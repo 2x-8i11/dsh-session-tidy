@@ -3196,3 +3196,104 @@ test.describe('D1 listRestorableBatches', () => {
     assert.deepEqual(listBatches(), [last, first].map((batch) => JSON.parse(fs.readFileSync(batch.manifest, 'utf8'))))
   })
 })
+
+// D2a freezes the existing tool contract before extracting shared restore logic.
+// Exact-batch selection and all-or-nothing preflight belong to the later panel API.
+test.describe('D2a restoreFromTrash compatibility', () => {
+  test.beforeEach(() => { freshHome() })
+
+  test('D2-T36 selects only the newest matching version in the requested workspace', () => {
+    const root = workspace()
+    const older = storedBatch(root, 'older')
+    const newer = storedBatch(root, 'newer', { sequence: 2 })
+    fs.writeFileSync(path.join(newer.files, 'a.log'), 'new')
+    const other = storedBatch(workspace(), 'other', { sequence: 3 })
+    fs.writeFileSync(path.join(other.files, 'a.log'), 'xyz')
+
+    const result = restoreFromTrash({ root, paths: ['a.log'] })
+    assert.deepEqual(result.failed, [])
+    assert.equal(result.restored.length, 1)
+    assert.equal(fs.readFileSync(path.join(root, 'a.log'), 'utf8'), 'new')
+    assert.deepEqual(listBatches().map(({ id }) => id), ['other', 'older'])
+    assert.equal(fs.readFileSync(path.join(older.files, 'a.log'), 'utf8'), 'abc')
+    assert.equal(fs.readFileSync(path.join(other.files, 'a.log'), 'utf8'), 'xyz')
+  })
+
+  test('D2-T37 directory prefixes include descendants but exclude similarly named siblings', () => {
+    const root = workspace()
+    const paths = ['logs/a.txt', 'logs/sub/b.txt', 'logs-old/c.txt']
+    for (const file of paths) {
+      const target = path.join(root, file)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, file)
+    }
+    const batch = moveToTrash({ root, sessionId: 'prefix', paths })
+    assert.equal(batch.moved.length, 3)
+
+    const result = restoreFromTrash({ root, paths: ['logs'] })
+    assert.deepEqual(result.failed, [])
+    assert.deepEqual(result.restored.map((item) => item.path).sort(), paths.slice(0, 2))
+    for (const file of paths.slice(0, 2)) assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), file)
+    assert.equal(fs.existsSync(path.join(root, paths[2])), false)
+    assert.deepEqual(listBatches().map(({ files }) => files.map((file) => file.path)), [[paths[2]]])
+  })
+
+  test('D2-T38 exact request then overlapping prefix reaches the older version in order', () => {
+    const root = workspace()
+    const file = '_tmp/run/notes.log'
+    for (const version of ['old', 'new']) {
+      fs.mkdirSync(path.join(root, '_tmp', 'run'), { recursive: true })
+      fs.writeFileSync(path.join(root, file), version)
+      const batch = moveToTrash({ root, sessionId: version, paths: [file] })
+      assert.equal(batch.moved.length, 1)
+      if (version === 'old') ageBatch(batch.manifest, 1)
+    }
+
+    const result = restoreFromTrash({ root, paths: [file, '_tmp'] })
+    assert.deepEqual(result.failed, [])
+    assert.deepEqual(result.restored.map((item) => item.path), [file, file])
+    assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), 'new')
+    assert.equal(fs.readFileSync(path.join(root, '_tmp/run/notes (restored 1).log'), 'utf8'), 'old')
+    assert.deepEqual(listBatches(), [])
+  })
+
+  test('D2-T39 per-item failures preserve the tool receipt and absolute renamed destination', () => {
+    const root = workspace()
+    storedBatch(root, 'receipt')
+    const original = path.join(root, 'a.log')
+    fs.writeFileSync(original, 'current')
+    const to = path.join(root, 'a (restored 1).log')
+
+    const result = restoreFromTrash({ root, paths: ['missing.log', 'a.log'] })
+    assert.deepEqual(result, {
+      restored: [{ path: 'a.log', to }],
+      failed: [{ path: 'missing.log', error: 'no trash batch holds this path' }],
+    })
+    assert.equal(fs.readFileSync(original, 'utf8'), 'current')
+    assert.equal(fs.readFileSync(to, 'utf8'), 'abc')
+  })
+
+  test('D2-T40 sweep evicts only the expired remainder after purge and partial restore', () => {
+    const root = workspace()
+    const file = '_tmp/run/notes.log'
+    const batch = moveToTrash({ root, sessionId: 'partial', paths: [file, 'deliverable.md'] })
+    assert.equal(batch.moved.length, 2)
+    assert.equal(fs.existsSync(path.join(root, file)), false)
+    assert.equal(fs.existsSync(path.join(root, 'deliverable.md')), false)
+    const result = restoreFromTrash({ root, paths: [file] })
+    assert.deepEqual(result, { restored: [{ path: file, to: path.join(root, file) }], failed: [] })
+    assert.deepEqual(listBatches()[0].files, [{ path: 'deliverable.md', size: 7 }])
+
+    fs.writeFileSync(path.join(root, 'keep.log'), 'keep')
+    const latest = moveToTrash({ root, sessionId: 'latest', paths: ['keep.log'] })
+    assert.equal(latest.moved.length, 1)
+    ageBatch(batch.manifest, 45)
+    const swept = sweepTrash({ maxDays: 30, maxBytes: 0 })
+    assert.deepEqual(swept.dropped.map(({ id, bytes }) => ({ id, bytes })), [{ id: batch.manifest.id, bytes: 7 }])
+    assert.deepEqual(listBatches().map(({ id }) => id), [latest.manifest.id])
+    assert.equal(fs.existsSync(path.join(trashRootOf(), batch.manifest.id)), false)
+    assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), 'scratch')
+    assert.equal(fs.existsSync(path.join(root, 'deliverable.md')), false)
+    assert.equal(trashSummary().bytes, 4)
+  })
+})
