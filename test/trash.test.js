@@ -9,7 +9,7 @@ import test from 'node:test'
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-home-'))
 process.env.DSH_HOME = home
 
-const { moveToTrash, restoreFromTrash, listBatches, sweepTrash, trashSummary, readRetention, reconcileTrash, writeRetention, retentionFile, baselinesDir, isSafeSessionId, baselinePath, readBaseline, writeBaseline, hasBaseline, pruneEmptyParents, pluginHome } = await import('../src/trash.js')
+const { moveToTrash, restoreFromTrash, listBatches, listRestorableBatches, sweepTrash, trashSummary, readRetention, reconcileTrash, writeRetention, retentionFile, baselinesDir, isSafeSessionId, baselinePath, readBaseline, writeBaseline, hasBaseline, pruneEmptyParents, pluginHome } = await import('../src/trash.js')
 
 function workspace() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-ws-'))
@@ -2947,4 +2947,252 @@ test('P2-7: isSafeSessionId rejects Windows reserved device names with trailing 
   for (const name of ['console.log', 'aux_file.txt', 'com10.txt', 'nul1.txt']) {
     assert.equal(isSafeSessionId(name), true, name)
   }
+})
+
+/**
+ * #1 交接设计（docs/DEVELOPMENT.md §12）。以下为拟实施步骤，D1 先交付红灯测试。
+ *
+ * D1a 从 trashSummary 提取共享只读扫描。区分不存在、空和不可读，过滤操作锁，
+ * 用 pendingBatches 识别未结算记录，再校验非空 v1 清单及完整目录树，包含扫描前后
+ * 的批次一致性。异常仅计数，待核实是其子集。沿用 BigInt 累加与 reportedBytes。
+ * D1b 对正常批次按 createdAt、sequence、id 依次降序，按 T02/T11 白名单投影。
+ * 不读副本正文，不建目录或锁，不清锁、清退、对账。目标工作区可用性留给 D2。
+ * T13/T14 固定旧接口契约。D1 跑绿本文件和 npm test 后独立验收提交。
+ *
+ * D2a 先提取单文件规划和单批执行，保留 restoreFromTrash 最新批次、目录前缀、
+ * 重叠请求回退、逐项失败及绝对目标回执。纯重构单独回归提交（D2-T36..40）。
+ * D2b 新入口 restoreTrashBatch({ batchId, root, paths, logger }) 的测试边界：
+ *   T01..05 同路径新旧版本指定其一、批次消失、跨工作区、部分恢复后重选。
+ *   T06..12 拒绝非法 ID、伪造根、空数组、非字符串、首尾空白、重复或大小写冲突、
+ *   目录前缀、绝对路径、反斜杠、越界及混合非法项。禁止静默去重和跨批回退。
+ *   T13..18 withTrashGuard(false) 内重读指定批次，核对 ID 和清单 root，仅用清单根
+ *   操作。复核清单和整树（含未选文件、缺失、大小变化、链接、替换），按原始拼写
+ *   精确匹配。预检全部源身份、目标父目录、freeTarget 预留名和原路径/目标待核实冲突。
+ *   参数错误映射 400，批次变化或冲突映射 409。预检失败零移动，不建目标目录或日志。
+ *   T19..25 预检通过再 startOperation、runTransfer、结算。验证单/多选、重名不覆盖、
+ *   计划内冲突、剩余清单与容量、空批次处理。返回 { batchId, restored: [{ path, to }],
+ *   failed: [{ path, error }], pending }，to 为实际相对路径。v1 不保证移入时内容哈希。
+ * D2c T26..35 注入锁冲突、同批和跨批待核实、改名冲突、目标抢占、EXDEV、空间不足、
+ * 副本登记/源移除/日志/清单发布故障及崩溃对账。执行中允许部分成功，保留真实回执
+ * 和待核实记录，不自动回滚。独立安全复核并通过本文件、npm test、git diff --check
+ * 后提交精确恢复。HTTP 和面板留给 D3 以后。
+ */
+test.describe('D1 listRestorableBatches', () => {
+  test.beforeEach(() => { freshHome() })
+
+  function inventory(ids, { files = ids.length, bytes = files * 3, abnormal = 0, pending = 0 } = {}) {
+    const result = listRestorableBatches()
+    assert.equal(result.available, true)
+    assert.deepEqual(result.batches.map((batch) => batch.batchId), ids)
+    assert.deepEqual(result.summary, { batches: ids.length, files, bytes, abnormal, pending })
+    const entries = result.batches.flatMap((batch) => batch.files)
+    assert.equal(result.summary.files, entries.length)
+    assert.equal(result.summary.bytes, entries.reduce((sum, entry) => sum + entry.size, 0))
+    assert.ok(result.summary.pending <= result.summary.abnormal)
+    return result
+  }
+
+  test('D1-T01 missing and empty trash both yield an empty inventory without initialization', () => {
+    assert.deepEqual(fs.readdirSync(process.env.DSH_HOME), [])
+    const empty = inventory([])
+    assert.deepEqual(fs.readdirSync(process.env.DSH_HOME), [])
+    fs.mkdirSync(trashRootOf(), { recursive: true })
+    assert.deepEqual(inventory([]), empty)
+    assert.deepEqual(fs.readdirSync(trashRootOf()), [])
+  })
+
+  test('D1-T02 lists normal batches across workspaces, newest first, with exact totals', () => {
+    const older = workspace()
+    const newer = workspace()
+    storedBatch(older, 'z-old', { sequence: 5 })
+    const files = [{ path: 'a.log', size: 3 }, { path: 'sub/b.txt', size: 2 }]
+    const createdAt = '2026-01-01T00:00:00.000Z'
+    const batch = storedBatch(newer, 'a-new', { files, createdAt, sessionId: 'second' })
+    fs.mkdirSync(path.join(batch.files, 'sub'))
+    fs.writeFileSync(path.join(batch.files, 'sub', 'b.txt'), 'xy')
+    const result = inventory(['a-new', 'z-old'], { files: 3, bytes: 8 })
+    assert.deepEqual(result.batches[0], {
+      batchId: 'a-new', createdAt, root: newer, sessionId: 'second', bytes: 5, files,
+    })
+    assert.equal(result.batches[1].root, older)
+  })
+
+  test('D1-T03 equal timestamps sort by descending sequence then descending id', (t) => {
+    const root = workspace()
+    storedBatch(root, 'z')
+    storedBatch(root, 'a', { sequence: 2 })
+    storedBatch(root, 'b', { sequence: 2 })
+    const read = fs.readdirSync
+    t.mock.method(fs, 'readdirSync', (dir, options) => {
+      const entries = read(dir, options)
+      return dir === trashRootOf() ? entries.reverse() : entries
+    })
+    inventory(['b', 'a', 'z'])
+  })
+
+  test('D1-T04 missing, corrupt, invalid and empty manifests count only as abnormal', () => {
+    const root = workspace()
+    fs.unlinkSync(storedBatch(root, 'missing').manifest)
+    fs.writeFileSync(storedBatch(root, 'corrupt').manifest, '{')
+    storedBatch(root, 'invalid', { bytes: 42 })
+    fs.unlinkSync(path.join(storedBatch(root, 'empty', { files: [] }).files, 'a.log'))
+    inventory([], { abnormal: 4 })
+  })
+
+  test('D1-T05 missing, extra and resized copies exclude whole batches', () => {
+    const root = workspace()
+    storedBatch(root, 'good')
+    fs.unlinkSync(path.join(storedBatch(root, 'missing').files, 'a.log'))
+    fs.writeFileSync(path.join(storedBatch(root, 'extra').files, 'other.txt'), 'x')
+    fs.writeFileSync(path.join(storedBatch(root, 'resized').files, 'a.log'), 'abcd')
+    inventory(['good'], { abnormal: 3 })
+  })
+
+  test('D1-T06 rejects a redirected subtree and a directory in place of a regular file', () => {
+    const root = workspace()
+    const linked = storedBatch(root, 'linked', { files: [{ path: 'sub/a.log', size: 3 }] })
+    fs.unlinkSync(path.join(linked.files, 'a.log'))
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-link-'))
+    fs.writeFileSync(path.join(outside, 'a.log'), 'abc')
+    fs.symlinkSync(outside, path.join(linked.files, 'sub'), process.platform === 'win32' ? 'junction' : 'dir')
+    const file = path.join(storedBatch(root, 'directory').files, 'a.log')
+    fs.unlinkSync(file)
+    fs.mkdirSync(file)
+    inventory([], { abnormal: 2 })
+  })
+
+  test('D1-T07 operation and orphan copy records count as pending within abnormal', () => {
+    const root = workspace()
+    storedBatch(root, 'ok')
+    storedBatch(root, 'invalid', { version: 2 })
+    fs.writeFileSync(path.join(storedBatch(root, 'active').dir, 'operation.json'), '{')
+    fs.writeFileSync(path.join(storedBatch(root, 'orphan').dir, '.copies-' + crypto.randomUUID() + '.jsonl'), '')
+    inventory(['ok'], { abnormal: 3, pending: 2 })
+  })
+
+  test('D1-T08 excludes guard directories from all counts', () => {
+    storedBatch(workspace(), 'ok')
+    fs.mkdirSync(path.join(trashRootOf(), '.operation-' + process.pid + '-' + crypto.randomUUID()))
+    inventory(['ok'])
+  })
+
+  test('D1-T09 root enumeration failure is unavailable with a sanitized diagnostic', (t) => {
+    storedBatch(workspace(), 'hidden')
+    const read = fs.readdirSync
+    t.mock.method(fs, 'readdirSync', (dir, options) => {
+      if (dir === trashRootOf()) failIO()
+      return read(dir, options)
+    })
+    assert.deepEqual(listRestorableBatches(), { available: false, error: 'permission denied' })
+  })
+
+  test('D1-T10 excludes a batch whose valid manifest changes while enumerating copies', (t) => {
+    const root = workspace()
+    storedBatch(root, 'stable')
+    const batch = storedBatch(root, 'racing')
+    const manifest = JSON.parse(fs.readFileSync(batch.manifest, 'utf8'))
+    const read = fs.readdirSync
+    let changed = false
+    t.mock.method(fs, 'readdirSync', (dir, options) => {
+      const entries = read(dir, options)
+      if (!changed && dir === batch.files) {
+        changed = true
+        fs.writeFileSync(batch.manifest, JSON.stringify({ ...manifest, sequence: 20 }))
+      }
+      return entries
+    })
+    inventory(['stable'], { abnormal: 1 })
+    assert.equal(changed, true)
+  })
+
+  test('D1-T11 projects only public fields at every level, including file entries', () => {
+    const root = workspace()
+    storedBatch(root, 'public', {
+      note: 'private note', internal: 'private metadata',
+      files: [{ path: 'a.log', size: 3, extra: 'private file metadata' }],
+    })
+    fs.writeFileSync(path.join(storedBatch(root, 'private').dir, 'operation.json'), 'private log')
+    assert.deepEqual(inventory(['public'], { abnormal: 1, pending: 1 }), {
+      available: true,
+      batches: [{
+        batchId: 'public', root, sessionId: 'test-session', createdAt: '2000-01-01T00:00:00.000Z',
+        bytes: 3, files: [{ path: 'a.log', size: 3 }],
+      }],
+      summary: { batches: 1, files: 1, bytes: 3, abnormal: 1, pending: 1 },
+    })
+  })
+
+  test('D1-T12 no writes, transient locks, cleanup, reconciliation or copy content reads', (t) => {
+    const root = workspace()
+    const batch = storedBatch(root, 'old')
+    storedBatch(root, 'new', { createdAt: '2026-01-01T00:00:00.000Z' })
+    const pending = storedBatch(root, 'pending')
+    fs.writeFileSync(path.join(pending.dir, 'operation.json'), '{')
+    const guard = path.join(trashRootOf(), '.operation-99999999-' + crypto.randomUUID())
+    fs.mkdirSync(guard)
+    const rootEntries = fs.readdirSync(trashRootOf()).sort()
+    // Record attempts even when the scanner catches an I/O error or removes a temporary lock.
+    const violations = []
+    const copies = new Set()
+    function observe(method, inspect) {
+      const original = fs[method]
+      t.mock.method(fs, method, (...args) => {
+        inspect(...args)
+        return original(...args)
+      })
+    }
+    for (const method of [
+      'mkdirSync', 'mkdtempSync', 'rmdirSync', 'rmSync', 'renameSync', 'unlinkSync', 'linkSync',
+      'symlinkSync', 'writeFileSync', 'appendFileSync', 'writeSync', 'copyFileSync', 'cpSync',
+      'chmodSync', 'fchmodSync', 'truncateSync', 'ftruncateSync', 'utimesSync',
+    ]) observe(method, () => violations.push(method))
+
+    const open = fs.openSync
+    const isCopy = (file) => typeof file === 'string' && file.startsWith(trashRootOf() + path.sep)
+      && file.split(path.sep).includes('files')
+    t.mock.method(fs, 'openSync', (file, flags, ...rest) => {
+      const writable = typeof flags === 'number'
+        ? flags & (fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_TRUNC)
+        : /[wa+]/.test(flags)
+      if (writable) violations.push('writable open')
+      const fd = open(file, flags, ...rest)
+      if (isCopy(file)) copies.add(fd)
+      return fd
+    })
+    observe('closeSync', (fd) => copies.delete(fd))
+    for (const method of ['readFileSync', 'readSync', 'readvSync']) {
+      observe(method, (file) => {
+        if (isCopy(file) || copies.has(file)) violations.push(method)
+      })
+    }
+    try {
+      inventory(['new', 'old'], { abnormal: 1, pending: 1 })
+    } finally {
+      t.mock.restoreAll()
+    }
+    assert.deepEqual(violations, [])
+    assert.deepEqual(fs.readdirSync(trashRootOf()).sort(), rootEntries)
+    assert.equal(fs.readFileSync(path.join(batch.files, 'a.log'), 'utf8'), 'abc')
+    assert.equal(fs.readFileSync(path.join(pending.dir, 'operation.json'), 'utf8'), '{')
+  })
+
+  test('D1-T13 trashSummary preserves eligibility fields and abnormal/pending counts', () => {
+    const root = workspace()
+    storedBatch(root, 'ok')
+    storedBatch(root, 'invalid', { version: 2 })
+    fs.writeFileSync(path.join(storedBatch(root, 'pending').dir, 'operation.json'), '{')
+    assert.deepEqual(trashSummary(), {
+      available: true, batches: 1, files: 1, bytes: 3, abnormal: 2, pending: 1,
+      eligibleBatches: 1, eligibleBytes: 3,
+    })
+  })
+
+  test('D1-T14 listBatches still returns full valid manifests even with missing copies', () => {
+    const root = workspace()
+    const first = storedBatch(root, 'first', { note: 'preserved' })
+    const last = storedBatch(root, 'last', { sequence: 2 })
+    fs.unlinkSync(path.join(last.files, 'a.log'))
+    storedBatch(root, 'invalid', { version: 2 })
+    assert.deepEqual(listBatches(), [last, first].map((batch) => JSON.parse(fs.readFileSync(batch.manifest, 'utf8'))))
+  })
 })

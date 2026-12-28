@@ -2159,6 +2159,10 @@ function restoreBatches(root, wanted, logger, verifyGuard) {
 }
 
 
+export function listRestorableBatches() {
+  throw new Error('NOT_IMPLEMENTED: listRestorableBatches')
+}
+
 /** Read-only snapshot. Pending entries are a subset of abnormal entries. */
 export function trashSummary() {
   const root = trashRoot()
