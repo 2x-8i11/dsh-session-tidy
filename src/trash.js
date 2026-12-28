@@ -294,7 +294,11 @@ function validateManifest(manifest, id) {
   return bytes === manifest.bytes ? { bytes, files, parents } : null
 }
 
-function readBatch(dir) {
+function isRestoreConflict(error) {
+  return !error?.code || ['ENOENT', 'ENOTDIR', 'ELOOP', 'UNSAFE_PATH', 'EEXIST', 'EISDIR'].includes(error.code)
+}
+
+function readBatch(dir, strict = false) {
   try {
     const stat = directory(dir, false, path.dirname(dir))
     const manifestFile = path.join(dir, 'manifest.json')
@@ -303,7 +307,8 @@ function readBatch(dir) {
     const validated = validateManifest(manifest, path.basename(dir))
     if (!validated || !sameEntry(stat, directory(dir))) return null
     return { dir, stat, manifestFile, manifestStat, raw, manifest, ...validated }
-  } catch {
+  } catch (error) {
+    if (strict && !isRestoreConflict(error)) throw error
     return null
   }
 }
@@ -1000,21 +1005,26 @@ function matchesIdentity(actual, expected, renamed = false) {
   return Object.keys(actual).every((key) => (renamed && key === 'ctimeNs') || actual[key] === expected[key])
 }
 
+function readFileDigest(fd) {
+  const digest = crypto.createHash('sha256')
+  const buffer = Buffer.allocUnsafe(64 * 1024)
+  let count
+  while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) !== 0) {
+    digest.update(buffer.subarray(0, count))
+  }
+  return digest.digest('hex')
+}
+
 function fileIdentity(file, boundary = undefined, expected) {
   return readRegularFile(file, (fd) => {
     const stat = fs.fstatSync(fd, { bigint: true })
     const before = fingerprint(stat)
     if (expected && (stat.nlink !== 1n || !matchesIdentity(before, expected))) throw staleConfirmation()
-    const digest = crypto.createHash('sha256')
-    const buffer = Buffer.allocUnsafe(64 * 1024)
-    let count
-    while ((count = fs.readSync(fd, buffer, 0, buffer.length, null)) !== 0) {
-      digest.update(buffer.subarray(0, count))
-    }
+    const hash = readFileDigest(fd)
     if (!matchesIdentity(fingerprint(fs.fstatSync(fd, { bigint: true })), before)) {
       throw expected ? staleConfirmation() : new Error('file changed')
     }
-    return { ...before, hash: digest.digest('hex') }
+    return { ...before, hash }
   }, 'r', boundary)
 }
 
@@ -1476,7 +1486,7 @@ function recoverStartFailure(batch, logger) {
   }
 }
 
-function pendingBatches(entries = fs.readdirSync(trashRoot(), { withFileTypes: true })) {
+function pendingBatches(entries = fs.readdirSync(trashRoot(), { withFileTypes: true }), strict = false) {
   const root = trashRoot()
   const pending = []
   for (const entry of entries) {
@@ -1488,7 +1498,8 @@ function pendingBatches(entries = fs.readdirSync(trashRoot(), { withFileTypes: t
       const recorded = operationNames(names).length !== 0
       const hasCopies = copyReceiptNames(names).length !== 0
       if (recorded || hasCopies || names.some(isPrewrite)) pending.push({ dir, stat, recorded, hasCopies })
-    } catch {
+    } catch (error) {
+      if (strict && !isRestoreConflict(error)) throw error
       // An inaccessible batch might contain a record.
       pending.push({ dir })
     }
@@ -1543,7 +1554,7 @@ export function reconcileTrash({ logger } = {}) {
 }
 
 // An otherwise unsupported manifest may scope a conflict without authorizing recovery.
-function manifestConflictRoot(batch) {
+function manifestConflictRoot(batch, strict) {
   if (!batch.stat) return null
   try {
     const file = path.join(batch.dir, 'manifest.json')
@@ -1552,30 +1563,32 @@ function manifestConflictRoot(batch) {
     if (manifest?.id !== path.basename(batch.dir) || !validManifestRoot(manifest.root)
         || !sameEntry(batch.stat, directory(batch.dir, false, trashRoot()))
         || !sameFile(stat, regularFile(file, batch.dir))) return null
-    const root = canonicalWorkspace(manifest.root)
+    const root = canonicalWorkspace(manifest.root, strict)
     return validManifestRoot(root) ? root : null
-  } catch {
+  } catch (error) {
+    if (strict && !isRestoreConflict(error)) throw error
     return null
   }
 }
 
-function pendingConflicts() {
+function pendingConflicts(strict = false) {
   const blocked = []
   const workspaces = []
   const unscoped = []
-  for (const batch of pendingBatches()) {
+  for (const batch of pendingBatches(undefined, strict)) {
     if (batch.recorded === false && !batch.hasCopies) continue
     try {
       if (!batch.stat) throw new Error('unavailable batch')
       if (!batch.recorded) throw new Error('orphan copy receipt')
       const { operation: op } = readOperation(batch)
-      const root = canonicalWorkspace(op.base.root)
+      const root = canonicalWorkspace(op.base.root, strict)
       for (const { path: original, target } of op.items) {
         blocked.push(path.resolve(root, original), path.resolve(root, target))
       }
-    } catch {
+    } catch (error) {
+      if (strict && !isRestoreConflict(error)) throw error
       const roots = new Set()
-      const root = manifestConflictRoot(batch)
+      const root = manifestConflictRoot(batch, strict)
       if (root) roots.add(root)
       try {
         for (const name of operationNames(fs.readdirSync(batch.dir))) {
@@ -1586,13 +1599,15 @@ function pendingConflicts() {
             if (record?.base?.id === path.basename(batch.dir) && validManifestRoot(root)
                 && validIdentity(record.batch) && matchesIdentity(dirIdentity(batch.dir), record.batch)
                 && validIdentity(record.workspace) && matchesIdentity(dirIdentity(root), record.workspace)) {
-              roots.add(canonicalWorkspace(root))
+              roots.add(canonicalWorkspace(root, strict))
             }
-          } catch {
+          } catch (error) {
+            if (strict && !isRestoreConflict(error)) throw error
             // A readable manifest or another record may still identify the workspace.
           }
         }
-      } catch {
+      } catch (error) {
+        if (strict && !isRestoreConflict(error)) throw error
         // The batch directory may be inaccessible.
       }
       if (roots.size) workspaces.push(...roots)
@@ -1601,17 +1616,18 @@ function pendingConflicts() {
   }
   return (root, relative, candidate) => {
     if (!blocked.length && !workspaces.length && (!candidate || !unscoped.length)) return false
-    const target = path.resolve(canonicalWorkspace(root), relative)
+    const target = path.resolve(canonicalWorkspace(root, strict), relative)
     return workspaces.some((workspace) => withinRoot(target, workspace) || withinRoot(workspace, target))
       || blocked.some((file) => withinRoot(target, file) || withinRoot(file, target))
       || Boolean(candidate && unscoped.some((dir) => mayPrecedeUnknown(candidate, dir)))
   }
 }
 
-function canonicalWorkspace(root) {
+function canonicalWorkspace(root, strict = false) {
   try {
     return fs.realpathSync.native(root)
-  } catch {
+  } catch (error) {
+    if (strict && !isRestoreConflict(error)) throw error
     return path.resolve(root)
   }
 }
@@ -1625,10 +1641,16 @@ function mayPrecedeUnknown(batch, dir) {
   return !Number.isFinite(created) || Date.parse(batch.manifest.createdAt) <= created
 }
 
-function copyFileVerified(source, target, sourceStat, expectedIdentity, { sourceBoundary, targetBoundary, privateTarget, onTransferStarted }) {
+function copyFileVerified(source, target, sourceStat, expectedIdentity, { sourceBoundary, targetBoundary, privateTarget, onTransferStarted, sourceParent, targetParent }) {
   if (onTransferStarted) verifySourceIdentity(source, sourceBoundary, expectedIdentity)
   else if (!sameFile(sourceStat, regularFile(source, sourceBoundary))) throw new Error('source changed')
-  directory(path.dirname(target), false, targetBoundary)
+  if (sourceParent && !sameEntry(sourceParent, directory(path.dirname(source), false, sourceBoundary))) {
+    throw new Error('source changed')
+  }
+  const currentTargetParent = directory(path.dirname(target), false, targetBoundary)
+  if (targetParent && !sameEntry(targetParent, currentTargetParent)) {
+    throw new Error('destination parent changed')
+  }
   let srcFd = -1
   let dstFd = -1
   let dstCreatedStat = null
@@ -1714,6 +1736,12 @@ function copyFileVerified(source, target, sourceStat, expectedIdentity, { source
     if (!sameFile(sourceStat, regularFile(source, sourceBoundary))) {
       throw new Error('source changed during copy')
     }
+    if (targetParent && !sameEntry(targetParent, directory(path.dirname(target), false, targetBoundary))) {
+      throw new Error('copy verification failed')
+    }
+    if (sourceParent && !sameEntry(sourceParent, directory(path.dirname(source), false, sourceBoundary))) {
+      throw new Error('source changed during copy')
+    }
     syncEvidence(target, targetBoundary)
     return { stat: copyStat, value: copyIdentity }
   } catch (error) {
@@ -1747,6 +1775,102 @@ function copyFileVerified(source, target, sourceStat, expectedIdentity, { source
   }
 }
 
+function copyTransfer(source, target, sourceStat, expectedIdentity, { sourceBoundary, targetBoundary, privateTarget, onCopied, onTransferStarted, sourceParent, targetParent }) {
+  if (process.platform === 'win32' && (sourceStat.mode & 0o200) === 0) {
+    throw new Error(WINDOWS_READONLY_EXDEV)
+  }
+  let copied
+  try {
+    copied = copyFileVerified(source, target, sourceStat, expectedIdentity, {
+      sourceBoundary, targetBoundary, privateTarget, onTransferStarted, sourceParent, targetParent,
+    })
+  } catch (copyError) {
+    if (copyError.status === 409) throw copyError
+    throw new Error(diagnostic(copyError, 'cross-device copy failed'))
+  }
+  onCopied(copied.value)
+  if (onTransferStarted) {
+    verifyTransferred(() => {
+      verifySourceIdentity(target, targetBoundary, copied.value)
+      verifySourceIdentity(source, sourceBoundary, expectedIdentity)
+    })
+  } else if (targetParent || sourceParent) {
+    verifyTransferred(() => {
+      if ((targetParent && !sameEntry(targetParent, directory(path.dirname(target), false, targetBoundary)))
+          || (sourceParent && !sameEntry(sourceParent, directory(path.dirname(source), false, sourceBoundary)))
+          || !sameFile(copied.stat, regularFile(target, targetBoundary))
+          || !sameFile(sourceStat, regularFile(source, sourceBoundary))
+          || !matchesIdentity(fingerprint(regularFile(source, sourceBoundary, true)), expectedIdentity)) {
+        throw new Error(PENDING)
+      }
+    })
+  } else if (!sameFile(copied.stat, regularFile(target, targetBoundary)) || !sameFile(sourceStat, regularFile(source, sourceBoundary))) {
+    throw new Error('source or destination changed during copy')
+  }
+  fs.unlinkSync(source)
+}
+
+const RESTORE_COPY_ERRORS = new Set(['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
+
+function linkedRestoreStat(file, boundary, parent, expected) {
+  if (!sameEntry(parent, directory(path.dirname(file), false, boundary))) throw new Error(PENDING)
+  const stat = fs.lstatSync(file, { bigint: true })
+  checkRealPath(file, stat, false, true)
+  if (!stat.isFile() || stat.nlink !== 2n || !matchesIdentity(fingerprint(stat), expected, true)) {
+    throw new Error(PENDING)
+  }
+  return stat
+}
+
+function publishRestoreFile(source, target, sourceStat, expected, { sourceBoundary, targetBoundary, onCopied, parentStat }) {
+  const sourceParent = directory(path.dirname(source), false, sourceBoundary)
+  const targetParent = directory(path.dirname(target), false, targetBoundary)
+  if (parentStat && !sameEntry(parentStat, targetParent)) throw new Error('destination parent changed')
+  if (!matchesIdentity(fingerprint(regularFile(source, sourceBoundary, true)), expected)) {
+    throw new Error('source changed')
+  }
+  try {
+    fs.linkSync(source, target)
+  } catch (error) {
+    if (!RESTORE_COPY_ERRORS.has(error?.code)) throw error
+    verifyTransferred(() => {
+      if (!sameEntry(targetParent, directory(path.dirname(target), false, targetBoundary))
+          || !sameEntry(sourceParent, directory(path.dirname(source), false, sourceBoundary))
+          || !sameFile(sourceStat, regularFile(source, sourceBoundary))
+          || !matchesIdentity(fingerprint(regularFile(source, sourceBoundary, true)), expected)
+          || lstat(target)) {
+        throw new Error(PENDING)
+      }
+    })
+    copyTransfer(source, target, sourceStat, expected, {
+      sourceBoundary, targetBoundary, privateTarget: false, onCopied, sourceParent, targetParent,
+    })
+    return
+  }
+
+  verifyTransferred(() => {
+    const linked = fingerprint(linkedRestoreStat(target, targetBoundary, targetParent, expected))
+    const verifyLinked = (file, boundary, parent) => {
+      if (!matchesIdentity(fingerprint(linkedRestoreStat(file, boundary, parent, expected)), linked)) {
+        throw new Error(PENDING)
+      }
+    }
+    verifyLinked(source, sourceBoundary, sourceParent)
+    const fd = fs.openSync(source, 'r')
+    try {
+      const opened = fs.fstatSync(fd, { bigint: true })
+      if (opened.nlink !== 2n || !matchesIdentity(fingerprint(opened), linked)
+          || readFileDigest(fd) !== expected.hash) throw new Error(PENDING)
+    } finally {
+      fs.closeSync(fd)
+    }
+    syncEvidence(target, targetBoundary)
+    verifyLinked(target, targetBoundary, targetParent)
+    verifyLinked(source, sourceBoundary, sourceParent)
+    fs.unlinkSync(source)
+  })
+}
+
 function moveFile(source, target, sourceStat, expectedIdentity, { sourceBoundary, targetBoundary, privateTarget, onCopied, onTransferStarted, verifyBeforeFirstTransfer } = {}) {
   directory(path.dirname(target), false, targetBoundary)
   const fd = fs.openSync(target, 'wx')
@@ -1767,28 +1891,9 @@ function moveFile(source, target, sourceStat, expectedIdentity, { sourceBoundary
   } catch (error) {
     removeFileIfUnchanged(target, reservation, targetBoundary)
     if (!onCopied || error?.code !== 'EXDEV') throw error
-    if (process.platform === 'win32' && (sourceStat.mode & 0o200) === 0) {
-      throw new Error(WINDOWS_READONLY_EXDEV)
-    }
-    let copied
-    try {
-      copied = copyFileVerified(source, target, sourceStat, expectedIdentity, {
-        sourceBoundary, targetBoundary, privateTarget, onTransferStarted,
-      })
-    } catch (copyError) {
-      if (copyError.status === 409) throw copyError
-      throw new Error(diagnostic(copyError, 'cross-device copy failed'))
-    }
-    onCopied(copied.value)
-    if (onTransferStarted) {
-      verifyTransferred(() => {
-        verifySourceIdentity(target, targetBoundary, copied.value)
-        verifySourceIdentity(source, sourceBoundary, expectedIdentity)
-      })
-    } else if (!sameFile(copied.stat, regularFile(target, targetBoundary)) || !sameFile(sourceStat, regularFile(source, sourceBoundary))) {
-      throw new Error('source or destination changed during copy')
-    }
-    fs.unlinkSync(source)
+    copyTransfer(source, target, sourceStat, expectedIdentity, {
+      sourceBoundary, targetBoundary, privateTarget, onCopied, onTransferStarted,
+    })
     return
   }
   if (onTransferStarted) {
@@ -1838,7 +1943,7 @@ function runTransfer(batch, state, plan, onMoved, failed, logger, verifyGuard, c
   const expectedTransferred = new Set()
   let started = false
   const onTransferStarted = confirmed ? () => { started = true } : undefined
-  for (const [index, { item, stat }] of plan.entries()) {
+  for (const [index, { item, stat, parentStat }] of plan.entries()) {
     try {
       verifyGuard?.(BUSY)
       if (confirmed && started) verifySourceIdentity(path.resolve(op.base.root, item.path), op.base.root, item.identity)
@@ -1855,7 +1960,7 @@ function runTransfer(batch, state, plan, onMoved, failed, logger, verifyGuard, c
       }
       if (op.kind === 'restore') {
         checkBatch(batch)
-        directory(path.dirname(target), true, op.base.root)
+        directory(path.dirname(target), !parentStat, op.base.root)
       }
       const verifyBeforeFirstTransfer = confirmed && !started
         ? () => {
@@ -1863,14 +1968,14 @@ function runTransfer(batch, state, plan, onMoved, failed, logger, verifyGuard, c
           verifySourceIdentity(source, sourceBoundary, item.identity)
         }
         : undefined
-      moveFile(source, target, stat, item.identity, {
-        sourceBoundary,
-        targetBoundary,
-        privateTarget: op.kind === 'purge',
-        onTransferStarted,
-        verifyBeforeFirstTransfer,
-        onCopied: (copyIdentity) => appendCopyReceipt(batch, state, item, copyIdentity),
-      })
+      const onCopied = (copyIdentity) => appendCopyReceipt(batch, state, item, copyIdentity)
+      if (op.kind === 'restore') {
+        publishRestoreFile(source, target, stat, item.identity, { sourceBoundary, targetBoundary, onCopied, parentStat })
+      } else {
+        moveFile(source, target, stat, item.identity, {
+          sourceBoundary, targetBoundary, privateTarget: true, onTransferStarted, verifyBeforeFirstTransfer, onCopied,
+        })
+      }
       expectedTransferred.add(item.path)
       onMoved(item, target)
     } catch (error) {
@@ -2053,7 +2158,29 @@ function restoreBatchError(status, message) {
 }
 
 function restoreBatchConflict(error) {
+  if (!isRestoreConflict(error)) return restoreBatchError(500, 'operation failed')
   return restoreBatchError(409, diagnostic(error, 'trash batch changed'))
+}
+
+function verifyRestoreDestinations(plan, manifestRoot, reserved) {
+  for (const { item, parentStat } of plan) {
+    const absolute = path.resolve(manifestRoot, item.target)
+    let parent = path.dirname(absolute)
+    while (!samePath(parent, manifestRoot)) {
+      if (reserved.has(pathKey(parent))) throw new Error('destination already exists')
+      parent = path.dirname(parent)
+    }
+    let currentParent = null
+    try {
+      currentParent = directory(path.dirname(absolute), false, manifestRoot)
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    if (parentStat ? !currentParent || !sameEntry(parentStat, currentParent) : currentParent) {
+      throw new Error('destination parent changed')
+    }
+    if (lstat(absolute)) throw new Error('destination already exists')
+  }
 }
 
 function validateRestoreSelection(batchId, root, paths) {
@@ -2072,10 +2199,42 @@ function validateRestoreSelection(batchId, root, paths) {
   }
 }
 
+function preflightRestoreBatch(batch, selected, verifyGuard) {
+  const conflicts = pendingConflicts(true)
+  const tree = inspectBatchContents(batch)
+  const files = new Map(tree.filter((entry) => entry.file).map(({ file, stat }) => [pathKey(file), stat]))
+  const root = batch.manifest.root
+  const planned = new Set()
+  const reserved = new Set()
+  const plan = selected.map(({ fileKey, file }) => {
+    const entry = planRestoreFile(batch, fileKey, file, root, planned, reserved, conflicts)
+    const source = path.join(batch.dir, 'files', file.path)
+    if (!sameFile(files.get(pathKey(source)), entry.stat)) throw new Error('trash batch changed')
+    return entry
+  })
+
+  const current = readBatch(batch.dir, true)
+  if (!sameBatch(batch, current) || !sameFile(batch.stat, current.stat)) throw new Error('trash batch changed')
+  // Confirm the snapshot without walking the tree a second time. Directory
+  // changes also invalidate the snapshot if an unregistered entry appeared.
+  for (const { dir, file, stat } of tree) {
+    const live = dir ? directory(dir, false, batch.dir) : regularFile(file, batch.dir)
+    if (!sameFile(stat, live)) throw new Error('trash batch changed')
+  }
+  verifyRestoreDestinations(plan, root, reserved)
+  verifyGuard?.(BUSY)
+  return plan
+}
+
 export function restoreTrashBatch({ batchId, root, paths, logger }) {
   validateRestoreSelection(batchId, root, paths)
   const result = withTrashGuard(false, (verifyGuard) => {
-    const batch = readBatch(path.join(trashRoot(), batchId))
+    let batch
+    try {
+      batch = readBatch(path.join(trashRoot(), batchId), true)
+    } catch (error) {
+      throw restoreBatchConflict(error)
+    }
     if (!batch || batch.manifest.id !== batchId) throw restoreBatchError(409, 'trash batch is no longer available')
     if (!samePath(batch.manifest.root, root)) {
       throw restoreBatchError(409, 'trash batch belongs to a different workspace')
@@ -2087,50 +2246,13 @@ export function restoreTrashBatch({ batchId, root, paths, logger }) {
       if (file?.path !== relative) throw restoreBatchError(400, 'selected path is not in this trash batch')
       return { fileKey, file }
     })
-    let initial
+    let plan
     try {
-      initial = new Map(verifiedBatchTree(batch).map((entry) => [pathKey(entry.dir ?? entry.file), entry]))
+      plan = preflightRestoreBatch(batch, selected, verifyGuard)
     } catch (error) {
       throw restoreBatchConflict(error)
     }
-    let conflicts
-    try {
-      conflicts = pendingConflicts()
-    } catch {
-      throw restoreBatchError(500, 'operation failed')
-    }
-    const plan = []
-    const planned = new Set()
-    const reserved = new Set()
-    try {
-      for (const { fileKey, file } of selected) {
-        const entry = planRestoreFile(batch, fileKey, file, manifestRoot, planned, reserved, conflicts)
-        const source = path.join(batch.dir, 'files', file.path)
-        if (!sameFile(initial.get(pathKey(source))?.stat, entry.stat)) throw new Error('trash batch changed')
-        plan.push(entry)
-      }
-      for (const { item } of plan) {
-        let parent = path.dirname(path.resolve(manifestRoot, item.target))
-        while (!samePath(parent, manifestRoot)) {
-          if (reserved.has(pathKey(parent))) throw new Error('destination already exists')
-          parent = path.dirname(parent)
-        }
-      }
-      const current = verifiedBatchTree(batch)
-      if (current.length !== initial.size) throw new Error('trash batch changed')
-      for (const { dir, file, stat } of current) {
-        const original = initial.get(pathKey(dir ?? file))
-        if (!original || original.dir !== dir || original.file !== file || !sameFile(original.stat, stat)) {
-          throw new Error('trash batch changed')
-        }
-        const live = dir ? directory(dir, false, batch.dir) : regularFile(file, batch.dir)
-        if (!sameFile(original.stat, live)) throw new Error('trash batch changed')
-      }
-      checkBatch(batch)
-    } catch (error) {
-      throw restoreBatchConflict(error)
-    }
-    const outcome = executeRestoreBatch(batch, plan, logger, verifyGuard)
+    const outcome = executeRestoreBatch(batch, plan, logger, verifyGuard, true)
     return {
       batchId,
       restored: outcome.restored.map((entry) => ({
@@ -2141,7 +2263,7 @@ export function restoreTrashBatch({ batchId, root, paths, logger }) {
       pending: Boolean(outcome.pending),
     }
   }, (blocked, error) => {
-    if (error && error.code !== 'ENOENT') return restoreBatchError(500, 'operation failed')
+    if (error && !isRestoreConflict(error)) return restoreBatchError(500, 'operation failed')
     return restoreBatchError(409, blocked && !error ? BUSY : 'trash batch is no longer available')
   })
   if (result instanceof Error) throw result
@@ -2169,12 +2291,12 @@ function matchingBatch(batches, relative, planned = new Set(), planningBatch = n
 
 function planRestoreFile(batch, fileKey, file, root, planned, reserved, conflicts) {
   const dir = path.join(batch.dir, 'files')
-  checkBatch(batch)
   const { stat, value: identity } = fileIdentity(path.resolve(dir, file.path), dir)
   if (stat.size !== file.size) throw new Error('trash copy size changed')
   const absolute = workspacePath(root, file.path)
+  let parentStat = null
   try {
-    directory(path.dirname(absolute), false, root)
+    parentStat = directory(path.dirname(absolute), false, root)
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
   }
@@ -2183,16 +2305,18 @@ function planRestoreFile(batch, fileKey, file, root, planned, reserved, conflict
   if (conflicts(root, file.path, batch) || conflicts(root, target, batch)) throw new Error(PENDING)
   reserved.add(pathKey(destination))
   planned.add(fileKey)
-  return { stat, item: { path: file.path, target, identity } }
+  return { stat, item: { path: file.path, target, identity }, parentStat }
 }
 
-function executeRestoreBatch(batch, plan, logger, verifyGuard) {
+function executeRestoreBatch(batch, plan, logger, verifyGuard, preflightComplete = false) {
   const restored = []
   const failed = []
   let state
   try {
-    verifyGuard?.(BUSY)
-    checkBatch(batch)
+    if (!preflightComplete) {
+      verifyGuard?.(BUSY)
+      checkBatch(batch)
+    }
     state = startOperation(batch, 'restore', batch.manifest, plan.map(({ item }) => item))
   } catch (error) {
     const unresolved = recoverStartFailure(batch, logger)
@@ -2245,6 +2369,7 @@ function restoreBatches(root, wanted, logger, verifyGuard) {
       for (const [fileKey, file] of batch.files) {
         if (planned.has(fileKey) || (fileKey !== request && !fileKey.startsWith(request + '/'))) continue
         try {
+          checkBatch(batch)
           plan.push(planRestoreFile(batch, fileKey, file, root, planned, reserved, conflicts))
         } catch (error) {
           failed.push({ path: file.path, error: error.code === 'ENOENT' ? 'the trash copy is gone' : ioErrorReason(error) })

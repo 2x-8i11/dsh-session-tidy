@@ -459,7 +459,7 @@ test('a deletion failure counts only bytes unlinked and stops further eviction',
   const before = fs.readFileSync(oldest.manifest, 'utf8')
   const unlink = fs.unlinkSync
   const deleted = []
-  t.mock.method(fs, 'unlinkSync', (file) => {
+  const failEvictionUnlink = t.mock.method(fs, 'unlinkSync', (file) => {
     if (path.dirname(file) === oldest.files && deleted.length) {
       throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
     }
@@ -484,6 +484,7 @@ test('a deletion failure counts only bytes unlinked and stops further eviction',
   assert.deepEqual(secondSweep.failed, [])
   assert.deepEqual(secondSweep.dropped.map(({ id }) => id), ['middle'])
   assert.equal(fs.readFileSync(oldest.manifest, 'utf8'), before)
+  failEvictionUnlink.mock.restore()
   const restored = restoreFromTrash({ root, paths: [survivor] })
   assert.deepEqual(restored.failed, [])
   assert.equal(restored.restored.length, 1)
@@ -1232,7 +1233,8 @@ for (const kind of ['purge', 'restore']) {
       return rename(from, to)
     })
     const rejectLink = t.mock.method(fs, 'linkSync', (from, to) => {
-      if (path.basename(to) === 'manifest.json') failIO()
+      if (path.basename(to) === 'manifest.json'
+          || (kind === 'restore' && path.basename(from) === paths[1])) failIO()
       return link(from, to)
     })
     const result = kind === 'purge' ? moveToTrash({ root, paths, logger }) : restoreFromTrash({ root, paths, logger })
@@ -1332,13 +1334,13 @@ test('an EXDEV purge records the synced copy identity before removing the source
   assert.equal(fs.readFileSync(copy, 'utf8'), 'keep me')
 })
 
-for (const window of ['purge-before', 'purge-rename', 'purge-link', 'restore-rename', 'purge-reservation', 'restore-reservation']) {
+for (const window of ['purge-before', 'purge-rename', 'purge-link', 'restore-unlink', 'purge-reservation', 'restore-copy-open']) {
   test('a new process reconciles a crash at ' + window, () => {
     freshHome()
     const root = workspace()
     const restoring = window.startsWith('restore-')
     const beforeMove = window === 'purge-before'
-    const reservation = window.endsWith('-reservation')
+    const reservation = window.endsWith('-reservation') || window === 'restore-copy-open'
     if (restoring) {
       moveToTrash({ root, paths: ['deliverable.md'] })
       fs.writeFileSync(path.join(root, 'deliverable.md'), 'still here')
@@ -1347,16 +1349,23 @@ for (const window of ['purge-before', 'purge-rename', 'purge-link', 'restore-ren
       "import fs from 'node:fs'",
       "import path from 'node:path'",
       'import { moveToTrash, restoreFromTrash } from ' + JSON.stringify(new URL('../src/trash.js', import.meta.url).href),
-      'const method = ' + JSON.stringify(beforeMove || reservation ? 'openSync' : window === 'purge-link' ? 'linkSync' : 'renameSync'),
+      'const method = ' + JSON.stringify(beforeMove || reservation ? 'openSync' : window === 'purge-link' ? 'linkSync' : restoring ? 'unlinkSync' : 'renameSync'),
+      ...(restoring && reservation ? [
+        'const link = fs.linkSync',
+        'fs.linkSync = (from, to) => {',
+        '  if (path.basename(to) === "deliverable (restored 1).md") throw Object.assign(new Error(), { code: "EXDEV" })',
+        '  return link(from, to)',
+        '}',
+      ] : []),
       'const transfer = fs[method]',
       'fs[method] = (from, to, ...args) => {',
       ...(reservation ? ["  const fd = transfer(from, to, ...args)",
-        "  if (to === 'wx' && path.basename(from) === " + JSON.stringify(restoring ? 'deliverable (restored 1).md' : 'deliverable.md') + ') process.exit(73)',
+        "  if (to === " + JSON.stringify(restoring ? 'wx+' : 'wx') + " && path.basename(from) === " + JSON.stringify(restoring ? 'deliverable (restored 1).md' : 'deliverable.md') + ') process.exit(73)',
         '  return fd'] : [
       beforeMove ? "  if (to === 'wx' && path.basename(from) === 'deliverable.md') process.exit(73)" : '  transfer(from, to)',
       beforeMove ? '  return transfer(from, to, ...args)' :
-      '  if (path.basename(to) === ' + JSON.stringify(window === 'purge-link' ? 'manifest.json'
-        : restoring ? 'deliverable (restored 1).md' : 'deliverable.md') + ') process.exit(73)']),
+      '  if (path.basename(' + (restoring ? 'from' : 'to') + ') === ' + JSON.stringify(window === 'purge-link' ? 'manifest.json'
+        : 'deliverable.md') + ') process.exit(73)']),
       '}',
       (restoring ? 'restoreFromTrash' : 'moveToTrash') + '(' + JSON.stringify({ root, paths: ['deliverable.md'] }) + ')',
     ].join('\n')
@@ -1620,13 +1629,16 @@ for (const damage of ['corrupt', 'multiple']) {
 // ── Phase 3C: cross-device transfer, integrity, read-only, O(n) receipts ────
 
 function injectExdev(t, shouldFail) {
-  const rename = fs.renameSync
-  return t.mock.method(fs, 'renameSync', (from, to) => {
-    if (shouldFail(from, to)) {
-      throw Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
-    }
-    return rename(from, to)
+  const mocks = ['renameSync', 'linkSync'].map((method) => {
+    const transfer = fs[method]
+    return t.mock.method(fs, method, (from, to) => {
+      if (shouldFail(from, to)) {
+        throw Object.assign(new Error('cross-device link not permitted'), { code: 'EXDEV' })
+      }
+      return transfer(from, to)
+    })
   })
+  return { mock: { restore: () => mocks.forEach(({ mock }) => mock.restore()) } }
 }
 
 test('3C: EXDEV purge and restore handle large multi-chunk files with SHA-256 verification', (t) => {
@@ -1710,16 +1722,17 @@ for (const code of ['EACCES', 'EPERM', 'ENOENT', 'EBUSY']) {
       const root = workspace()
       const rel = 'deliverable.md'
       if (kind === 'restore') moveToTrash({ root, paths: [rel] })
-      const rename = fs.renameSync
+      const method = kind === 'restore' ? 'linkSync' : 'renameSync'
+      const transfer = fs[method]
       const copyFileSync = fs.copyFileSync
       const openSync = fs.openSync
       const writeSync = fs.writeSync
       let copied = false
-      t.mock.method(fs, 'renameSync', (from, to) => {
+      t.mock.method(fs, method, (from, to) => {
         if (path.basename(from) === rel && path.basename(to) !== 'manifest.json') {
           throw Object.assign(new Error('non-EXDEV ' + code), { code })
         }
-        return rename(from, to)
+        return transfer(from, to)
       })
       t.mock.method(fs, 'copyFileSync', (...args) => {
         copied = true
@@ -2189,13 +2202,16 @@ for (const kind of ['purge', 'restore']) {
         'const link = fs.linkSync',
         'let copyFd = -1, receiptFd = -1, syncedCopy = false, receiptSynced = false, journalUnlinked = false, manifestPublished = false',
         'fs.renameSync = (from, to) => {',
-        '  if (path.basename(from) === rel && path.basename(to) !== "manifest.json") {',
+        '  if (!restoring && path.basename(from) === rel && path.basename(to) !== "manifest.json") {',
         '    throw Object.assign(new Error("EXDEV"), { code: "EXDEV" })',
         '  }',
         '  rename(from, to)',
         '  if (stage === "manifest-before-journal-unlink" && path.basename(to) === "manifest.json") process.exit(75)',
         '}',
         'fs.linkSync = (from, to) => {',
+        '  if (restoring && path.basename(from) === rel && path.basename(to) === targetName) {',
+        '    throw Object.assign(new Error("EXDEV"), { code: "EXDEV" })',
+        '  }',
         '  link(from, to)',
         '  if (stage === "manifest-before-journal-unlink" && path.basename(to) === "manifest.json") process.exit(75)',
         '  if (path.basename(to) === "manifest.json") manifestPublished = true',
@@ -2655,13 +2671,13 @@ test('3C: orphan copy receipt partial-restore recovery preserves remaining files
     "import fs from 'node:fs'",
     "import path from 'node:path'",
     'import { restoreFromTrash } from ' + JSON.stringify(trashJs),
-    'const rename = fs.renameSync',
+    'const link = fs.linkSync',
     'const unlink = fs.unlinkSync',
-    'fs.renameSync = (from, to) => {',
+    'fs.linkSync = (from, to) => {',
     '  if (path.basename(from) === "deliverable.md" && path.basename(to) !== "manifest.json") {',
     '    throw Object.assign(new Error("EXDEV"), { code: "EXDEV" })',
     '  }',
-    '  return rename(from, to)',
+    '  return link(from, to)',
     '}',
     'fs.unlinkSync = (file) => {',
     '  unlink(file)',
@@ -3725,10 +3741,10 @@ test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
       'import { restoreTrashBatch } from ' + JSON.stringify(new URL('../src/trash.js', import.meta.url).href),
       'const input = ' + JSON.stringify(request),
       'const destination = path.join(input.root, input.paths[0])',
-      'const { openSync, renameSync } = fs',
-      stage === 'before-reservation'
-        ? 'fs.openSync = (file, flags, ...args) => { if (file === destination && flags === "wx") process.exit(73); return openSync(file, flags, ...args) }'
-        : 'fs.renameSync = (from, to) => { renameSync(from, to); if (to === destination) process.exit(73) }',
+      'const { linkSync, unlinkSync } = fs',
+      stage === 'before-link'
+        ? 'fs.linkSync = (from, to) => { if (to === destination) process.exit(73); return linkSync(from, to) }'
+        : 'fs.unlinkSync = (file) => { unlinkSync(file); if (path.basename(file) === input.paths[0]) process.exit(73) }',
       'restoreTrashBatch(input)',
     ].join('\n')
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', program], { encoding: 'utf8', timeout: 30000 })
@@ -3739,15 +3755,15 @@ test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
     const other = purge({ 'other.log': 'older' })
     const active = purge({ 'active.log': 'active' })
     ageBatch({ id: other.request.batchId }, 45)
-    const rename = fs.renameSync
+    const link = fs.linkSync
     let blocked
     let sweep
-    t.mock.method(fs, 'renameSync', (from, to) => {
+    t.mock.method(fs, 'linkSync', (from, to) => {
       if (from === active.copy('active.log')) {
         try { restoreTrashBatch(other.request) } catch (error) { blocked = error }
         sweep = sweepTrash({ maxDays: 1, maxBytes: 1 })
       }
-      return rename(from, to)
+      return link(from, to)
     })
     const result = restoreTrashBatch(active.request)
     assert.equal(blocked?.status, 409)
@@ -3764,7 +3780,7 @@ test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
 
   test('D2-T27 an unfinished operation blocks even a disjoint selection in its own batch', () => {
     const batch = purge({ 'first.log': 'first', 'other.log': 'other' })
-    interruptRestore({ ...batch.request, paths: ['first.log'] }, 'before-reservation')
+    interruptRestore({ ...batch.request, paths: ['first.log'] }, 'before-link')
     const journal = read(batch.journal)
     const manifest = read(batch.manifest)
     assert.throws(() => restoreTrashBatch({ ...batch.request, paths: ['other.log'] }), { status: 409 })
@@ -3787,7 +3803,7 @@ test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
       const selected = purge({ 'safe.log': 'safe', 'x.log': 'selected' })
       const independent = purge({ 'separate.log': 'unrelated' })
       if (renamed) fs.writeFileSync(target('x.log'), 'current')
-      interruptRestore(pending.request, 'before-reservation')
+      interruptRestore(pending.request, 'before-link')
       const journal = read(pending.journal)
       const manifest = read(selected.manifest)
       assert.throws(() => restoreTrashBatch(selected.request), { status: 409 })
@@ -3806,18 +3822,18 @@ test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
     })
   }
 
-  test('D2-T30 a competing writer wins the planned target before exclusive reservation', (t) => {
+  test('D2-T30 a competing writer wins the planned target before exclusive publication', (t) => {
     const batch = purge({ 'x.log': 'copy' })
     fs.writeFileSync(target('x.log'), 'current')
     const destination = target('x (restored 1).log')
-    const open = fs.openSync
+    const link = fs.linkSync
     let raced = false
-    t.mock.method(fs, 'openSync', (file, flags, ...args) => {
-      if (!raced && file === destination && flags === 'wx') {
+    t.mock.method(fs, 'linkSync', (from, file) => {
+      if (!raced && file === destination) {
         raced = true
         fs.writeFileSync(file, 'competitor', { flag: 'wx' })
       }
-      return open(file, flags, ...args)
+      return link(from, file)
     })
     const result = restoreTrashBatch(batch.request)
     assert.equal(raced, true)
@@ -3990,9 +4006,9 @@ test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
     assert.equal(read(batch.copy('untouched.log')), 'other')
   })
 
-  test('D2-T35 crash after the first rename reconciles only completed moves and never replays the rest', () => {
+  test('D2-T35 crash after the first source unlink reconciles only completed moves and never replays the rest', () => {
     const batch = purge({ 'a.log': 'first', 'b.log': 'second' })
-    interruptRestore(batch.request, 'after-rename')
+    interruptRestore(batch.request, 'after-unlink')
     expectPending(batch)
     assert.equal(fs.existsSync(batch.copy('a.log')), false)
     assert.equal(read(target('a.log')), 'first')
@@ -4038,23 +4054,19 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
     assert.equal(fs.existsSync(path.join(root, 'a.log')), false)
   }
 
-  test('D2-T41 a write after reservation must survive same-volume publication', (t) => {
+  test('D2-T41 a competing target claim must survive same-volume publication', (t) => {
     const batch = storedBatch(root, batchId)
     const destination = path.join(root, 'a.log')
     const source = path.join(batch.files, 'a.log')
     let raced = false
-    // Interleave at publication, after the last userspace check. Also cover
-    // exclusive link publication if it replaces the reservation + rename.
-    for (const method of ['renameSync', 'linkSync']) {
-      const publish = fs[method]
-      t.mock.method(fs, method, (from, to, ...args) => {
-        if (!raced && to === destination) {
-          fs.writeFileSync(to, 'competitor')
-          raced = true
-        }
-        return publish(from, to, ...args)
-      })
-    }
+    const link = fs.linkSync
+    t.mock.method(fs, 'linkSync', (from, to) => {
+      if (from === source && to === destination) {
+        fs.writeFileSync(to, 'competitor', { flag: 'wx' })
+        raced = true
+      }
+      return link(from, to)
+    })
     const result = attempt(['a.log'])
     assert.equal(raced, true, 'the concurrent write must reach the publication window')
     assert.equal(fs.readFileSync(destination, 'utf8'), 'competitor')
@@ -4067,11 +4079,11 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
     assert.equal(fs.readFileSync(source, 'utf8'), 'abc')
   })
 
-  for (const [title, parentChanged, duringRescan] of [
+  for (const [title, parentChanged, duringSourceCheck] of [
     ['D2-T42 a parent becoming a file during preflight blocks every move', true],
     ['D2-T43 a planned target claimed during preflight blocks every move', false],
-    ['D2-T48 a parent becoming a file during the final source scan blocks every move', true, true],
-    ['D2-T49 a target claimed during the final source scan blocks every move', false, true],
+    ['D2-T48 a parent becoming a file during the final source check blocks every move', true, true],
+    ['D2-T49 a target claimed during the final source check blocks every move', false, true],
   ]) {
     test(title, (t) => {
       const second = 'sub/b.log'
@@ -4089,14 +4101,12 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
         fs.writeFileSync(competitor, 'competitor', { flag: 'wx' })
         raced = true
       }
-      if (duringRescan) {
-        // The first traversal establishes the source snapshot. The second
-        // happens after planning, while the operation is still uncommitted.
-        const read = fs.readdirSync
-        let scans = 0
-        t.mock.method(fs, 'readdirSync', (dir, ...args) => {
-          if (dir === batch.files && ++scans === 2) claim()
-          return read(dir, ...args)
+      if (duringSourceCheck) {
+        const open = fs.openSync
+        let reads = 0
+        t.mock.method(fs, 'openSync', (file, ...args) => {
+          if (file === batch.manifest && ++reads === 2) claim()
+          return open(file, ...args)
         })
       } else {
         const lstat = fs.lstatSync
@@ -4116,28 +4126,29 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
     })
   }
 
-  for (const [id, code, occurrence] of [
-    ['D2-T44', 'EACCES', 1], ['D2-T45', 'EIO', 1],
-    // Each of the two source scans brackets its traversal with manifest reads.
-    ['D2-T50', 'EIO', 2], ['D2-T50', 'EACCES', 3],
-    ['D2-T50', 'EACCES', 4], ['D2-T50', 'EIO', 5],
+  for (const [id, code, method, entry, occurrence = 1] of [
+    ['D2-T44', 'EACCES', 'openSync', 'manifest'],
+    ['D2-T45', 'EIO', 'openSync', 'manifest'],
+    ['D2-T50', 'EIO', 'openSync', 'manifest', 2],
+    ['D2-T50', 'EACCES', 'openSync', 'copy'],
+    ['D2-T50', 'EIO', 'readdirSync', 'files'],
+    ['D2-T50', 'EMFILE', 'lstatSync', 'target'],
   ]) {
-    test(id + ' manifest open failure ' + code + ' on read ' + occurrence + ' returns a sanitized 500 without moving files', (t) => {
+    test(id + ' ' + code + ' on ' + entry + ' returns a sanitized 500 without moving files', (t) => {
       const batch = storedBatch(root, batchId)
       const manifest = fs.readFileSync(batch.manifest)
-      const open = fs.openSync
-      let injected = false
+      const watched = { ...batch, copy: path.join(batch.files, 'a.log'), target: path.join(root, 'a.log') }[entry]
+      const original = fs[method]
       let reads = 0
-      const mock = t.mock.method(fs, 'openSync', (file, ...args) => {
-        if (file === batch.manifest && ++reads >= occurrence) {
-          injected = true
+      const mock = t.mock.method(fs, method, (file, ...args) => {
+        if (file === watched && ++reads >= occurrence) {
           throw Object.assign(new Error(code + ': cannot read ' + file), { code })
         }
-        return open(file, ...args)
+        return original(file, ...args)
       })
       const result = attempt(['a.log'])
       mock.mock.restore()
-      assert.equal(injected, true)
+      assert.ok(reads >= occurrence)
       assertIntact(batch, manifest)
       assert.deepEqual(result, { status: 500, message: 'operation failed' })
     })
@@ -4148,28 +4159,21 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
     ['D2-T52', true, false], ['D2-T52', true, true],
   ]) {
     const api = legacy ? 'restoreFromTrash' : 'restoreTrashBatch'
-    const race = afterLink ? 'replacement after linking' : 'write before reservation removal'
+    const race = afterLink ? 'replacement after linking' : 'claim before linking'
     test(id + ' ' + api + ' preserves a competing ' + race, (t) => {
       const batch = storedBatch(root, batchId)
       const source = path.join(batch.files, 'a.log')
       const target = path.join(root, 'a.log')
-      const { unlinkSync, linkSync } = fs
+      const { linkSync, openSync } = fs
+      let copied = false
+      t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+        if (file === target && flags === 'wx+') copied = true
+        return openSync(file, flags, ...args)
+      })
       let raced = false
-      if (!afterLink) {
-        t.mock.method(fs, 'unlinkSync', (file) => {
-          if (!raced && file === target) {
-            // Write to the existing reservation without creating a missing file.
-            fs.writeFileSync(file, 'competitor', { flag: 'r+' })
-            raced = true
-          }
-          return unlinkSync(file)
-        })
-      }
       t.mock.method(fs, 'linkSync', (from, to) => {
         if (from !== source || to !== target || raced) return linkSync(from, to)
         if (!afterLink) {
-          // Direct exclusive publication without a placeholder must also
-          // respect a writer that claims the vacant name just before linking.
           fs.writeFileSync(to, 'competitor', { flag: 'wx' })
           raced = true
           return linkSync(from, to)
@@ -4184,6 +4188,7 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
       const input = { root, batchId, paths: ['a.log'] }
       const result = legacy ? restoreFromTrash({ root, paths: input.paths }) : restoreTrashBatch(input)
       assert.equal(raced, true, race)
+      assert.equal(copied, false)
       function checkBoth() {
         assert.equal(fs.readFileSync(target, 'utf8'), 'competitor')
         assert.equal(fs.readFileSync(source, 'utf8'), 'abc')
@@ -4194,6 +4199,170 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
       assert.equal(result.pending, true)
       assert.equal(reconcileTrash(), 1)
       checkBoth()
+    })
+  }
+
+  test('same-volume restore uses only a direct hard link and source unlink', (t) => {
+    const batch = storedBatch(root, batchId)
+    const source = path.join(batch.files, 'a.log')
+    const target = path.join(root, 'a.log')
+    const actions = []
+    let scans = 0
+    const read = fs.readdirSync
+    t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+      if (dir === batch.files && actions.length === 0) scans += 1
+      return read(dir, ...args)
+    })
+    for (const method of ['openSync', 'linkSync', 'renameSync', 'unlinkSync']) {
+      const original = fs[method]
+      t.mock.method(fs, method, (from, to, ...args) => {
+        if (method === 'openSync' ? from === target && to !== 'r'
+          : from === source || from === target || to === target) actions.push(method)
+        return original(from, ...(method === 'unlinkSync' ? [] : [to, ...args]))
+      })
+    }
+    const result = attempt(['a.log'])
+    assert.deepEqual(result.receipt.restored, [{ path: 'a.log', to: 'a.log' }])
+    assert.equal(result.receipt.pending, false)
+    assert.deepEqual(actions, ['linkSync', 'unlinkSync'])
+    assert.equal(scans, 1)
+    assert.equal(fs.readFileSync(target, 'utf8'), 'abc')
+    assert.equal(fs.statSync(target).nlink, 1)
+  })
+
+  test('restore falls back to exclusive copy when linking returns ENOTSUP, EOPNOTSUPP, or ENOSYS', (t) => {
+    for (const code of ['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']) {
+      freshHome()
+      const ws = workspace()
+      const batch = storedBatch(ws, batchId)
+      const source = path.join(batch.files, 'a.log')
+      const target = path.join(ws, 'a.log')
+      const { linkSync, openSync } = fs
+      const writes = []
+      t.mock.method(fs, 'linkSync', (from, to) => {
+        if (from === source && to === target) throw Object.assign(new Error(code), { code })
+        return linkSync(from, to)
+      })
+      t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+        if (file === target && flags !== 'r') writes.push(flags)
+        return openSync(file, flags, ...args)
+      })
+      const result = restoreTrashBatch({ root: ws, batchId, paths: ['a.log'] })
+      t.mock.restoreAll()
+      assert.deepEqual(result.restored, [{ path: 'a.log', to: 'a.log' }], code)
+      assert.equal(result.pending, false, code)
+      assert.deepEqual(writes, ['wx+'], code)
+      assert.equal(fs.readFileSync(target, 'utf8'), 'abc', code)
+      assert.equal(fs.existsSync(source), false, code)
+    }
+  })
+
+  test('restore aborts fallback copy when destination parent is replaced before ENOTSUP', (t) => {
+    for (const legacy of [false, true]) {
+      freshHome()
+      const ws = workspace()
+      const batch = storedBatch(ws, batchId, { files: [{ path: 'sub/b.log', size: 3 }] })
+      fs.unlinkSync(path.join(batch.files, 'a.log'))
+      fs.mkdirSync(path.join(batch.files, 'sub'))
+      const source = path.join(batch.files, 'sub/b.log')
+      fs.writeFileSync(source, 'xyz')
+      const subDir = path.join(ws, 'sub')
+      fs.mkdirSync(subDir)
+      const target = path.join(ws, 'sub/b.log')
+      const { linkSync, openSync } = fs
+      let copied = false
+      let swapped = false
+      t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+        if (file === target && flags === 'wx+') copied = true
+        return openSync(file, flags, ...args)
+      })
+      t.mock.method(fs, 'linkSync', (from, to) => {
+        if (from === source && to === target) {
+          fs.renameSync(subDir, path.join(ws, 'sub-original'))
+          fs.mkdirSync(subDir)
+          swapped = true
+          throw Object.assign(new Error('not supported'), { code: 'ENOTSUP' })
+        }
+        return linkSync(from, to)
+      })
+      const result = legacy
+        ? restoreFromTrash({ root: ws, paths: ['sub/b.log'] })
+        : restoreTrashBatch({ root: ws, batchId, paths: ['sub/b.log'] })
+      t.mock.restoreAll()
+      const label = legacy ? 'restoreFromTrash' : 'restoreTrashBatch'
+      assert.equal(swapped, true, label)
+      assert.equal(copied, false, label)
+      assert.equal(fs.existsSync(target), false, label)
+      assert.deepEqual(fs.readdirSync(subDir), [], label)
+      assert.equal(fs.readFileSync(source, 'utf8'), 'xyz', label)
+      assert.deepEqual(result.restored, [], label)
+      assert.deepEqual(result.failed.map(({ path: p }) => p), ['sub/b.log'], label)
+      assert.equal(result.pending, true, label)
+      assert.equal(fs.existsSync(path.join(batch.dir, 'operation.json')), true, label)
+      assert.equal(reconcileTrash(), 0, label)
+      assert.equal(fs.readFileSync(source, 'utf8'), 'xyz', label)
+      assert.equal(fs.existsSync(target), false, label)
+    }
+  })
+
+  test('restore rejects batch when a second source changes during the final manifest read', (t) => {
+    const batch = storedBatch(root, batchId, {
+      files: [{ path: 'a.log', size: 3 }, { path: 'sub/b.log', size: 3 }],
+    })
+    fs.mkdirSync(path.join(batch.files, 'sub'))
+    const second = path.join(batch.files, 'sub/b.log')
+    fs.writeFileSync(second, 'xyz')
+    const manifest = fs.readFileSync(batch.manifest)
+    const { openSync } = fs
+    let reads = 0
+    let mutated = false
+    t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === batch.manifest && ++reads === 2) {
+        fs.renameSync(second, path.join(process.env.DSH_HOME, 'saved-b.log'))
+        fs.writeFileSync(second, 'uvw')
+        mutated = true
+      }
+      return openSync(file, ...args)
+    })
+    const result = attempt(['a.log', 'sub/b.log'])
+    t.mock.restoreAll()
+    assert.equal(mutated, true)
+    assert.equal(result.status, 409, JSON.stringify(result))
+    assertIntact(batch, manifest)
+    assert.equal(fs.existsSync(path.join(root, 'sub', 'b.log')), false)
+  })
+
+  for (const change of ['post-link EXDEV', 'third link', 'same-size content change']) {
+    test('restore retains both names after ' + change, (t) => {
+      const batch = storedBatch(root, batchId)
+      const source = path.join(batch.files, 'a.log')
+      const target = path.join(root, 'a.log')
+      const extra = path.join(root, 'extra.log')
+      const { linkSync, lstatSync } = fs
+      let published = false
+      t.mock.method(fs, 'linkSync', (from, to) => {
+        linkSync(from, to)
+        if (from !== source || to !== target) return
+        published = true
+        if (change === 'third link') linkSync(from, extra)
+        if (change === 'same-size content change') fs.writeFileSync(to, 'xyz')
+      })
+      t.mock.method(fs, 'lstatSync', (file, ...args) => {
+        if (published && file === target && change === 'post-link EXDEV') {
+          throw Object.assign(new Error('post-link failure'), { code: 'EXDEV' })
+        }
+        return lstatSync(file, ...args)
+      })
+      const result = attempt(['a.log'])
+      t.mock.restoreAll()
+      assert.equal(published, true)
+      assert.deepEqual(result.receipt.restored, [])
+      assert.equal(result.receipt.pending, true)
+      assert.equal(reconcileTrash(), 1)
+      const data = change === 'same-size content change' ? 'xyz' : 'abc'
+      assert.equal(fs.readFileSync(source, 'utf8'), data)
+      assert.equal(fs.readFileSync(target, 'utf8'), data)
+      assert.equal(fs.statSync(source).nlink, change === 'third link' ? 3 : 2)
     })
   }
 
