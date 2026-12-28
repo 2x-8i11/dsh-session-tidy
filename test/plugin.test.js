@@ -631,6 +631,8 @@ async function callRoute(routes, method, url, headers, body) {
   req.method = method
   req.url = url
   req.headers = headers
+  req.destroyed = false
+  req.destroy = () => { req.destroyed = true }
   const chunks = []
   const res = {
     statusCode: 0,
@@ -653,7 +655,7 @@ async function callRoute(routes, method, url, headers, body) {
   if (body !== undefined) {
     req.emit('data', Buffer.from(body))
   }
-  req.emit('end')
+  if (!req.destroyed) req.emit('end')
   await done
   const text = Buffer.concat(chunks).toString('utf8')
   let parsed
@@ -662,7 +664,7 @@ async function callRoute(routes, method, url, headers, body) {
   } catch {
     parsed = { text }
   }
-  return { status: res.statusCode, body: parsed }
+  return { status: res.statusCode, headers: res.headers, body: parsed }
 }
 
 test('the settings route reads and writes the retention policy', async () => {
@@ -1472,4 +1474,477 @@ test('4A: cold no-baseline session present only in session_projcache works in bo
   const listing = await tool.execute({ mode: 'list', sessionId }, {})
   assert.match(listing, /baseline captured: never/)
   assert.match(listing, /cold-artifact\.log/)
+})
+
+test.describe('D3 trash HTTP routes', async () => {
+  const { diagnosticText } = await import('../src/diagnostics.js')
+  const { moveToTrash, pluginHome, reconcileTrash, trashRoot } = await import('../src/trash.js')
+  const BASE = '/plugins/dsh-session-tidy'
+  const LIST_ROUTE = BASE + '/trash-batches'
+  const RESTORE_ROUTE = BASE + '/restore'
+  const JSON_HEADERS = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+  const GET_HEADERS = { host: '127.0.0.1:3080' }
+
+  let savedHome
+  let currentHome
+  test.beforeEach(() => {
+    savedHome = process.env.DSH_HOME
+    currentHome = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-d3-'))
+    process.env.DSH_HOME = currentHome
+  })
+  test.afterEach(() => {
+    process.env.DSH_HOME = savedHome
+    fs.rmSync(currentHome, { recursive: true, force: true })
+  })
+
+  function seedFiles(ws, files) {
+    for (const [relative, content] of Object.entries(files)) {
+      const target = path.join(ws, relative)
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, content)
+    }
+  }
+
+  function purgeFiles(ws, files, sessionId = 'd3-session') {
+    seedFiles(ws, files)
+    const outcome = moveToTrash({ root: ws, sessionId, paths: Object.keys(files) })
+    assert.ok(outcome.manifest, JSON.stringify(outcome))
+    return outcome.manifest
+  }
+
+  function rewriteManifest(batchId, patch) {
+    const file = path.join(trashRoot(), batchId, 'manifest.json')
+    const current = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const next = { ...current, ...patch }
+    fs.writeFileSync(file, JSON.stringify(next, null, 2))
+    return next
+  }
+
+  test('D3-T01 exact route registration and per-request admission before body or trash IO', async (t) => {
+    let reply = 401
+    let admitCalls = 0
+    const seen = []
+    const { ctx, web } = fakeContextWithWeb({
+      connection: {
+        admit() {
+          admitCalls += 1
+          throw new Error('admit must not be called')
+        },
+        requestRejection(req) {
+          seen.push(req.url)
+          if (reply === 'throw') throw new Error('boom')
+          return reply
+        },
+      },
+    })
+    apply(ctx, {})
+    assert.equal(web.routes.get(LIST_ROUTE)?.kind, 'exact')
+    assert.equal(web.routes.get(RESTORE_ROUTE)?.kind, 'exact')
+
+    const root = trashRoot()
+    let trashAccesses = 0
+    const { readdirSync, lstatSync } = fs
+    t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+      if (typeof dir === 'string' && dir.startsWith(root)) trashAccesses += 1
+      return readdirSync(dir, ...args)
+    })
+    t.mock.method(fs, 'lstatSync', (file, ...args) => {
+      if (typeof file === 'string' && file.startsWith(root)) trashAccesses += 1
+      return lstatSync(file, ...args)
+    })
+
+    for (const [code, text] of [[401, 'unauthorized'], [403, 'forbidden']]) {
+      reply = code
+      const listRes = await callRoute(web.routes, 'GET', LIST_ROUTE, GET_HEADERS)
+      assert.equal(listRes.status, code)
+      assert.equal(listRes.body.text, text)
+      assert.equal(listRes.headers['cache-control'], 'no-store')
+
+      const restoreRes = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS, '{}')
+      assert.equal(restoreRes.status, code)
+      assert.equal(restoreRes.body.text, text)
+      assert.equal(restoreRes.headers['cache-control'], 'no-store')
+    }
+
+    reply = 'throw'
+    const fallbackCases = [
+      {},
+      { host: 'attacker.example', 'content-type': 'application/json' },
+      { host: '127.0.0.1:3080', origin: 'http://evil.example', 'content-type': 'application/json' },
+      { host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site', 'content-type': 'application/json' },
+    ]
+    for (const headers of fallbackCases) {
+      const listRes = await callRoute(web.routes, 'GET', LIST_ROUTE, headers)
+      assert.equal(listRes.status, 403)
+      const restoreRes = await callRoute(web.routes, 'POST', RESTORE_ROUTE, headers, '{}')
+      assert.equal(restoreRes.status, 403)
+    }
+
+    const noConn = fakeContextWithWeb()
+    apply(noConn.ctx, {})
+    for (const headers of fallbackCases) {
+      const listRes = await callRoute(noConn.web.routes, 'GET', LIST_ROUTE, headers)
+      assert.equal(listRes.status, 403)
+      const restoreRes = await callRoute(noConn.web.routes, 'POST', RESTORE_ROUTE, headers, '{}')
+      assert.equal(restoreRes.status, 403)
+    }
+
+    assert.equal(admitCalls, 0)
+    assert.equal(trashAccesses, 0)
+    assert.ok(seen.length >= 12)
+  })
+
+  test('D3-T02 method, content-type, body size limit, and JSON object validation', async (t) => {
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+    const root = trashRoot()
+    let trashAccesses = 0
+    const { readdirSync } = fs
+    t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+      if (typeof dir === 'string' && dir.startsWith(root)) trashAccesses += 1
+      return readdirSync(dir, ...args)
+    })
+
+    for (const method of ['POST', 'PUT', 'DELETE', 'HEAD']) {
+      const res = await callRoute(web.routes, method, LIST_ROUTE, JSON_HEADERS, '{}')
+      assert.equal(res.status, 405, LIST_ROUTE + ' ' + method)
+      assert.deepEqual(res.body, { error: 'GET required' })
+      assert.notEqual(diagnosticText(res.body.error), '未知原因')
+    }
+
+    for (const method of ['GET', 'PUT', 'DELETE']) {
+      const res = await callRoute(web.routes, method, RESTORE_ROUTE, GET_HEADERS)
+      assert.equal(res.status, 405, RESTORE_ROUTE + ' ' + method)
+      assert.deepEqual(res.body, { error: 'POST required' })
+    }
+
+    for (const headers of [GET_HEADERS, { ...GET_HEADERS, 'content-type': 'text/plain' }]) {
+      const res = await callRoute(web.routes, 'POST', RESTORE_ROUTE, headers, '{}')
+      assert.equal(res.status, 415)
+      assert.deepEqual(res.body, { error: 'application/json required' })
+    }
+
+    const oversized = JSON.stringify({ batchId: 'b', root: workspace(), paths: ['a'.repeat(65 * 1024)] })
+    const tooLarge = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS, oversized)
+    assert.equal(tooLarge.status, 413)
+    assert.deepEqual(tooLarge.body, { error: 'body too large' })
+
+    for (const raw of ['{broken', 'null', '[]', '"str"', '123']) {
+      const res = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS, raw)
+      assert.equal(res.status, 400, raw)
+      assert.deepEqual(res.body, { error: 'body is not JSON' })
+    }
+
+    assert.equal(trashAccesses, 0)
+  })
+
+  test('D3-T03 GET /trash-batches is read-only, distinguishes empty vs missing root, sorts valid batches newest-first, and sanitizes abnormal/pending counts', async () => {
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+
+    const missing = await callRoute(web.routes, 'GET', LIST_ROUTE, GET_HEADERS)
+    assert.equal(missing.status, 200)
+    assert.equal(missing.headers['cache-control'], 'no-store')
+    assert.equal(missing.headers['x-content-type-options'], 'nosniff')
+    assert.deepEqual(missing.body, {
+      batches: [],
+      summary: { batches: 0, files: 0, bytes: 0, abnormal: 0, pending: 0 },
+    })
+    assert.equal(fs.existsSync(trashRoot()), false)
+
+    fs.mkdirSync(trashRoot(), { recursive: true })
+    const empty = await callRoute(web.routes, 'GET', LIST_ROUTE, GET_HEADERS)
+    assert.equal(empty.status, 200)
+    assert.deepEqual(empty.body, missing.body)
+
+    const ws = workspace()
+    const batchA = purgeFiles(ws, { 'out/report.txt': 'from-A', 'out/a.log': 'log-A' }, 'session-a')
+    rewriteManifest(batchA.id, { createdAt: '2020-01-01T00:00:00.000Z' })
+    const batchB = purgeFiles(ws, { 'out/report.txt': 'from-B' }, 'session-b')
+    rewriteManifest(batchB.id, { createdAt: '2026-01-01T00:00:00.000Z' })
+
+    const brokenDir = path.join(trashRoot(), 'broken-batch')
+    fs.mkdirSync(brokenDir)
+    fs.writeFileSync(path.join(brokenDir, 'manifest.json'), 'secret-abnormal-marker')
+
+    const pendingDir = path.join(trashRoot(), 'pending-batch')
+    fs.mkdirSync(pendingDir)
+    fs.writeFileSync(path.join(pendingDir, 'operation.json'), 'secret-pending-marker')
+    fs.writeFileSync(path.join(pendingDir, '.copies-00000000-0000-4000-8000-000000000000.jsonl'), 'secret-pending-marker\n')
+
+    const res = await callRoute(web.routes, 'GET', LIST_ROUTE, GET_HEADERS)
+    assert.equal(res.status, 200)
+    assert.deepEqual(Object.keys(res.body).sort(), ['batches', 'summary'])
+    assert.deepEqual(res.body.batches.map((b) => b.batchId), [batchB.id, batchA.id])
+    for (const batch of res.body.batches) {
+      assert.deepEqual(Object.keys(batch).sort(), ['batchId', 'bytes', 'createdAt', 'files', 'root', 'sessionId'])
+      for (const file of batch.files) {
+        assert.deepEqual(Object.keys(file).sort(), ['path', 'size'])
+      }
+    }
+    assert.deepEqual(res.body.summary, {
+      batches: 2,
+      files: 3,
+      bytes: batchA.bytes + batchB.bytes,
+      abnormal: 2,
+      pending: 1,
+    })
+
+    const serialized = JSON.stringify(res.body)
+    for (const leak of [trashRoot(), 'operation.json', '.copies-', 'secret-abnormal-marker', 'secret-pending-marker']) {
+      assert.equal(serialized.includes(leak), false, 'response leaked ' + leak)
+    }
+    assert.equal(fs.existsSync(path.join(trashRoot(), batchA.id)), true)
+    assert.equal(fs.readFileSync(path.join(pendingDir, 'operation.json'), 'utf8'), 'secret-pending-marker')
+  })
+
+  test('D3-T04 GET /trash-batches returns sanitized 500 when trash root is unreadable', async (t) => {
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+    const root = trashRoot()
+    fs.mkdirSync(root, { recursive: true })
+
+    for (const [code, expected] of [['EACCES', 'permission denied'], ['EIO', 'operation failed']]) {
+      const { readdirSync } = fs
+      const mock = t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+        if (dir === root) throw Object.assign(new Error('private-secret-' + code + ' ' + root), { code })
+        return readdirSync(dir, ...args)
+      })
+      const res = await callRoute(web.routes, 'GET', LIST_ROUTE, GET_HEADERS)
+      mock.mock.restore()
+      assert.equal(res.status, 500, code)
+      assert.deepEqual(res.body, { error: expected }, code)
+      const serialized = JSON.stringify(res.body)
+      assert.equal(serialized.includes(root), false, code)
+      assert.equal(serialized.includes('private-secret'), false, code)
+    }
+  })
+
+  test('D3-T05 POST /restore restores exact selection from targeted older batch with auto-rename, forward-slash relative receipt, and zero sweep', async () => {
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+
+    const otherWs = workspace()
+    const expired = purgeFiles(otherWs, { 'old.log': 'expired' }, 'expired')
+    rewriteManifest(expired.id, { createdAt: '2000-01-01T00:00:00.000Z' })
+
+    const ws = workspace()
+    const batchA = purgeFiles(ws, { 'out/report.txt': 'from-A', 'out/stay.log': 'stay' }, 'batch-a')
+    rewriteManifest(batchA.id, { createdAt: '2020-01-01T00:00:00.000Z' })
+    const batchB = purgeFiles(ws, { 'out/report.txt': 'from-B' }, 'batch-b')
+    rewriteManifest(batchB.id, { createdAt: '2026-01-01T00:00:00.000Z' })
+
+    seedFiles(ws, { 'out/report.txt': 'current-workspace' })
+    const res = await callRoute(
+      web.routes,
+      'POST',
+      RESTORE_ROUTE,
+      { host: '127.0.0.1:3080', 'content-type': 'application/json; charset=utf-8' },
+      JSON.stringify({ batchId: batchA.id, root: ws, paths: ['out/report.txt'], ignoredExtra: true }),
+    )
+    assert.equal(res.status, 200)
+    assert.equal(res.headers['cache-control'], 'no-store')
+    assert.equal(res.headers['x-content-type-options'], 'nosniff')
+    assert.deepEqual(res.body, {
+      batchId: batchA.id,
+      restored: [{ path: 'out/report.txt', to: 'out/report (restored 1).txt' }],
+      failed: [],
+      pending: false,
+    })
+    assert.equal(fs.readFileSync(path.join(ws, 'out', 'report.txt'), 'utf8'), 'current-workspace')
+    assert.equal(fs.readFileSync(path.join(ws, 'out', 'report (restored 1).txt'), 'utf8'), 'from-A')
+    assert.equal(fs.readFileSync(path.join(trashRoot(), batchB.id, 'files', 'out', 'report.txt'), 'utf8'), 'from-B')
+    assert.equal(fs.readFileSync(path.join(trashRoot(), batchA.id, 'files', 'out', 'stay.log'), 'utf8'), 'stay')
+    assert.equal(fs.readFileSync(path.join(trashRoot(), expired.id, 'files', 'old.log'), 'utf8'), 'expired')
+  })
+
+  test('D3-T06 POST /restore rejects invalid fields and mixed invalid paths with 400 and zero moves', async () => {
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+
+    const ws = workspace()
+    const batch = purgeFiles(ws, { 'out/report.txt': 'from-A', 'out/second.log': 'second' })
+    const manifestBefore = fs.readFileSync(path.join(trashRoot(), batch.id, 'manifest.json'))
+
+    const badPayloads = [
+      { batchId: '', root: ws, paths: ['out/report.txt'] },
+      { batchId: '../escape', root: ws, paths: ['out/report.txt'] },
+      { batchId: 123, root: ws, paths: ['out/report.txt'] },
+      { root: ws, paths: ['out/report.txt'] },
+      { batchId: batch.id, root: '', paths: ['out/report.txt'] },
+      { batchId: batch.id, root: 'relative/dir', paths: ['out/report.txt'] },
+      { batchId: batch.id, root: null, paths: ['out/report.txt'] },
+      { batchId: batch.id, root: path.join(pluginHome(), 'nested'), paths: ['out/report.txt'] },
+      { batchId: batch.id, root: ws, paths: [] },
+      { batchId: batch.id, root: ws, paths: 'out/report.txt' },
+      { batchId: batch.id, root: ws },
+      { batchId: batch.id, root: ws, paths: ['out/report.txt', 'out/not-in-batch.txt'] },
+      { batchId: batch.id, root: ws, paths: ['out/report.txt', 'out'] },
+      { batchId: batch.id, root: ws, paths: ['out/report.txt', '../outside.txt'] },
+      { batchId: batch.id, root: ws, paths: ['out/report.txt', 'out\\report.txt'] },
+      { batchId: batch.id, root: ws, paths: ['out/report.txt', ' out/report.txt'] },
+      { batchId: batch.id, root: ws, paths: ['out/report.txt', 'OUT/report.txt'] },
+    ]
+    for (const payload of badPayloads) {
+      const res = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS, JSON.stringify(payload))
+      assert.equal(res.status, 400, JSON.stringify(payload))
+      assert.equal(typeof res.body.error, 'string', JSON.stringify(payload))
+      assert.notEqual(diagnosticText(res.body.error), '未知原因', JSON.stringify(res.body))
+      assert.equal(res.body.error.includes(trashRoot()), false, JSON.stringify(res.body))
+      assert.equal(res.body.error.includes(ws), false, JSON.stringify(res.body))
+    }
+    assert.equal(fs.existsSync(path.join(ws, 'out', 'report.txt')), false)
+    assert.equal(fs.existsSync(path.join(ws, 'out', 'second.log')), false)
+    assert.deepEqual(fs.readFileSync(path.join(trashRoot(), batch.id, 'manifest.json')), manifestBefore)
+  })
+
+  test('D3-T07 POST /restore returns 409 with zero moves on stale/mismatched/conflicting batch and never falls back to another batch', async (t) => {
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+
+    const ws = workspace()
+    const otherWs = workspace()
+    const batch = purgeFiles(ws, { 'a.log': 'first', 'sub/b.log': 'second' })
+
+    const missing = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS,
+      JSON.stringify({ batchId: 'does-not-exist', root: ws, paths: ['a.log'] }))
+    assert.equal(missing.status, 409)
+    assert.deepEqual(missing.body, { error: 'trash batch is no longer available' })
+    assert.notEqual(diagnosticText(missing.body.error), '未知原因')
+    assert.equal(fs.existsSync(path.join(ws, 'a.log')), false)
+
+    const mismatch = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS,
+      JSON.stringify({ batchId: batch.id, root: otherWs, paths: ['a.log'] }))
+    assert.equal(mismatch.status, 409)
+    assert.deepEqual(mismatch.body, { error: 'trash batch belongs to a different workspace' })
+    assert.notEqual(diagnosticText(mismatch.body.error), '未知原因')
+    assert.equal(fs.existsSync(path.join(ws, 'a.log')), false)
+    assert.equal(fs.existsSync(path.join(otherWs, 'a.log')), false)
+
+    const journal = path.join(trashRoot(), batch.id, 'operation.json')
+    fs.writeFileSync(journal, 'pending-record')
+    const pendingRes = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS,
+      JSON.stringify({ batchId: batch.id, root: ws, paths: ['a.log'] }))
+    assert.equal(pendingRes.status, 409)
+    assert.notEqual(diagnosticText(pendingRes.body.error), '未知原因')
+    assert.equal(fs.existsSync(path.join(ws, 'a.log')), false)
+    fs.unlinkSync(journal)
+
+    const targetB = path.join(ws, 'sub', 'b.log')
+    fs.mkdirSync(path.dirname(targetB), { recursive: true })
+    const { lstatSync, openSync } = fs
+    let racedDest = false
+    const destMock = t.mock.method(fs, 'lstatSync', (file, ...args) => {
+      const stat = lstatSync(file, ...args)
+      if (!racedDest && file === targetB && !stat) {
+        fs.writeFileSync(targetB, 'competitor', { flag: 'wx' })
+        racedDest = true
+      }
+      return stat
+    })
+    const destConflict = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS,
+      JSON.stringify({ batchId: batch.id, root: ws, paths: ['a.log', 'sub/b.log'] }))
+    destMock.mock.restore()
+    assert.equal(racedDest, true)
+    assert.equal(destConflict.status, 409)
+    assert.deepEqual(destConflict.body, { error: 'destination already exists' })
+    assert.notEqual(diagnosticText(destConflict.body.error), '未知原因')
+    assert.equal(fs.existsSync(path.join(ws, 'a.log')), false)
+    assert.equal(fs.readFileSync(targetB, 'utf8'), 'competitor')
+    fs.unlinkSync(targetB)
+
+    const manifestFile = path.join(trashRoot(), batch.id, 'manifest.json')
+    const secondCopy = path.join(trashRoot(), batch.id, 'files', 'sub', 'b.log')
+    let reads = 0
+    let mutated = false
+    const readMock = t.mock.method(fs, 'openSync', (file, ...args) => {
+      if (file === manifestFile && ++reads === 2) {
+        fs.renameSync(secondCopy, path.join(currentHome, 'saved-b.log'))
+        fs.writeFileSync(secondCopy, 'mutated')
+        mutated = true
+      }
+      return openSync(file, ...args)
+    })
+    const changedRes = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS,
+      JSON.stringify({ batchId: batch.id, root: ws, paths: ['a.log', 'sub/b.log'] }))
+    readMock.mock.restore()
+    assert.equal(mutated, true)
+    assert.equal(changedRes.status, 409)
+    assert.deepEqual(changedRes.body, { error: 'trash batch changed' })
+    assert.notEqual(diagnosticText(changedRes.body.error), '未知原因')
+    assert.equal(fs.existsSync(path.join(ws, 'a.log')), false)
+    assert.equal(fs.existsSync(targetB), false)
+  })
+
+  test('D3-T08 POST /restore returns sanitized 500 on preflight I/O error and sanitized 200 partial/pending receipts on execution failure', async (t) => {
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+
+    const ws = workspace()
+    const batch = purgeFiles(ws, { 'a.log': 'aaa', 'b.log': 'bbb' })
+    const manifestFile = path.join(trashRoot(), batch.id, 'manifest.json')
+    const { openSync, linkSync, lstatSync } = fs
+
+    for (const code of ['EIO', 'EACCES']) {
+      const mock = t.mock.method(fs, 'openSync', (file, ...args) => {
+        if (file === manifestFile) throw Object.assign(new Error('private-secret-marker ' + trashRoot()), { code })
+        return openSync(file, ...args)
+      })
+      const res = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS,
+        JSON.stringify({ batchId: batch.id, root: ws, paths: ['a.log'] }))
+      mock.mock.restore()
+      assert.equal(res.status, 500, code)
+      assert.deepEqual(res.body, { error: 'operation failed' }, code)
+      assert.equal(fs.existsSync(path.join(ws, 'a.log')), false, code)
+    }
+
+    const sourceB = path.join(trashRoot(), batch.id, 'files', 'b.log')
+    const busyMock = t.mock.method(fs, 'linkSync', (from, to) => {
+      if (from === sourceB) throw Object.assign(new Error('private-secret-busy ' + trashRoot()), { code: 'EBUSY' })
+      return linkSync(from, to)
+    })
+    const partial = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS,
+      JSON.stringify({ batchId: batch.id, root: ws, paths: ['a.log', 'b.log'] }))
+    busyMock.mock.restore()
+    assert.equal(partial.status, 200)
+    assert.deepEqual(Object.keys(partial.body).sort(), ['batchId', 'failed', 'pending', 'restored'])
+    assert.deepEqual(partial.body, {
+      batchId: batch.id,
+      restored: [{ path: 'a.log', to: 'a.log' }],
+      failed: [{ path: 'b.log', error: 'file busy' }],
+      pending: false,
+    })
+    assert.equal(JSON.stringify(partial.body).includes('private-secret-busy'), false)
+    assert.equal(JSON.stringify(partial.body).includes(trashRoot()), false)
+
+    const targetB = path.join(ws, 'b.log')
+    let linked = false
+    const pendingLinkMock = t.mock.method(fs, 'linkSync', (from, to) => {
+      linkSync(from, to)
+      if (from === sourceB && to === targetB) linked = true
+    })
+    const pendingStatMock = t.mock.method(fs, 'lstatSync', (file, ...args) => {
+      if (linked && file === targetB) throw Object.assign(new Error('private-secret-stat ' + trashRoot()), { code: 'EIO' })
+      return lstatSync(file, ...args)
+    })
+    const pendingRes = await callRoute(web.routes, 'POST', RESTORE_ROUTE, JSON_HEADERS,
+      JSON.stringify({ batchId: batch.id, root: ws, paths: ['b.log'] }))
+    pendingLinkMock.mock.restore()
+    pendingStatMock.mock.restore()
+    assert.equal(linked, true)
+    assert.equal(pendingRes.status, 200)
+    assert.deepEqual(pendingRes.body, {
+      batchId: batch.id,
+      restored: [],
+      failed: [{ path: 'b.log', error: 'trash manifest update is awaiting verification' }],
+      pending: true,
+    })
+    const pendingText = JSON.stringify(pendingRes.body)
+    assert.equal(pendingText.includes('private-secret-stat'), false)
+    assert.equal(pendingText.includes(trashRoot()), false)
+    assert.equal(pendingText.includes('operation.json'), false)
+    assert.equal(reconcileTrash(), 1)
+    assert.equal(fs.readFileSync(sourceB, 'utf8'), 'bbb')
+    assert.equal(fs.readFileSync(targetB, 'utf8'), 'bbb')
+  })
 })

@@ -21,7 +21,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { candidatesInWindow, captureBaseline, diffSnapshots } from './ledger.js'
-import { DEFAULT_RETENTION, dedupePaths, dshHome, hasBaseline, isSafeSessionId, moveToTrash, readRetention, reconcileTrash, restoreFromTrash, sweepTrash, trashRoot, trashSummary, writeBaseline, writeRetention } from './trash.js'
+import { DEFAULT_RETENTION, dedupePaths, dshHome, hasBaseline, isSafeSessionId, listRestorableBatches, moveToTrash, readRetention, reconcileTrash, restoreFromTrash, restoreTrashBatch, sweepTrash, trashRoot, trashSummary, writeBaseline, writeRetention } from './trash.js'
 import { diagnostic, diagnosticText, displayRelativePath, sweepNotice, trashStatsText, verifyCopies } from './diagnostics.js'
 import { ARCHIVE_MODES, createAnalyzer, listSessionsPage, resolveSessionMetadata, resolveSessionTitle } from './analyze.js'
 import { DEFAULT_PREFERENCES, readModelCatalog, readPreferences, writePreferences } from './preferences.js'
@@ -636,6 +636,40 @@ export function apply(ctx, rawConfig) {
     route(API_BASE + '/purge', async (req, res) => {
       const body = await readJsonBody(req)
       sendJSON(res, 200, analyzer.purge({ analysisId: body.analysisId, paths: body.paths, digest: body.digest }))
+    })
+
+    // Read-only trash batch listing for the restore browser. It never sweeps,
+    // reconciles, or creates the trash directory.
+    route(API_BASE + '/trash-batches', async (req, res) => {
+      if (req.method !== 'GET') {
+        sendJSON(res, 405, { error: 'GET required' })
+        return
+      }
+      const inventory = listRestorableBatches()
+      if (inventory.available === false) {
+        sendJSON(res, 500, { error: diagnostic(inventory.error) })
+        return
+      }
+      sendJSON(res, 200, { batches: inventory.batches, summary: inventory.summary })
+    })
+
+    // Restore an exact selection from one explicitly named batch. The body is
+    // validated before touching the trash, and receipts expose only whitelisted
+    // fields and diagnostics.
+    route(API_BASE + '/restore', async (req, res) => {
+      const body = await readJsonBody(req)
+      const receipt = restoreTrashBatch({
+        batchId: body.batchId,
+        root: body.root,
+        paths: body.paths,
+        logger: ctx.logger,
+      })
+      sendJSON(res, 200, {
+        batchId: receipt.batchId,
+        restored: receipt.restored.map(({ path: p, to }) => ({ path: p, to })),
+        failed: receipt.failed.map(({ path: p, error }) => ({ path: p, error: diagnostic(error) })),
+        pending: Boolean(receipt.pending),
+      })
     })
 
     route(API_BASE + '/retention', async (req, res) => {
