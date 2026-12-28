@@ -6,7 +6,7 @@
 [![License: MIT](https://img.shields.io/github/license/2x-8i11/dsh-session-tidy)](https://github.com/2x-8i11/dsh-session-tidy/blob/main/LICENSE)
 [![Release](https://img.shields.io/github/v/release/2x-8i11/dsh-session-tidy)](https://github.com/2x-8i11/dsh-session-tidy/releases)
 
-会话清扫是 DeepSeek Harness（DSH）插件。它可以结合工作区规则与LLM智能分析，找出工作区里新增或改动的文件，整理临时脚本、日志和中间产物。
+会话清扫是 DeepSeek Harness（DSH）插件。它可以结合工作区规则与LLM智能分析，找出工作区里新增或改动的文件，清理临时脚本、日志和中间产物。
 
 兼容 DSH `>=0.4.0-rc.1 <0.5.0`，Node.js 版本要求跟随兼容的 DSH 官方版本。
 
