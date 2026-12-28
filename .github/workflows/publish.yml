@@ -1,0 +1,70 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: npm-publish
+      url: https://www.npmjs.com/package/@2x-8i11/dsh-session-tidy
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.x'
+          cache: npm
+          # Do not set registry-url or NODE_AUTH_TOKEN when using npm OIDC Trusted Publishing.
+
+      - name: Print runtime versions
+        run: |
+          node -v
+          npm -v
+
+      - name: Verify release tag matches package.json version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          node --input-type=module -e "import fs from 'node:fs'; const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); const expected = 'v' + pkg.version; if (process.env.RELEASE_TAG !== expected) { console.error('Release tag mismatch:', process.env.RELEASE_TAG, '!==', expected); process.exit(1); }"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check host exports and client bundle presence
+        run: npm run check
+
+      - name: Verify client bundle is up to date
+        run: npm run build:check
+
+      - name: Run tests
+        run: npm test
+
+      - name: Ensure working tree is clean
+        run: |
+          node --input-type=module -e "import { execFileSync } from 'node:child_process'; const out = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' }); if (out.trim()) { console.error(out); process.exit(1); }"
+
+      - name: Publish to npm
+        env:
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          node --input-type=module -e "import fs from 'node:fs'; import { execFileSync } from 'node:child_process'; const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); const prerelease = process.env.IS_PRERELEASE === 'true' || String(pkg.version || '').includes('-'); const args = ['publish', '--provenance', '--access', 'public']; if (prerelease) args.push('--tag', 'next'); execFileSync('npm', args, { stdio: 'inherit' });"
