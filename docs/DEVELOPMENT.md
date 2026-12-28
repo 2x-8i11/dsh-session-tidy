@@ -321,3 +321,113 @@ npm test
 - **非整 MB 与共享配置**（`src/client/settings/SettingsPage.js`、`src/client/settings/model.js`、`src/trash.js`、`src/preferences.js`）。旧容量按原字节保留，未编辑时失焦不会触发保存，编辑后的输入按整数 MB 校验。通知把非整 MB 显示为两位小数。两处写入分别读已有配置再合并，共用固定名 `config.json.tmp`，多进程同时写入可能发生竞争。
 - **会话列表性能**（`src/analyze.js`）。`listSessionsPage` 每次请求都会扫描 `DSH_HOME/sessions` 并同步读取日志文件 mtime，扫描开销随目录增长。
 - **截断与摘要**（`src/analyze.js`、`src/trash.js`）。面板已有固定截断提示；候选结果只有 `truncated`，没有 `total`、`shown`、`omitted`，也没有区分扫描预算与展示上限。当前 `digestOf` 为 32 位清单摘要，v1 回收站 manifest 未记录内容哈希。
+
+## 12. #1 回收站批次浏览与恢复（v0.8.0 设计草案）
+
+对应 [GitHub Issue #1](https://github.com/2x-8i11/dsh-session-tidy/issues/1)。以已发布的 0.7.0 为基线，可独立于 #2 交付，兼容 v1 回收站，零新增依赖。以下接口、交互和验收项均为拟议。
+
+### 12.1 现状与拟议的批次语义
+
+0.7.0 面板没有恢复入口，工具 `cleanup_files` 通过 [`restoreFromTrash`](../src/trash.js) 按工作区恢复。`matchingBatch` 对每个请求路径选最新命中批次，接受精确路径及目录前缀。例如旧批次 A 和新批次 B 都有 `out/report.txt`，用户在 A 勾选该文件，调用旧入口却会恢复 B 的版本。若传 `out`，还会恢复 B 内其他命中该前缀的文件。保留工具入口及其语义，面板使用独立的批次接口。
+
+- 在 [`src/trash.js`](../src/trash.js) 新增 `listRestorableBatches` 和 `restoreTrashBatch`。从 `trashSummary` 提取共享的只读扫描，复用 `pendingBatches`、`readBatch`、`verifiedBatchTree`。只列清单与目录树通过校验的有效批次及文件；异常批次仅计数，`pending` 是 `abnormal` 的子集。根目录不存在或可读但为空时返回空列表；根目录不可读时返回错误。扫描禁止触发清退、对账写入或创建目录。
+- `restoreTrashBatch` 在 `withTrashGuard` 内按 `batchId` 重新读取清单、核对清单 `root`、重验目录树和待核实冲突，并预检全部源和目标。仅接受非空的精确清单文件路径数组，拒绝空白、首尾空白、重复、大小写冲突、目录前缀、越界、链接、非普通文件、异常或待核实批次及冲突项。任一项失败即拒绝整批，零移动。批次失效时禁止回退到旧工具语义或其他批次。
+- 预检通过后复用 `freeTarget`、`startOperation`、`runTransfer`，沿用跨盘安全转移和崩溃对账。重名自动改名；目标文件禁止覆盖。执行阶段可能部分成功，逐项报告已恢复的最终路径及失败原因，保留待核实标记。v1 无内容哈希，结构和文件身份校验无法证明内容与移入时完全相同。
+
+### 12.2 拟议 HTTP 契约
+
+由 [`src/index.js`](../src/index.js) 精确注册，在读取请求正文或访问回收站前逐请求执行 §6 的准入校验。
+
+`GET /plugins/dsh-session-tidy/trash-batches` 返回 200 示例
+
+```json
+{
+  "batches": [
+    {
+      "batchId": "batch-b",
+      "createdAt": "2026-12-28T02:00:00.000Z",
+      "root": "E:\\work\\demo",
+      "sessionId": "session-demo",
+      "bytes": 768,
+      "files": [
+        { "path": "out/report.txt", "size": 512 },
+        { "path": "out/trace.log", "size": 256 }
+      ]
+    }
+  ],
+  "summary": { "batches": 1, "files": 2, "bytes": 768, "abnormal": 2, "pending": 1 }
+}
+```
+
+`POST /plugins/dsh-session-tidy/restore` 请求示例
+
+```json
+{
+  "batchId": "batch-b",
+  "root": "E:\\work\\demo",
+  "paths": ["out/report.txt", "out/trace.log"]
+}
+```
+
+返回 200 的逐项回执示例
+
+```json
+{
+  "batchId": "batch-b",
+  "restored": [{ "path": "out/report.txt", "to": "out/report (restored 1).txt" }],
+  "failed": [{ "path": "out/trace.log", "error": "文件转移失败" }],
+  "pending": false
+}
+```
+
+`root` 是供确认和批次绑定的清单工作区路径；`files[].path`、`paths[]`、回执的 `path` 和 `to` 均相对于该工作区。响应只暴露约定字段和白名单诊断，回收站物理路径、内部操作记录、文件内容和异常堆栈均脱敏。状态码沿用 §6 的正文与准入规则。
+
+| 状态 | 含义 |
+|---|---|
+| 200 | 列表可读（包括空列表），或恢复已进入执行阶段并返回逐项回执 |
+| 400 | JSON、字段或精确路径校验失败 |
+| 401 / 403 | 未认证 / 请求未获准入 |
+| 405 | 方法不支持 |
+| 409 | 批次或清单根已失效、状态已变化或存在待核实冲突；预检零移动 |
+| 413 / 415 | 正文超过上限 / 正文类型不支持 |
+| 500 | 回收站不可读或宿主发生意外错误，返回通用诊断 |
+
+### 12.3 拟议面板交互
+
+```text
+[分析详情] [全部会话] [回收站]
+                       [刷新]  异常与待核实数量
+                       ▸ 批次 B  工作区 · 时间 · 文件数 · 大小
+                       ▾ 批次 A  工作区 · 时间 · 文件数 · 大小
+                         [ ] 全选本批  [ ] out/report.txt
+                       已选 0 个 · 0 B  [取消选择] [恢复所选]
+```
+
+- 无当前会话也可浏览。批次按创建时间倒序、默认折叠，手动刷新，区分加载、空列表和读取失败，提示异常数及其中待核实数。默认全不勾，支持单批全选，有选择时禁用其他批次勾选。实时展示已选数量与大小，「取消选择」清空勾选并解除其他批次的禁选。刷新列表（含提交后刷新）、关闭面板和重开面板时均清空选择。
+- 复用主题确认框，禁用 `window.confirm`。框内显示批次工作区、时间、所选数量与大小，说明重名自动改名且禁止覆盖。打开时将焦点置于取消按钮，Tab 与 Shift+Tab 在框内循环，Esc 取消，关闭后归还焦点。确认快照绑定批次、工作区、选择及列表刷新代次，任一变化即失效。
+- 确认后锁定发送，阻止连点或关闭重开导致重复提交。按全部成功、部分成功、全部失败、待核实四态显示回执，待核实优先并保留逐项结果。逐项显示已恢复文件的实际目标相对路径，含自动改名后的路径。提交后刷新列表，刷新失败也保留回执。用请求代次忽略迟到的读响应和已关闭面板的状态更新；面板重开重新读取，不重发原请求。回执丢失时提示结果未知并刷新核对，禁止自动重试。
+
+| 客户端文件 | 职责 |
+|---|---|
+| [`api.js`](../src/client/api.js) | 封装同源列表与恢复请求，传递状态码和脱敏诊断 |
+| [`Panel.js`](../src/client/panel/Panel.js)、[`views.js`](../src/client/panel/views.js) | 接入第三页签，分派视图和挂接确认框 |
+| [`dialogs.js`](../src/client/panel/dialogs.js) | 渲染恢复确认内容，沿用键盘和焦点管理 |
+| 新增 `src/client/panel/useTrash.js` | 管理读取和刷新、单批选择、确认快照、发送锁与回执 |
+| 新增 `src/client/panel/trashView.js` | 直接渲染批次、文件、选择摘要、异常与回执 |
+| [`icons.js`](../src/client/icons.js)、[`theme.js`](../src/client/theme.js) | 按需复用或补充内联 SVG 和宿主主题映射 |
+
+状态流为进入页签 → 读取 → 展开并选择单批 → 生成确认快照 → 复核快照并锁定发送 → 保留回执并刷新。按最小 React 运行时约束使用直接渲染函数和自定义 hook，effect 依赖先声明。样式沿用宿主 `--dsw-alias-*`、`--dsw-radius-*`、`--dsw-elevation-*`、`--dsw-mask-blur`，禁用 `dsh-client-ui-primitives`、自定蓝色和固定 rgba 底色。
+
+### 12.4 待验收与拆分
+
+| 层次 | 待验证 |
+|---|---|
+| [`trash.test.js`](../test/trash.test.js) | v1 扫描只读，统计一致，异常仅计数，待核实为子集，不可读与空有别；同路径新旧批次精确恢复，工具语义保持；批次、根、路径、链接及待核实冲突整批预检零移动，无回退；重名、同盘与跨盘、部分失败、崩溃对账、恢复与清退互斥 |
+| [`plugin.test.js`](../test/plugin.test.js) | 路由与逐请求准入、全部状态码、请求体限额、脱敏和相对回执；空列表、扫描失败、批次失效和混合非法项零移动 |
+| [`client.test.js`](../test/client.test.js) | 三页签、无会话、排序折叠与刷新、异常提示、默认空选、单批选择及数量大小、主题确认和 Esc/Tab 焦点、四态回执及刷新失败、迟到响应、失效确认、发送去重、关闭重开、丢失回执无自动重试 |
+| 构建与全量回归 | `npm run build`、`npm run build:check`、`npm run check`、`npm test` |
+| 真实宿主 | 获授权后按本机约定重载，核验版本和运行状态；检查深浅色、窄屏、长路径、大批次、无会话、同盘和跨盘恢复、重名改名、异常及待核实统计 |
+
+D1 提取只读扫描和批次列表 → D2 实现精确恢复并独立安全复核 → D3 接入 HTTP → D4 接入浏览和选择 → D5 接入确认、回执和刷新 → D6 独立审查、回归与实机验收 → D7 同步文档、版本和构建产物。
+
+首版排除跨批次恢复、自选恢复目录、覆盖或强制恢复、永久删除或清空、文件预览或比较、搜索筛选和回收站格式升级。
