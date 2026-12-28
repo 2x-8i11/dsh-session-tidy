@@ -11,10 +11,13 @@
 
 | 路径 | 作用 |
 |---|---|
-| [src/index.js](../src/index.js) | 宿主入口：导出 `name = 'session-tidy'` 与 `apply(ctx, rawConfig)`；启动时对当前插件回收站执行对账；监听 `session/event` 的 `turn/start` 拍基线；注册 `cleanup_files` 工具；注册 `/plugins/dsh-session-tidy/*` 全部 HTTP 路由；启动 3 秒后清扫回收站。 |
+| [src/index.js](../src/index.js) | 宿主入口：导出 `name = 'session-tidy'` 与 `apply(ctx, rawConfig)`；启动时对当前插件回收站执行对账；监听 `session/event` 的 `turn/start` 拍基线；注册 `cleanup_files` 工具；注册 `/plugins/dsh-session-tidy/*` 全部 HTTP 路由（含 `GET /trash-batches` 与 `POST /restore`）；统一实现逐请求准入与 `readJsonBody` 的 64 KiB 正文上限、超限 413 与有界排空；启动 3 秒后清扫回收站。 |
 | [src/analyze.js](../src/analyze.js) | 候选收集、`readRules` / `matchGlob` / `classifyByRule`、模型路由（`resolveModelRoute`）、`askModel`、深摘录（`digestTranscript` / `readTranscript`）、JSON 解析（`parseModelJson`）、`runAnalysis`、`createAnalyzer`、`listSessions`。 |
 | [src/ledger.js](../src/ledger.js) | 基线遍历 `captureBaseline`、`diffSnapshots`、`candidatesInWindow`、路径越界与链接检查、`resolveInside`、`isLink`。 |
-| [src/trash.js](../src/trash.js) | `DSH_HOME` / 数据目录、`readRetention` / `writeRetention`、`sweepTrash`、`moveToTrash`、`restoreFromTrash`、`trashSummary`。 |
+| [src/trash.js](../src/trash.js) | `DSH_HOME` / 数据目录、`readRetention` / `writeRetention`、`sweepTrash`、`moveToTrash`、旧工具入口 `restoreFromTrash`、只读批次列表 `listRestorableBatches`、指定批次精确恢复 `restoreTrashBatch`、`trashSummary`、操作记录与清单发布、恢复/清理文件发布和对账。 |
+| [src/client/panel/useTrash.js](../src/client/panel/useTrash.js) | 回收站页签的自定义 hook：批次读取与代次保护、加载/错误/空列表、展开与单批互斥选择、恢复确认快照与失效复核、跨关闭重开的单飞锁、四态及拒绝/未知回执、提交后独立刷新与焦点归还目标。 |
+| [src/client/panel/trashView.js](../src/client/panel/trashView.js) | 回收站页签的直接渲染函数：批次折叠、全选与文件选择、选择摘要、异常/待核实提示、加载/错误/空态、恢复回执与刷新失败重试。 |
+| [src/client/api.js](../src/client/api.js)、[src/client/panel/format.js](../src/client/panel/format.js)、[src/client/panel/dialogs.js](../src/client/panel/dialogs.js) | 回收站列表与恢复请求封装、选择指纹与回执校验、统一时间格式，以及恢复确认对话框的直接渲染和焦点陷阱。 |
 | [src/preferences.js](../src/preferences.js) | `panel` / `analysis` 偏好默认值、校验与原子写入；`readModelCatalog`；`checkFixedRoute`。 |
 | [src/client/](../src/client/) → [dist/client.js](../dist/client.js) | 客户端拆分为多个 ES 模块（`index.js`、`constants.js`、`theme.js`、`icons.js`、`api.js`、`store.js`、`entries.js`、`panel/*`、`settings/*`），由 [scripts/build-client.mjs](../scripts/build-client.mjs)（`esbuild` devDependency）打包为 `window.__ModuleLoader__.load({ id: 'dsh-session-tidy', factory })` 形式；末尾暴露 `__test` 供测试调用。 |
 | [test/](../test/) | 7 个 `node:test` 测试文件，详见[测试](#9-测试)。 |
@@ -30,7 +33,7 @@
 - 侧边栏会话菜单入口挂在 `sidebar.workspaces.session.menu.item`（id `session-tidy`，order 500，宿主 `dsh-client-ui-workspace/src/client/contract/slots.ts`）。它使用宿主提供的 `sessionId` / `displayTitle`、`useMenuOpenState`（点击后 setter(false) 关闭共享菜单）和全局 `useSessions`（`SessionListState.byId` 中以 `retainedBy.mainView > 0` 识别当前会话；侧/子会话沿 `parentId` 回溯到普通会话，与侧边栏行高亮一致；只读元数据，不保留或切换会话）。菜单项是原生 `role="menuitem"` 按钮，文案「分析会话文件」，左侧复用同一个 16px `SparkleIcon`；没有 `sessionId` 时返回 `null`，不关闭菜单也不发请求。旧宿主没有该插槽或同步拒绝注册时由 try/catch 隔离，原有入口照常注册。
 - 面板挂在 `shell.overlay`，通过模块级 `panelState` 与 `publish()` 和头部按钮同步。遮罩为全屏 fixed、`z-index: 1000`、`bg-mask-1` 加 `--dsw-mask-blur`；卡片水平居中，宽 `min(720px, 100%)`、`maxHeight: 100%`，使用 `--dsw-alias-bg-layer-2`（暗色回退 `#2c2c2e`）、`--dsw-radius-panel`（回退 28px）、`--dsw-elevation-prominent`。
 - 字号走 16/14/13/12/11 刻度；按钮 sm 28px / md 36px。页签是分段控件，底槽 `bg-module-platform`，选中 `bg-layer-3` 加细边；徽标用语义色加 `color-mix(in srgb, 语义色 10%/12%, transparent)` 的宿主 Tag 配方；选中行用 `button-ghost-active-fill/border`，不自造蓝色；只有「建议清理」分组垫 6% danger 淡底。标题栏与侧边栏会话菜单共用同一个 `SparkleIcon`（16px，两颗空心四角星），与设置图标一样均为内联 SVG，不引 `dsh-client-ui-primitives`；菜单项按宿主 `Menu.module.css` 的 .item 配方（13px 文字、34px 最小行高、6px 间距、radius-md、悬停/焦点用交互底色 token）渲染，不改变共享菜单的键盘逻辑。
-- 面板标题「会话清扫」，页签「分析详情」/「全部会话」，右上角 ✕ 或 Escape 关闭，点遮罩也关闭。
+- 面板标题「会话清扫」，页签顺序为「分析详情」/「全部会话」/「回收站」，右上角 ✕ 或 Escape 关闭，点遮罩也关闭。
 
 「分析详情」的内容顺序：
 
@@ -45,6 +48,9 @@
 - 运行中显示阶段、已用秒数和「取消」；已取消/失败面板停在对应结论并提供「重新分析」；自动分析关闭且无任务时显示「分析本会话」；结果为空时显示「这个会话没有需要清点的产物。」。关闭「打开面板时自动分析」只抑制标题栏打开面板时的自动启动，`分析本会话`、侧边栏「分析会话文件」与「全部会话」每行的「分析」是显式动作，仍会启动并调用模型；面板每次打开读一次 `/preferences`（打开时清掉缓存值，标题栏入口等这次读取完成再决定是否自动启动；侧边栏显式点击不等偏好读取，直接启动所点会话一次）。
 - 自动分析只在每次真正打开面板时按偏好启动一次；`openPanel` / `openPanelForSession` 每次分配新的 opening id，关闭再开、标题栏重开或侧边栏显式点击会重置旧目标、结果和勾选。侧边栏入口只对点击的 `sessionId` 启动一次 `/analyze` 并直接进入分析详情，不受 autoAnalyze=false 或偏好晚到影响；标题、工作区、重新分析和清理都绑定这个目标。面板记录的 `currentSessionId` 是打开时宿主的真实当前会话（侧边栏入口来自 `useSessions` 的 mainView 行，标题栏入口来自会话级 `sessionId`），徽标用它区分「当前会话 / 其他会话」，不会把所点的其他会话当成当前；没有当前会话时仍可分析。切回「分析详情」、偏好晚到或当前会话分析已完成都不会重启自动分析或覆盖显式选择。每次 `startAnalysis` 递增一个运行代次：`/analyze` 启动响应、轮询、取消后的回读、清理后的 `/analysis` 刷新都核对代次，过期回调不更新结果、勾选或底部提示；清理请求仍使用触发时捕获的 `analysisId` + 结果 `digest`。
 - 「全部会话」支持按归档范围筛选，并在该范围内按标题、工作区路径或会话 ID 搜索。宿主按最后活跃倒序返回最多 100 条匹配结果，计数显示匹配总数。客户端可按最后活跃、创建时间、标题、工作区名或工作区路径切换升降序；「分析」指向所选行，会话缺少工作区路径或已有任务运行时禁用。
+- 「回收站」页签在没有当前会话时也可浏览：进入页签（或带该页签重开/刷新当前打开周期）时按列表代次读取 `GET /trash-batches`，顶部「刷新」可重新读取。默认显示加载态，读取失败显示中文原因与「重试」，空列表与异常提示分开；批次按创建时间倒序（同时间按批次 ID 倒序）且默认折叠，展开后才渲染文件行。批次与文件默认全不勾，支持单批全选；已有选择时其他批次的复选框禁用，取消最后一项或取消全选后解除其他批次禁选。选择摘要实时显示数量与格式化字节；取消选择清空勾选。成功刷新替换列表时清空失效选择并移除已不存在的展开批次，过期响应由请求代次丢弃；提交后的自动刷新与独立重试刷新不会清空恢复回执。
+- 恢复确认使用主题化 `role="alertdialog"` / `aria-modal="true"` 模态框（不使用 `window.confirm`），显示批次工作区、批次时间、所选文件数量与总大小，并说明原位置重名会自动改名且不会覆盖、取消不会改动文件。打开时焦点在「取消」，Tab / Shift+Tab 在两个按钮间循环，Esc、取消按钮与遮罩（仅 `target === currentTarget` 时）取消；空 Enter 不会提交。确认提交后按钮禁用并显示「恢复中…」，单飞锁阻止连点与重放，关闭再重开期间不会重发原请求。确认快照绑定打开的 opening、回收站页签、批次 ID、工作区根、创建时间、排序路径集合、列表代次、数量与字节；选择、刷新、切页签以及关闭或重开都会使未提交确认失效，旧点击处理器再次调用也会被同步复核拒绝。当前打开周期内，满足现有失效处理条件时才显示确认失效提示；面板关闭、重新打开或 opening 变化时，生命周期重置会清空确认状态与提示，重新打开后不会保留上一打开周期的提示。
+- 恢复完成后按当前有效请求的逐项回执显示全部成功、部分成功、全部失败、待核实、预检拒绝或结果未知；待核实优先并保留全部已恢复/失败明细，展示实际改名后的目标相对路径与 `verifyCopies` 核对提示。400/409 预检拒绝显示白名单中文诊断与未移动提示；500、网络失败或非法 200 回执显示结果未知且禁止自动重试，只刷新列表供核对。提交结束会清空选择并自动刷新列表，刷新失败保留恢复回执并单独显示刷新失败提示与重试。焦点按关闭原因归还：取消/Esc/遮罩回到「恢复所选」，有效提交完成回到回收站顶部「刷新」；面板关闭、重开、切页签后的迟到响应以及独立刷新不触发聚焦。
 - 清理使用插件自己的主题化模态确认框（`role="alertdialog"`、`aria-modal="true"`，不再调用 `window.confirm`）：默认焦点在「取消」，取消/Esc/点遮罩/空 Enter 都不调用 `/purge`，Tab / Shift+Tab 在确认框内循环；显示选中文件数、格式化字节与时间近似条数（沿用「其中 N 条是时间近似」）。确认绑定打开代次、目标、分析运行代次、`analysisId`、`digest` 与选择指纹，提交前任意变化使旧确认失效；提交期间按钮禁用并显示「处理中…」防止重复 `/purge`，完成后与失败后正确释放锁。每次打开确认框实时读取宿主 `GET /retention?policyOnly=1` 生成保留策略说明（`maxDays>0` 显示准确天数，`maxBytes>0` 显示准确容量，0 时省略对应限制，说明容量超限从最旧批次整批清除且最新一批始终保留；读取失败时不承诺具体天数/容量并提示查看设置）。
 
 ### 设置页
@@ -79,29 +85,37 @@
 - `plan` 的起点优先取会话 header 的 `createdAt` / `startedAt` / `time` 或会话对象的 `createdAt`，取不到再看 `DSH_HOME/sessions/<slug>/<sessionId>/` 目录的 birthtime（不足则 ctime）。有基线且比起点晚 **60 秒**以上时补时间近似；没有基线时按起点之后的 mtime 列近似项。列表文本会打印 created / changed / before-snapshot 计数、`+` / `~` / `?` 行、各段最多 200 条、总数超过 400 的截断说明，以及 `warning: the walk hit its budget; this list may be incomplete`。
 - `list`：返回上述文本。
 - `purge`：只接受本次 `plan` 列出的路径（added + modified + approximate）；未知路径写 `refused`，全部未命中则不移任何文件。仅已生成确认清单时调用 `sweepTrash()`。输出移入数量、字节数、安全相对路径及 refused/failed，清退受阻单独报告。清单待核实时提示先核对两份可能不完整的文件。其路径校验依据是当场 `plan`，没有 `analysisId` / `digest`。
-- `restore`：`paths` 必填；调用 `restoreFromTrash({ root, paths })`，输出已恢复的原相对路径与目标相对路径，以及 failed 原因。
+- `restore`：`paths` 必填；调用 `restoreFromTrash({ root, paths })`，输出已恢复的原相对路径与目标相对路径，以及 failed 原因。旧工具按工作区、每个路径或目录前缀匹配最新命中批次，详见 §3.4。
 - `trash`：输出当前策略、正常批次及容量、异常项及其中待核实的数量、计入容量上限的有效批次及容量，以及最近一次清退受阻状态。统计不可读时显示读取失败。
 - 不使用 `rm` / `Remove-Item` / `git clean`。传入未知 `mode` 时实际会落到 `list` 分支（实现细节）。
 
 ### 3.4 回收站
 
-- 数据目录由 `DSH_HOME` 决定，默认是 `~/.dsh`；插件数据在 `<DSH_HOME>/session-tidy/`：`baselines/`、`trash/`、`config.json`。启动时仅处理当前插件数据目录。批次目录 `<trash>/<batch>/files/<相对路径>` 加 `manifest.json`（`version: 1`、`id`、`createdAt`、`sequence`、`sessionId`、`root`、`note`、`bytes`、`files: [{path, size}]`）。批次目录通过独占创建预留，遇到同名时重试。`createdAt` 相同时按 `sequence` 从大到小排序，同序号再按批次 ID 倒序排列。序号由各宿主进程独立递增，同一进程内可区分同毫秒批次的先后，跨进程或重启前后的真实创建顺序无法由序号保证。
-- `moveToTrash`：校验规范相对路径及工作区、回收站路径的逐级目录，拒绝链接、越界和非普通文件。路径不存在时写入 `failed`。POSIX 支持普通文件名中的冒号，仍拒绝盘符路径。独占预留目标名后用 `renameSync` 保留相对路径；仅明确的 `EXDEV` 进入跨磁盘复制流程，分块复制（64 KiB 有界内存）、在关闭可写句柄前同步、尽可能保留时间戳并恢复源文件权限（权限设置失败时中止复制；移入尝试清理插件私有半成品，恢复保留工作区目标供核对）、校验目标副本大小/SHA-256/文件身份并确认源文件未变，再将副本身份追加写入 `.copies-<token>.jsonl` 持久化后才移除源文件。Windows 上只读文件跨盘移入/恢复前直接失败，不修改源文件权限。搬完清理空掉的工作区父目录（到根为止）。已移动的条目始终通过 `moved` 返回。清单待核实时返回 `manifest: null`、`pending: true` 和批次 ID。
-- 移入和恢复先在批次内独占写入唯一临时文件并同步，再用无覆盖硬链接原子发布 `operation.json`，回读校验通过才转移文件。硬链接不可用时，移入和恢复均在文件转移前失败。跨盘复制成功的副本身份按行追加并同步到同批次唯一的 `.copies-<token>.jsonl`，批量操作不再逐项重写 `operation.json`（累计写入量为 O(n)）。多个正式记录或异常 `.copies-*` 文件会隔离该批次并发出脱敏告警。重启时，仅有临时名的记录不能授权转移。截断记录可清理，完整但无法校验的记录连同同批次暂存文件保留。有两个名称时，只有确认两者指向同一个有效记录才移除临时名。记录绑定工作区和批次目录身份，保存原始清单及其身份或预期的首次发布状态、候选条目、实际恢复目标名和源文件身份（设备、inode、时间、大小、SHA-256）。预写失败时逐项报告，文件留在原处。v1 清单经同目录唯一临时文件独占写入并 `fsync`，首次通过独占硬链接原子发布，替换时通过 `rename` 发布。支持打开目录的平台还同步目录项。Windows 上同步文件内容，Node 无法打开目录进行同步，因此断电后的目录项持久性由文件系统决定。
-- 清单发布失败时立即重新对账。宿主启动时执行对账，每轮清扫前也执行。只有在清单仍处于记录的原始或预期状态，且每条转移都能凭源、目标和文件身份确认已完成或未开始时，才发布或确认清单，先移除 `operation.json` 再移除 `.copies-<token>.jsonl`。若崩溃发生在移除 `operation.json` 与 `.copies-<token>.jsonl` 之间，启动对账会核对孤立副本记录与当前清单及磁盘文件身份，全部吻合后才清理该记录（并在恢复清空批次时移除空批次）。对账只修正元数据，不补做文件转移。双存、双失、文件变化、链接、访问失败、截断或异常记录都会保留现有副本和记录，并以批次数脱敏告警。操作条目内出现 `copy` 字段时按异常记录隔离，跨盘副本身份仅从 `.copies-<token>.jsonl` 读取。待核实批次排除在清退之外，原路径和计划恢复目标均阻止冲突操作。记录损坏、不可读或有多份时，通过校验的清单，或与批次及工作区目录身份吻合的记录，只用于辨认工作区。已更新的清单可能缺少已恢复的原路径和重名目标，因此暂停可辨认工作区内的移入和恢复，其他工作区可继续操作。完全无法定位时，保留批次和脱敏告警，允许新移入，也允许从能确认较新的批次恢复。恢复请求若只能匹配可能更旧或无法排序的批次，则暂停该请求，以免取回较旧的同名文件。目标占位创建后、重命名前崩溃会留下源文件和零字节占位。对账按双存保留两者和记录，不自动移除占位或撤销操作。缺少操作记录的异常批次也受清退校验保护。
-- 文件转移、对账和清扫共用回收站目录内的进程占用标记。进程先发布唯一标记再检查其他持有者，遇到活跃或无法确认退出的进程时返回或跳过。确认持有者已退出后可跳过残留标记。常规只读列表仍只读取已发布的清单。
+- 数据目录由 `DSH_HOME` 决定，默认是 `~/.dsh`；插件数据在 `<DSH_HOME>/session-tidy/`：`baselines/`、`trash/`、`config.json`。启动时仅处理当前插件数据目录。批次目录 `<trash>/<batch>/files/<相对路径>` 加 `manifest.json`（`version: 1`、`id`、`createdAt`、`sequence`、`sessionId`、`root`、`note`、`bytes`、`files: [{path, size}]`）。v1 清单结构保持不变，未新增内容哈希。批次目录通过独占创建预留，遇到同名时重试。`createdAt` 相同时按 `sequence` 从大到小排序，同序号再按批次 ID 倒序排列。序号由各宿主进程独立递增，同一进程内可区分同毫秒批次的先后，跨进程或重启前后的真实创建顺序无法由序号保证。
+- 清理文件移动 `moveFile`（`moveToTrash` / purge 使用）：校验规范相对路径及工作区、回收站路径的逐级目录，拒绝链接、越界和非普通文件。路径不存在时写入 `failed`。POSIX 支持普通文件名中的冒号，仍拒绝盘符路径。目标用 `openSync(..., 'wx')` 独占预留，验证源与预留后以 `renameSync` 移入回收站；仅明确的 `EXDEV` 进入跨磁盘复制流程，分块复制（64 KiB 有界内存）、在关闭可写句柄前同步、尽可能保留时间戳并恢复源文件权限（权限设置失败时中止复制；移入尝试清理插件私有半成品，恢复保留工作区目标供核对）、校验目标副本大小/SHA-256/文件身份并确认源文件未变，再将副本身份追加写入 `.copies-<token>.jsonl` 持久化后才移除源文件。Windows 上只读文件跨盘移入/恢复前直接失败，不修改源文件权限。搬完清理空掉的工作区父目录（到根为止）。已移动的条目始终通过 `moved` 返回。清单待核实时返回 `manifest: null`、`pending: true` 和批次 ID。
+- 操作记录发布（清理与恢复共用）：移入和恢复先在批次内独占写入唯一临时文件并同步，再用无覆盖硬链接原子发布 `operation.json`，回读校验通过才转移文件；该操作记录发布依赖硬链接，不可用时清理与恢复均在文件转移前失败（它与恢复文件发布可降级的 `linkSync` 是两件事）。跨盘复制成功的副本身份按行追加并同步到同批次唯一的 `.copies-<token>.jsonl`，批量操作不再逐项重写 `operation.json`（累计写入量为 O(n)）。多个正式记录或异常 `.copies-*` 文件会隔离该批次并发出脱敏告警。重启时，仅有临时名的记录不能授权转移。截断记录可清理，完整但无法校验的记录连同同批次暂存文件保留。有两个名称时，只有确认两者指向同一个有效记录才移除临时名。记录绑定工作区和批次目录身份，保存原始清单及其身份或预期的首次发布状态、候选条目、实际恢复目标名和源文件身份（设备、inode、时间、大小、SHA-256）。预写失败时逐项报告，文件留在原处。
+- 清单发布（与操作记录分开）：v1 清单经同目录唯一临时文件独占写入并 `fsync`，首次通过独占硬链接原子发布，替换时通过 `rename` 发布。支持打开目录的平台还同步目录项。Windows 上同步文件内容，Node 无法打开目录进行同步，因此断电后的目录项持久性由文件系统决定。清单发布失败时立即重新对账。
+- 对账：宿主启动时执行对账，每轮清扫前也执行。只有在清单仍处于记录的原始或预期状态，且每条转移都能凭源、目标和文件身份确认已完成或未开始时，才发布或确认清单，先移除 `operation.json` 再移除 `.copies-<token>.jsonl`。若崩溃发生在移除 `operation.json` 与 `.copies-<token>.jsonl` 之间，启动对账会核对孤立副本记录与当前清单及磁盘文件身份，全部吻合后才清理该记录（并在恢复清空批次时移除空批次）。对账只修正元数据，不补做文件转移。双存、双失、文件变化、链接、访问失败、截断或异常记录都会保留现有副本和记录，并以批次数脱敏告警。操作条目内出现 `copy` 字段时按异常记录隔离，跨盘副本身份仅从 `.copies-<token>.jsonl` 读取。待核实批次排除在清退之外，原路径和计划恢复目标均阻止冲突操作。记录损坏、不可读或有多份时，通过校验的清单，或与批次及工作区目录身份吻合的记录，只用于辨认工作区。已更新的清单可能缺少已恢复的原路径和重名目标，因此暂停可辨认工作区内的移入和恢复，其他工作区可继续操作。完全无法定位时，保留批次和脱敏告警，允许新移入，也允许从能确认较新的批次恢复。旧工具恢复请求若只能匹配可能更旧或无法排序的批次，则暂停该请求，以免取回较旧的同名文件。清理目标占位创建后、重命名前崩溃会留下源文件和零字节占位；恢复在硬链接建立后、移除源副本前崩溃会留下同 inode 的两个硬链接。对账均按待核实保留证据和记录，不自动撤销操作或删除占位。缺少操作记录的异常批次也受清退校验保护。
+- 文件转移、对账和清扫共用回收站目录内的进程占用标记。进程先发布唯一标记再检查其他持有者，遇到活跃或无法确认退出的进程时返回或跳过。确认持有者已退出后可跳过残留标记。常规只读列表只读取已发布的清单，不创建或清理占用标记。
 - 清理路径只进回收站，不直接删除。`analyzer.purge` 校验分析仍有效且 `state === 'done'`、`digest` 与当前清单一致、所选路径都在 `entries` 中。面板扫描用同一次高精度 stat 生成清单元数据和文件身份（设备、inode、大小、纳秒级时间等）。身份仅绑定在宿主内存中的分析任务，扫描不读取候选内容，也不向模型、HTTP 响应或持久基线写入身份。
-- 移动前核对全部所选且符合路径命名策略的文件身份，命名不合规则逐项报告拒绝。最终整批身份复核紧贴在首个实际转移系统调用前执行（先核对同批其余已选文件，最后核对即将移动的首项）。预检无法确认任一所选文件身份，或在首次实际转移前发现身份已变化时，整批返回 409，零移动。未选文件不参与校验。若在首个转移已发生后的后续条目检测到身份变化，立即停止继续移动剩余文件，保留已移入回执与待核实日志，并逐项回报未移动文件。此后的真实 I/O 失败逐项报告，保留已确认的移动回执和待核实状态。清理只从清单移除 `moved` 中的实际入站条目，按剩余清单重算 `counts`、`approximate` 和 `digest`。
-- 同盘重命名完成后再次核对目标身份；跨盘复制完成并登记副本后，核对副本和源文件身份，再移除源文件。若复核失败，保留日志和已有回执，停止后续转移并标记待核实。Node 按路径执行重命名或移除，最终整批复核期间或最后一次核对与系统调用之间仍可能有外部进程改动路径，这属于按路径系统调用的平台固有限制，批次在此类并发下无法保证原子性。
+- 清理移动前核对全部所选且符合路径命名策略的文件身份，命名不合规则逐项报告拒绝。最终整批身份复核紧贴在首个实际转移系统调用前执行（先核对同批其余已选文件，最后核对即将移动的首项）。预检无法确认任一所选文件身份，或在首次实际转移前发现身份已变化时，整批返回 409，零移动。未选文件不参与校验。若在首个转移已发生后的后续条目检测到身份变化，立即停止继续移动剩余文件，保留已移入回执与待核实日志，并逐项回报未移动文件。此后的真实 I/O 失败逐项报告，保留已确认的移动回执和待核实状态。清理只从清单移除 `moved` 中的实际入站条目，按剩余清单重算 `counts`、`approximate` 和 `digest`。
+- 清理移动复核：同盘 `renameSync` 完成后再次核对目标身份；跨盘复制完成并登记副本后，核对副本和源文件身份，再移除源文件。若复核失败，保留日志和已有回执，停止后续转移并标记待核实。Node 按路径执行重命名或移除，最终整批复核期间或最后一次核对与系统调用之间仍可能有外部进程改动路径，这属于按路径系统调用的平台固有限制，批次在此类并发下无法保证原子性。
+- 面板指定批次恢复的发布策略（`publishRestoreFile`，仅用于恢复，不套用到 purge）：先核对源身份、目标父目录身份与目标空缺；同盘直接 `fs.linkSync(source, target)` 独占建立硬链接，不覆盖既有目标。建立后核对两边为同一 inode、nlink=2、文件身份与 SHA-256，并在确认共享内容后仅 `fs.unlinkSync(source)` 移除回收站源副本。仅当 `linkSync` 失败原因为 `EXDEV` / `ENOTSUP` / `EOPNOTSUPP` / `ENOSYS` 时允许降级：降级前先复核源与目标父目录身份、源文件状态/身份并确认目标仍不存在，再以 `openSync(..., 'wx+')` 独占创建目标并分块复制、同步、校验身份/内容与源未变，登记 `.copies-<token>.jsonl` 后才移除源文件。`EEXIST` 等其他错误不得降级复制。目标重名统一由 `freeTarget` 在迁移前自动生成 `名字 (restored N).扩展名`（N 从 1 到 999），不覆盖现有文件。v1 无内容哈希，恢复与校验只能依据清单、大小、文件身份和副本自身哈希，无法证明与移入时内容完全一致。
+- `restoreTrashBatch({ batchId, root, paths, logger })`（面板精确恢复）：同步校验 `batchId` 为单一安全段、`root` 为规范绝对工作区路径、`paths` 为非空数组且每项为规范正斜杠相对路径（拒绝首尾空白、反斜杠、越界、重复或仅大小写冲突）；随后在 `withTrashGuard(false)` 内按指定 `batchId` 严格重读批次，要求清单 id 相同、清单 `root` 与请求相同，读取失败/缺失/变化返回脱敏 409，底层 I/O 异常返回通用 500。所请求路径必须精确等于该批次清单中的文件路径（不做目录前缀扩展，不回退到其他批次）。`preflightRestoreBatch` 在 `startOperation` 前执行一次完整预检：读取待核实冲突、以 `inspectBatchContents` 校验完整目录树（含未选文件）、为全部选中项运行 `planRestoreFile`（校验副本大小/身份、计算重名目标、拦截待核实冲突）、再次严格读清单并确认批次与目录树所有条目 stat 未变、复验全部目标父目录身份与目标空缺，并检查占用标记。任一项失败整批零移动，不创建恢复目录或操作日志。通过后只调用一次 `startOperation(batch, 'restore', ...)`，再逐项执行；`restoreTrashBatch` 返回 `{ batchId, restored: [{ path, to }], failed: [{ path, error }], pending }`，`path`/`to` 均为相对工作区根的正斜杠路径，`to` 反映自动改名结果。执行阶段可能部分成功或留下待核实记录；预检拒绝与执行失败分开报告。
+- 旧工具恢复 `restoreFromTrash({ root, paths })`：只考虑 `root` 与当前根相同（win32 忽略大小写）的批次，按批次新到旧查找；`paths` 的每一项匹配 manifest 里同路径或该目录前缀下的文件，因此可能一次恢复多个文件，且旧入口对同名路径取最新命中批次。逐级校验源和目标目录，原位已有同名文件时自动改名，不覆盖。恢复文件发布使用上述 `publishRestoreFile` 策略；找不到批次或文件也进入 `failed`。连续命中同一批次的请求合并记录，只移除确认已恢复的条目并重算字节数，保留缺失副本的记录。批次清空后仅在磁盘核对通过时移除目录。HTTP 与面板的恢复入口使用独立精确接口，旧工具语义保持不变。
 - 保留默认 `maxDays: 30`、`maxBytes: 1073741824`（1 GiB）；0 表示关闭对应限制。`readRetention` 每次清扫都重读 `config.json`。`sweepTrash` 先核对清单和磁盘内容，再从完整且非空的批次中保护最新一批。其余合格批次按年龄、容量从旧到新清退。空批次和异常批次保留，也不计入容量限制。列表、统计、恢复、清扫和对账共用 v1 清单校验。清单须与实际批次目录名相符，包含标准 ISO 时间、正整数序号、会话 ID、备注、规范的绝对工作区路径和以 `/` 分隔的唯一相对路径。每项大小和总字节数须为安全整数，`bytes` 须等于各项大小之和。格式异常的批次隔离保留。登记总量 `remainingBytes` 汇总有效清单的字节数。`remainingEligibleBytes` 统计剩余合格批次。每次删除前重新核对清单和磁盘，按检查过的路径移除文件和空目录。清退是非事务操作。遇到错误即停止本轮清扫，保留残余副本并尽可能保留原清单。随后重新读取并核验剩余批次，仍完整的批次计入 `remainingEligibleBytes`。部分删除后留下的副本仍可按原清单恢复，缺失副本会阻止该批次再次自动清退。`failed` 报告未完成的批次和实际释放的字节数，`freed` 包含部分清退已释放的字节。启动日志和清理工具只提示未完成的批次数，清理工具同时保留本次移入回执。
-- 清扫触发点：插件启动约 3 秒后的定时器，以及 `cleanup_files` 的 `purge` 生成已确认清单之后。面板 `/purge`、读统计及保存设置均不触发清退。
+- `listRestorableBatches()` 与 `trashSummary()` 共用 `scanTrashInventory()` 的只读扫描和 v1 清单/目录树校验逻辑：不获取占用标记、不清退、不对账写入、不创建缺失回收站目录。根目录不存在或可读但为空返回 `available: true` 和空列表；根目录不可读返回 `available: false` 与脱敏错误。只列出通过校验且不属于待核实/异常的有效批次；异常批次仅计入 `summary.abnormal`，`summary.pending` 是其子集。返回 `batches: [{ batchId, createdAt, root, sessionId, bytes, files: [{path,size}] }]` 与 `summary: { batches, files, bytes, abnormal, pending }`。
+- 清扫触发点：插件启动约 3 秒后的定时器，以及 `cleanup_files` 的 `purge` 生成已确认清单之后。面板 `/purge`、读统计、回收站列表与恢复请求及保存设置均不触发清退。
 - 首次读取时配置不存在，或合法配置没有 `trash` 段，沿用默认值。显式 `trash` 必须同时提供整数 `maxDays` 0..3650 和 `maxBytes` 0..1e13。已有配置读取失败（含链接或读取时消失）、解析失败或策略无效时，自动清退暂停，当轮不清退旧批次。对账、移入与恢复继续运行。修复后由原触发点重读策略。
 - `writeRetention` 采用相同的整数范围，只合并 `trash` 段并保留其他段与未知键，经临时文件加 rename 写入。保留策略和偏好写入遇到损坏、不可读的配置或无效的 `trash` 段时拒绝覆盖。
-- `restoreFromTrash({ root, paths })`：只考虑 `root` 与当前根相同（win32 忽略大小写）的批次，按批次新到旧查找；`paths` 的每一项匹配 manifest 里同路径或该目录前缀下的文件。逐级校验源和目标目录，原位已有同名文件时用 `freeTarget` 生成 `名字 (restored N).扩展名`（N 从 1 到 999），**不覆盖**。恢复与移入共用 `moveFile`：同盘优先 `renameSync`，仅明确 `EXDEV` 时执行分块复制、同步前保持可写、应用最终权限、校验副本身份与源文件未变并追加持久化 `.copies-<token>.jsonl` 后才移除回收站源文件。找不到批次或文件也进入 `failed`。连续命中同一批次的请求合并记录，只移除确认已恢复的条目并重算字节数，保留缺失副本的记录。批次清空后仅在磁盘核对通过时移除目录。没有 HTTP 路由，也没有界面恢复按钮，只能经 `cleanup_files mode: "restore"`。面板收到 `pending: true` 时以警告显示实际移入数（零移入时明确提示待核实、不显示「已移入回收站：0 个文件」）及「回收站清单待核实」。面板先校验回执逐项覆盖本次请求、各项唯一及摘要和字节数等字段，再应用实际移入结果；回执无效时保留原清单及勾选，提示先核对文件。
+- 面板清理收到 `pending: true` 时以警告显示实际移入数（零移入时明确提示待核实、不显示「已移入回收站：0 个文件」）及「回收站清单待核实」。面板先校验回执逐项覆盖本次请求、各项唯一及摘要和字节数等字段，再应用实际移入结果；回执无效时保留原清单及勾选，提示先核对文件。
 
 ### 3.5 安全边界
 
 - 面板清理只清本次分析清单内路径，并校验 `analysisId` 与 digest；工具清理只清当场清单内路径。
+- 面板指定批次恢复只接受该批次清单中的精确文件路径，绑定 `batchId`、清单 `root` 和完整目录树，先完成整批预检再进入执行；预检失败整批零移动，且不回退到其他批次或旧工具语义。旧工具 `restoreFromTrash` 仍按工作区、路径或目录前缀匹配最新命中批次的兼容规则工作，见 §3.4。
+- 回收站列表 `listRestorableBatches()` 严格只读：不创建缺失目录、不获取占用标记、不清理标记、不清退、不对账写入；仅返回通过 v1 清单与目录树校验的有效批次及脱敏异常计数。
+- 恢复文件发布使用 §3.4 的独占发布策略：同盘以 `linkSync` 无覆盖建立目标并在确认 shared inode/身份/内容后移除源副本；仅 `EXDEV` / `ENOTSUP` / `EOPNOTSUPP` / `ENOSYS` 可降级到 `wx+` 排他复制，降级前复核源与目标父目录身份，`EEXIST` 不得降级。`startOperation` 前只执行一次完整批次预检；v1 清单无内容哈希，不能证明与移入时字节级一致。
 - `resolveInside` 拒绝绝对路径、盘符、空路径、`..` 越界、父级符号链接/解析出根的目录；`captureBaseline` 与 `moveToTrash` 都拒绝链接；依赖库、VCS 目录和忽略文件不进基线。
 - 扫描有入口数与时间预算；超预算会置 `truncated: true`，面板与 `cleanup_files mode: "list"` 均会展示「清单可能不全」警告。
 
@@ -186,7 +200,7 @@
 | 确认 | 插件内清理确认框，`/purge` 校验 `analysisId` 与 `digest` | 底部入口 → 插件内确认框（「确认发送」）→ 会话里再确认后才调 purge |
 | 规则沉淀 | 无 | 当前 SOP 无 |
 | 近似项 | 徽章 + 横幅；「选中建议清理」会一并选中并提示；确认框单列条数 | SOP 要求说明 `?`；由会话助手列给用户核对 |
-| 恢复 | 面板无恢复 UI | SOP 要求用 `cleanup_files mode: "restore"` |
+| 恢复 | 面板提供「回收站」页签，可按指定批次勾选文件并精确恢复 | SOP 要求用 `cleanup_files mode: "restore"` |
 
 ## 5. 模型与深摘录
 
@@ -228,6 +242,8 @@
 | GET | `/analysis?id=<id>` | 任务 `{ analysisId, sessionId, state, progress, modelStartedAt, modelStage, ..., result? }`；不存在 404 |
 | POST | `/analysis/cancel` | 请求体 `{ analysisId }` → `{ cancelled, reason? }` |
 | POST | `/purge` | 请求体 `{ analysisId, paths, digest }` → `{ manifest, moved, refused, failed, digest }`。未确认清单时 `pending: true`，零移动或待核实时 `manifest: null` |
+| GET | `/trash-batches` | 只读批次列表：200 `{ batches, summary }`；非 GET 或不可读时分别返回 405 / 脱敏 500 |
+| POST | `/restore` | 请求体 `{ batchId, root, paths }` → 200 `{ batchId, restored: [{path,to}], failed: [{path,error}], pending }`；400 校验失败、409 预检拒绝、500 脱敏异常 |
 | GET/HEAD | `/retention` | `{ policy, defaults, trash, file, sweep }`。面板用 `?policyOnly=1` 只取 `{ policy }`，跳过回收站统计 |
 | POST | `/retention` | 请求体 `{ maxDays, maxBytes }` → `{ saved: true, ...同上 }` |
 | GET/HEAD | `/preferences` | `{ preferences, defaults, file }` |
@@ -236,9 +252,12 @@
 | POST | `/reveal-trash` | 打开固定的回收站根目录，返回 `{ opened: true }` |
 
 - 准入：每个路由先执行 `rejectionFor(req)`。有 `ctx.get('connection')?.requestRejection` 就逐请求调用；不可用或抛错时退回 `fallbackRejection(req)`：拒绝 `sec-fetch-site: cross-site`；`origin` 与 `host` 都存在且主机不同 → 403；`host` 主机名去掉端口后不是 `localhost` / `[::1]` / `127.x.x.x` → 403。**不要调用 `connection.admit()`**（`connection.authentication` 的嵌套注入在 0.3.x 可能抛错）。被拒绝时 401 回纯文本 `unauthorized`，其余回 `forbidden`，带 `cache-control: no-store`。
-- `readJsonBody`：只接受 POST（405），`content-type` 必须以 `application/json` 开头（415），正文最大 64 KiB（413），解析失败 400。`sendJSON` 带 `content-type: application/json; charset=utf-8`、`cache-control: no-store`、`x-content-type-options: nosniff`、`content-length`。处理器返回白名单诊断 `{ error }`，未知异常返回通用 500。
-- `/purge` 的校验详情见 §3.4。未知、过期、未完成、digest 不符或选中文件身份已变化时返回 409，空路径或清单外路径返回 400。
-- 回收站统计只读，复用清退的批次校验。异常项包含待核实项，容量只计有效批次且包括受保护的最新有效批次。根目录读取失败返回 `trash.available: false`。`sweep` 记录本进程最近一次受阻状态。自动清退在启动约 3 秒后及有已确认清单的工具 purge 后触发。HTTP purge、读取统计、保存设置均不触发清退。
+- `readJsonBody`：只接受 POST（405），`content-type` 必须以 `application/json` 开头（415），正文最大 64 KiB（413），解析失败 400。`sendJSON` 带 `content-type: application/json; charset=utf-8`、`cache-control: no-store`、`x-content-type-options: nosniff`、`content-length`。处理器返回白名单诊断 `{ error }`，未知异常返回通用 500。超限时立即拒绝 Promise 并返回 413 `{ error: "body too large" }`，不再缓存正文、解析 JSON 或进入业务处理；后续请求正文在流中继续分块读取并丢弃，最多额外读取 16 MiB 或等待 10 秒（先到者触发连接销毁），结束后清理定时器。**64 KiB 仍是正文准入上限；16 MiB / 10 秒只是超限丢弃的资源限制，不是放宽正文限制。**
+- `/purge` 的验证详情见 §3.4。未知、过期、未完成、digest 不符或选中文件身份已变化时返回 409，空路径或清单外路径返回 400。
+- `GET /trash-batches` 严格只读：不触发清退、不对账写入、不创建缺失回收站目录；复用 `listRestorableBatches()` 的 v1 清单与目录树校验。非 GET 返回 405 `{ error: "GET required" }`；`available === false` 返回脱敏 500；可用时只返回 `{ batches: [{ batchId, createdAt, root, sessionId, bytes, files: [{path,size}] }], summary: { batches, files, bytes, abnormal, pending } }`。根目录不存在或为空返回空列表；`abnormal` 包含待核实 `pending`。
+- `POST /restore` 先经统一正文校验与逐请求准入，只提取 `batchId`、`root`、`paths` 传入 `restoreTrashBatch()`（日志来自宿主 `logger`）；不触发 `runSweep()`，不回退到旧工具或其他批次。成功进入执行后的 200 回执只暴露 `batchId`、`restored`（`[{ path, to }]`）、`failed`（`[{ path, error }]`）和 `pending` 布尔值；所有相对路径均为正斜杠工作区相对路径，`to` 是实际恢复目标名。请求体中的额外字段被忽略，合法请求即使携带额外字段仍可成功；必填字段缺失、非法参数、非法路径及清单外路径等按现有规则返回 400。批次失效、根不符、清单或目录树变化、待核实冲突、目标父目录/目标占用变化等预检失败返回 409 且整批零移动；底层 I/O 与意外异常返回脱敏的 500 `{ error: "operation failed" }`。诊断只使用 `diagnostics.js` 白名单，未知错误不暴露路径或堆栈。
+- 恢复回执分类与核对：客户端先校验合法 200 回执须与请求 `batchId` 一致、`pending` 为布尔值、`restored`/`failed` 无重复且恰好覆盖全部 `requestedPaths`，`restored[].path/to` 经 `displayRelativePath` 校验，`failed[].path` 合法且 `error` 非空；否则按结果未知处理且不写入回执。合法回执按 `pending`（`pending === true` 最高优先）→ `success`（`restored > 0 && failed === 0`）→ `partial`（`restored > 0 && failed > 0`）→ `failed`（`restored === 0 && failed > 0`）分类。预检 400/409 显示中文诊断白名单与未移动提示；500、网络中断或非法 200 回执记为 `unknown`，提示未收到有效恢复回执、结果未知、不会自动重试，并刷新一次列表供核对。刷新失败保留恢复回执并单独显示刷新失败提示与重试。
+- 回收站统计只读，复用清退的批次校验。异常项包含待核实项，容量只计有效批次且包括受保护的最新有效批次。根目录读取失败返回 `trash.available: false`。`sweep` 记录本进程最近一次受阻状态。自动清退在启动约 3 秒后及有已确认清单的工具 purge 后触发。HTTP purge、读取回收站列表/统计、恢复、保存设置均不触发清退。
 - 回执中的异常原因来自诊断白名单，工具保留动作和逐项回执标签。工具与打开回收站响应不返回绝对目录。同源面板的会话列表和分析详情保留完整工作区路径，用于搜索、排序和区分同名目录。
 - `/reveal-trash` 仅 POST；目标永远是 `trashRoot()`，不从请求取路径；Windows 用 `explorer.exe`（即使退出码非 0 也算成功，只有 spawn 失败才报错），macOS 用 `open`，其他用 `xdg-open`。
 - `/sessions` 的数据合并：`storageDomain.get('session_projcache').table('sessions')` 提供持久化标题 / cwd / createdAt；`sessions.list()` 标记运行中；`workspaceRegistry` 提供工作区名称（工作区实体自己的标题，不是会话标题）并补缺失 cwd；基线文件存在性决定 `hasBaseline`；最后活跃时间取 `DSH_HOME/sessions/<slug>/<sessionId>/` 下最新日志文件的 mtime（兼容 `session-` 前缀），没有则用 createdAt；缺失工作区名回落为 cwd 的 basename；查询在整个归档范围内匹配标题、`cwd` 或 `sessionId`，忽略大小写及搜索词首尾空格。匹配项按最后活跃倒序后截断到 `limit`（默认 100），`total` 是截断前的匹配数，`hasMore` 表示匹配数超过上限。客户端可对结果按最后活跃、创建时间、标题、工作区名或工作区路径排序，缺失值排在最后。
@@ -292,14 +311,14 @@ npm test
 | 测试文件 | 覆盖范围 |
 |---|---|
 | [ledger.test.js](../test/ledger.test.js) | 基线遍历、差异、时间窗口与路径边界 |
-| [trash.test.js](../test/trash.test.js) | 回收站移动与恢复、清单校验、对账、保留策略及同毫秒批次排序 |
+| [trash.test.js](../test/trash.test.js) | 回收站移动与恢复、清单/目录树校验、只读批次列表与统计、指定批次精确预检与零移动、并发排他发布、重名不覆盖、同盘/跨盘与错误分类、崩溃与待核实对账、保留策略及同毫秒批次排序 |
 | [preferences.test.js](../test/preferences.test.js) | 偏好配置与模型目录 |
 | [analyze.test.js](../test/analyze.test.js) | 文件判定、分析任务、模型调用与深度策略 |
-| [plugin.test.js](../test/plugin.test.js) | 宿主工具、HTTP 路由与清理校验 |
-| [client.test.js](../test/client.test.js) | 最小 React 运行时中的面板、设置与确认交互 |
+| [plugin.test.js](../test/plugin.test.js) | 宿主工具、HTTP 路由与清理校验、回收站列表与恢复路由、逐请求准入、精确路径零移动、脱敏诊断、64 KiB 正文上限与 413（含真实 localhost 超限请求） |
+| [client.test.js](../test/client.test.js) | 最小 React 运行时中的面板、设置与确认交互；三页签与回收站浏览、单批选择、恢复确认键盘/焦点、成功/部分/失败/待核实/拒绝/未知回执、提交刷新与失败重试、确认失效、单飞锁及迟到响应保护 |
 | [check-dsh-node-engine.test.js](../test/check-dsh-node-engine.test.js) | DSH 与 Node.js 兼容范围检查脚本 |
 
-涉及工作区和回收站的测试使用临时数据。
+涉及工作区和回收站的测试使用临时数据。当前验收基线（0.8.0 文档与版本同步时）：`npm test` 共 474 项，472 pass、0 fail、2 skipped；测试数量随代码变化时应重新核对本基线。
 
 ## 10. 排错
 
@@ -308,37 +327,45 @@ npm test
 - **分析 404 / 已失效**：分析只存在宿主内存里，插件重载或超过 30 分钟后被清理；重新分析即可。取消后应立刻看到「已取消这次分析，没有改动任何文件。」，不会继续计秒。
 - **保存相关**：非法/空白/不完整草稿不会写，行内有提示；「保存失败」可点「重试」。敏感修改未确认前不写；确认区出现在对应设置旁并自动滚动，取消会恢复原值。用已有配置 0 时开关显示关闭；重新打开会先确认并恢复上次正值或默认值。
 - **基线/时间近似**：基线缺失或拍得晚只能用 mtime 近似；起点取不到时面板不会有近似候选。`truncated: true` 会在面板固定警示区与 `cleanup_files mode: "list"` 文本中提示「清单可能不全」。
-- **回收站**：`sweepTrash` 只在启动约 3 秒后与 `cleanup_files purge` 生成已确认清单后运行；最新有效批次受保护并计入容量；移入与恢复均支持跨磁盘安全转移（Windows 只读文件在跨盘时拒绝且不改源权限）；没有界面恢复入口。回收站数据/配置在 `DSH_HOME/session-tidy/`（`DSH_HOME` 默认为 `~/.dsh`），`DSH_HOME` 会在测试或自定义环境改写目录。
+- **回收站**：`sweepTrash` 只在启动约 3 秒后与 `cleanup_files purge` 生成已确认清单后运行；最新有效批次受保护并计入容量。面板「回收站」页签可只读浏览批次并精确恢复，工具 `cleanup_files mode: "restore"` 仍按旧语义按工作区、路径或目录前缀匹配最新批次；移入与恢复发布策略不同，详见 §3.4。回收站数据/配置在 `DSH_HOME/session-tidy/`（`DSH_HOME` 默认为 `~/.dsh`），`DSH_HOME` 会在测试或自定义环境改写目录。
+- **批次失效或恢复被拒绝**：先刷新回收站列表，确认批次仍在、工作区一致，并按当前清单重新勾选精确文件路径。400 表示字段或路径校验失败，409 表示批次/清单/目录树或目标状态已变化、存在待核实冲突；两者都是预检拒绝，整批零移动，未回退其他批次。检查工作区是否有同名冲突或回收站是否待核实后再操作。
+- **待核实**：恢复回执可能同时列出已报告恢复和失败项，并显示「待核实」与核对提示。不要删除或改写工作区与回收站中的文件，先核对两份可能不完整或重复的副本及回收站记录；待核实批次会阻止自动清退和冲突移入/恢复，确认前保留证据，不自动重试。
+- **结果未知**：500、网络中断或非法 200 回执都可能表示结果未知；此时不会自动重试恢复。先按提示刷新列表，核对工作区与回收站文件内容及回执涉及的路径，再决定是否重新恢复，不要当成已成功或直接重复提交。
+- **恢复后刷新失败**：本次恢复回执会保留，并单独显示刷新失败原因与「重试刷新」；恢复结果本身不应被当作失败。先查看已显示回执，再重试刷新使列表与新选择状态恢复同步。
 - **设置页确认区/布局**：确认区紧跟设置、自动 `scrollIntoView` 并留出上下滚动边距；底部 sticky 通知不遮挡。数字输入区是 `flex: 0 0 auto`，不要再改回固定 px 基准，否则窄列/无反馈时会出现大段留白。
 - **文档同步**：改动影响用户行为或发布时同步 `README.md`、本文件（涉及开发资料时）、`CHANGELOG.md` 与 `package.json` 版本号。
 
 ## 11. 已知限制
 
-- **跨盘双向转移与多批次恢复**（`src/trash.js`）。移入和恢复共用安全转移逻辑：仅明确 `EXDEV` 时分块复制（64 KiB）、同步副本、应用权限、校验完整性与源文件未变，再追加 `.copies-<token>.jsonl` 登记副本身份后移除源文件。复制中断或移除源文件失败可能留下双份副本，批次保留待核实。Windows 上只读文件在跨盘时直接失败，不擅自修改源权限。恢复按每个路径或目录前缀匹配到最新一批即停止。请求命中的缺失副本会报错，未登记内容和缺失副本都会阻止自动清退。
+- **移入与恢复发布、跨盘与平台限制**（`src/trash.js`）。移入使用目标 `openSync(..., 'wx')` 预留与同盘 `renameSync`，仅明确 `EXDEV` 降级跨盘分块复制（64 KiB）。面板指定批次恢复的文件发布在同盘直接 `linkSync(source, target)` 并在验证后仅 `unlinkSync(source)`；仅 `EXDEV` / `ENOTSUP` / `EOPNOTSUPP` / `ENOSYS` 允许降级到 `wx+` 排他复制，降级前复核源与目标父目录身份，`EEXIST` 不得降级。复制同步、权限与身份校验、`.copies-<token>.jsonl` 持久化后移除源文件，复制中断或移除源失败可能留下双份副本并被对账标记待核实。Windows 上只读文件跨盘直接失败，不修改源权限；Node 在 Windows 无法打开目录做 `fsync`，目录项持久性由文件系统决定。v1 清单无内容哈希，恢复校验只能依据清单、大小、文件身份和副本自身哈希，无法证明与移入时内容完全一致；未登记内容和缺失副本都会阻止自动清退。
+- **恢复批次范围与旧工具语义**（`src/trash.js`）。旧工具 `restoreFromTrash` 按工作区、每个路径或目录前缀匹配最新命中批次，请求命中的缺失副本会报错，未登记内容和缺失副本都会阻止自动清退。面板 `restoreTrashBatch` 只接受指定 `batchId`、清单根和精确清单文件路径，不回退到其他批次，不接受目录前缀扩展。当前不提供跨批次合并恢复、自选恢复目录、覆盖或强制恢复、永久删除或清空、文件预览或比较、搜索筛选和回收站格式升级。
 - **冷会话与晚基线**（`src/analyze.js`、`src/index.js`、`src/trash.js`）。会话列表与候选扫描共享元数据回退链（活会话 → 基线 → `session_projcache` → `sessionPersistence.stat` → `workspaceRegistry.path || dir`，起点另含会话日志目录时间戳），并兼容 `session-` 前缀与裸 ID 拼写。晚基线阈值在面板与工具侧分别为 5 分钟和 60 秒；两处都检查 `capturedAt` 解析结果是否有限，工具把无效时间差返回为 `null`。可解析但结构异常的基线缺少统一校验。
 - **模型重试、摘录与定时器**（`src/analyze.js`）。重试调用失败的原因会被首次回答的解析错误盖过。提供方只报输入/输出用量时，当前合并逻辑会回退到首轮用量，可能漏计重试。对象型工具参数会被转成 `[object Object]`。普通超时定时器在结算时清理，硬截止定时器调用 `unref` 后等到截止时间。看门狗也已 `unref`，取消后等分析 Promise 结算才清理。
 - **客户端轮询、标题与打开回收站**（`src/client/panel/Panel.js`、`src/client/settings/SettingsPage.js`）。瞬时请求错误会停止轮询，目前没有有界重试。标题查询失败后在本次面板开启期间缓存空结果，重开会清空缓存。`openTrash` 缺少在途去重和卸载后状态更新保护。
 - **非整 MB 与共享配置**（`src/client/settings/SettingsPage.js`、`src/client/settings/model.js`、`src/trash.js`、`src/preferences.js`）。旧容量按原字节保留，未编辑时失焦不会触发保存，编辑后的输入按整数 MB 校验。通知把非整 MB 显示为两位小数。两处写入分别读已有配置再合并，共用固定名 `config.json.tmp`，多进程同时写入可能发生竞争。
 - **会话列表性能**（`src/analyze.js`）。`listSessionsPage` 每次请求都会扫描 `DSH_HOME/sessions` 并同步读取日志文件 mtime，扫描开销随目录增长。
 - **截断与摘要**（`src/analyze.js`、`src/trash.js`）。面板已有固定截断提示；候选结果只有 `truncated`，没有 `total`、`shown`、`omitted`，也没有区分扫描预算与展示上限。当前 `digestOf` 为 32 位清单摘要，v1 回收站 manifest 未记录内容哈希。
+- **特殊控制字符路径**（`src/client/panel/format.js`、`src/diagnostics.js`）。含部分特殊控制字符的路径可能导致服务端已返回有效恢复回执，但客户端展示校验将其判为非法回执并显示「结果未知」；当前仅记录，不修改校验或安全策略。
+- **首尾空白的 v1 路径**（`src/trash.js`、`src/diagnostics.js`）。部分带首尾空白的 v1 清单路径仍可被只读列表列出，但面板精确恢复的参数校验会拒绝这类路径；当前仅记录，不修改实现。
 
-## 12. #1 回收站批次浏览与恢复（v0.8.0 设计草案）
+## 12. #1 回收站批次浏览与恢复
 
-对应 [GitHub Issue #1](https://github.com/2x-8i11/dsh-session-tidy/issues/1)。以已发布的 0.7.0 为基线，可独立于 #2 交付，兼容 v1 回收站，零新增依赖。以下接口、交互和验收项均为拟议。
+对应 [GitHub Issue #1](https://github.com/2x-8i11/dsh-session-tidy/issues/1)。当前实现以兼容 v1 回收站、零新增运行时依赖为前提，支持只读批次浏览与指定批次精确恢复；Issue 在远端的关闭状态以仓库页面为准，本文档不宣称已关闭。
 
-### 12.1 现状与拟议的批次语义
+### 12.1 批次语义
 
-0.7.0 面板没有恢复入口，工具 `cleanup_files` 通过 [`restoreFromTrash`](../src/trash.js) 按工作区恢复。`matchingBatch` 对每个请求路径选最新命中批次，接受精确路径及目录前缀。例如旧批次 A 和新批次 B 都有 `out/report.txt`，用户在 A 勾选该文件，调用旧入口却会恢复 B 的版本。若传 `out`，还会恢复 B 内其他命中该前缀的文件。保留工具入口及其语义，面板使用独立的批次接口。
+- 只读列表 `listRestorableBatches()` 与统计共用 `trashSummary()` 的只读扫描与 v1 校验逻辑，不获取占用标记、不清退、不对账写入、不创建目录。只返回清单与完整目录树通过校验且非异常/待核实批次及文件；`summary.abnormal` 统计异常批次，`summary.pending` 是其子集。根目录不存在或可读为空返回空列表，不可读返回脱敏错误。字段与校验细节见 §3.4。
+- 面板恢复接口 `restoreTrashBatch({ batchId, root, paths, logger })` 绑定指定 `batchId`、清单工作区和精确清单文件路径，拒绝空数组、非规范路径、首尾空白、重复/大小写冲突、目录前缀、越界及清单外路径。不按目录前缀扩选，也不回退到旧工具语义或其他批次。
+- 恢复在 `withTrashGuard(false)` 内按 `batchId` 严格重读清单，核对清单 id 与 `root`；`preflightRestoreBatch` 在 `startOperation` 前完成一次整批预检：待核实冲突、完整目录树、全部选中项源身份与目标计算、再次严格读清单确认目录树条目未变、复验目标父目录身份与目标空缺。任一项失败即返回 409 并整批零移动，不创建恢复目录或操作日志；底层 I/O 错误返回通用 500。
+- 完整批次预检在 `startOperation` 前执行一次；预检中的 `planRestoreFile()` 调用 `freeTarget()` 计算不覆盖的目标新名（`(restored N)`，N 从 1 到 999）。预检通过后才进入 `startOperation` 并执行逐项转移。恢复文件发布在同盘使用 `linkSync(source, target)` 排他建立硬链接，验证 shared inode/身份/内容后仅移除源副本；仅 `EXDEV` / `ENOTSUP` / `EOPNOTSUPP` / `ENOSYS` 可降级到 `wx+` 排他复制，降级前复核源与目标父目录身份，`EEXIST` 不得降级。发布细节与清理移动的差异见 §3.4、§3.5。
+- 执行阶段可能部分成功或留下待核实记录；成功回执返回逐项 `restored: [{ path, to }]`（实际改名后的正斜杠相对路径）、`failed: [{ path, error }]` 与 `pending`。v1 清单结构和文件身份校验无法证明内容与移入时完全相同，v1 未记录内容哈希。
+- 旧工具 `cleanup_files mode: "restore"` 继续调用 `restoreFromTrash`：只考虑同工作区批次，按批次新到旧对每个路径/目录前缀匹配最新命中项并自动改名，不回退其他口径以外的行为；面板使用独立的精确批次接口。
 
-- 在 [`src/trash.js`](../src/trash.js) 新增 `listRestorableBatches` 和 `restoreTrashBatch`。从 `trashSummary` 提取共享的只读扫描，复用 `pendingBatches`、`readBatch`、`verifiedBatchTree`。只列清单与目录树通过校验的有效批次及文件；异常批次仅计数，`pending` 是 `abnormal` 的子集。根目录不存在或可读但为空时返回空列表；根目录不可读时返回错误。扫描禁止触发清退、对账写入或创建目录。
-- `restoreTrashBatch` 在 `withTrashGuard` 内按 `batchId` 重新读取清单、核对清单 `root`、重验目录树和待核实冲突，并预检全部源和目标。仅接受非空的精确清单文件路径数组，拒绝空白、首尾空白、重复、大小写冲突、目录前缀、越界、链接、非普通文件、异常或待核实批次及冲突项。任一项失败即拒绝整批，零移动。批次失效时禁止回退到旧工具语义或其他批次。
-- 预检通过后复用 `freeTarget`、`startOperation`、`runTransfer`，沿用跨盘安全转移和崩溃对账。重名自动改名；目标文件禁止覆盖。执行阶段可能部分成功，逐项报告已恢复的最终路径及失败原因，保留待核实标记。v1 无内容哈希，结构和文件身份校验无法证明内容与移入时完全相同。
+### 12.2 HTTP 契约
 
-### 12.2 拟议 HTTP 契约
+由 [`src/index.js`](../src/index.js) 精确注册；逐请求准入、64 KiB 正文上限、超限 413 与有界排空、字段校验、状态码及回执分类统一见 §6，本节仅保留契约示例。
 
-由 [`src/index.js`](../src/index.js) 精确注册，在读取请求正文或访问回收站前逐请求执行 §6 的准入校验。
-
-`GET /plugins/dsh-session-tidy/trash-batches` 返回 200 示例
+`GET /plugins/dsh-session-tidy/trash-batches` 返回 200 示例：
 
 ```json
 {
@@ -359,7 +386,7 @@ npm test
 }
 ```
 
-`POST /plugins/dsh-session-tidy/restore` 请求示例
+`POST /plugins/dsh-session-tidy/restore` 请求示例：
 
 ```json
 {
@@ -369,30 +396,20 @@ npm test
 }
 ```
 
-返回 200 的逐项回执示例
+返回 200 的逐项回执示例：
 
 ```json
 {
   "batchId": "batch-b",
   "restored": [{ "path": "out/report.txt", "to": "out/report (restored 1).txt" }],
-  "failed": [{ "path": "out/trace.log", "error": "文件转移失败" }],
+  "failed": [{ "path": "out/trace.log", "error": "permission denied" }],
   "pending": false
 }
 ```
 
-`root` 是供确认和批次绑定的清单工作区路径；`files[].path`、`paths[]`、回执的 `path` 和 `to` 均相对于该工作区。响应只暴露约定字段和白名单诊断，回收站物理路径、内部操作记录、文件内容和异常堆栈均脱敏。状态码沿用 §6 的正文与准入规则。
+`root` 是供确认和批次绑定的清单工作区路径；`files[].path`、`paths[]`、回执的 `path` 和 `to` 均相对于该工作区，使用正斜杠。响应只暴露约定字段和白名单诊断，不返回回收站物理路径、内部操作记录、文件内容或异常堆栈。列表只读，恢复不回退其他批次且不触发清退；400/409 为预检拒绝，500 为脱敏通用错误。
 
-| 状态 | 含义 |
-|---|---|
-| 200 | 列表可读（包括空列表），或恢复已进入执行阶段并返回逐项回执 |
-| 400 | JSON、字段或精确路径校验失败 |
-| 401 / 403 | 未认证 / 请求未获准入 |
-| 405 | 方法不支持 |
-| 409 | 批次或清单根已失效、状态已变化或存在待核实冲突；预检零移动 |
-| 413 / 415 | 正文超过上限 / 正文类型不支持 |
-| 500 | 回收站不可读或宿主发生意外错误，返回通用诊断 |
-
-### 12.3 拟议面板交互
+### 12.3 客户端实现
 
 ```text
 [分析详情] [全部会话] [回收站]
@@ -403,31 +420,42 @@ npm test
                        已选 0 个 · 0 B  [取消选择] [恢复所选]
 ```
 
-- 无当前会话也可浏览。批次按创建时间倒序、默认折叠，手动刷新，区分加载、空列表和读取失败，提示异常数及其中待核实数。默认全不勾，支持单批全选，有选择时禁用其他批次勾选。实时展示已选数量与大小，「取消选择」清空勾选并解除其他批次的禁选。刷新列表（含提交后刷新）、关闭面板和重开面板时均清空选择。
-- 复用主题确认框，禁用 `window.confirm`。框内显示批次工作区、时间、所选数量与大小，说明重名自动改名且禁止覆盖。打开时将焦点置于取消按钮，Tab 与 Shift+Tab 在框内循环，Esc 取消，关闭后归还焦点。确认快照绑定批次、工作区、选择及列表刷新代次，任一变化即失效。
-- 确认后锁定发送，阻止连点或关闭重开导致重复提交。按全部成功、部分成功、全部失败、待核实四态显示回执，待核实优先并保留逐项结果。逐项显示已恢复文件的实际目标相对路径，含自动改名后的路径。提交后刷新列表，刷新失败也保留回执。用请求代次忽略迟到的读响应和已关闭面板的状态更新；面板重开重新读取，不重发原请求。回执丢失时提示结果未知并刷新核对，禁止自动重试。
+- 无当前会话也可进入「回收站」页签浏览；进入页签或带该页签重开时按代次读取列表，顶部「刷新」手动更新。加载、错误、空列表、异常与待核实提示互不混淆：异常提示在有效批次为空时也展示；批次按创建时间倒序且默认折叠，展开后才渲染文件行，列表主体独立滚动并固定底部操作栏。
+- 默认全不勾，支持单批全选与文件勾选；已有选择时其他批次复选框禁用，取消最后一项或取消全选解除禁选。实时显示已选数量与格式化大小。成功刷新替换列表时清空旧选择、清理失效展开批次；提交后刷新期间重新勾选的过期项会在最新有效刷新成功时清除，迟到响应由代次保护丢弃。
+- 恢复确认使用直接渲染的主题化 `alertdialog` / `aria-modal`，不使用 `window.confirm`。确认框展示批次工作区、时间、所选数量与总大小，说明原位置重名自动改名且不覆盖、取消不动文件。打开时焦点在「取消」，Tab / Shift+Tab 循环，Esc、取消和遮罩 mousedown 取消；空 Enter 不提交；提交中按钮禁用并显示「恢复中…」，阻止 Esc、遮罩与重复提交。
+- 确认快照绑定打开周期、回收站页签、批次 ID、工作区、创建时间、路径集合指纹、列表代次、数量与字节。未提交确认在勾选变化、刷新、切页签以及关闭或重开时失效，旧确认回调重放会同步复核并拒绝。当前打开周期内，满足现有失效处理条件时显示确认失效提示；面板关闭、重新打开或 opening 变化时生命周期重置清空确认状态与提示，重新打开后不保留上一打开周期的提示。请求代次 ref 与单飞锁跨关闭/重开保持，迟到响应不污染新面板也不重发原请求。
+- 合法 200 回执经校验后按待核实最高优先、全部成功、部分成功、全部失败分类，逐项显示实际目标相对路径（含改名）与失败诊断；待核实保留全部明细并展示计数与 `verifyCopies` 核对提示。400/409 显示中文白名单诊断和未移动提示；500、网络失败或非法 200 回执显示结果未知、保留脱敏原因且禁止自动重试，只触发一次列表刷新供核对。刷新失败保留恢复回执并单独显示提示与「重试刷新」。
+- 焦点按关闭原因归还：取消、Esc、遮罩取消回到「恢复所选」；当前有效提交完成（成功/部分成功/全部失败/待核实/拒绝/未知）回到回收站顶部「刷新」。独立刷新、提交刷新失败重试、面板关闭/重开/切页签后的迟到响应都不会再次抢夺焦点。
 
 | 客户端文件 | 职责 |
 |---|---|
-| [`api.js`](../src/client/api.js) | 封装同源列表与恢复请求，传递状态码和脱敏诊断 |
-| [`Panel.js`](../src/client/panel/Panel.js)、[`views.js`](../src/client/panel/views.js) | 接入第三页签，分派视图和挂接确认框 |
-| [`dialogs.js`](../src/client/panel/dialogs.js) | 渲染恢复确认内容，沿用键盘和焦点管理 |
-| 新增 `src/client/panel/useTrash.js` | 管理读取和刷新、单批选择、确认快照、发送锁与回执 |
-| 新增 `src/client/panel/trashView.js` | 直接渲染批次、文件、选择摘要、异常与回执 |
-| [`icons.js`](../src/client/icons.js)、[`theme.js`](../src/client/theme.js) | 按需复用或补充内联 SVG 和宿主主题映射 |
+| [`api.js`](../src/client/api.js) | 封装同源回收站列表与恢复请求，传递 HTTP 状态及脱敏诊断 |
+| [`format.js`](../src/client/panel/format.js) | 统一回收站时间格式、选择指纹与合法恢复回执校验 |
+| [`Panel.js`](../src/client/panel/Panel.js)、[`views.js`](../src/client/panel/views.js) | 接入三页签、恢复确认互斥、全局键盘事件分发及视图参数传递 |
+| [`dialogs.js`](../src/client/panel/dialogs.js) | 直接渲染恢复确认框，处理遮罩、按钮禁用、焦点陷阱与文案 |
+| [`useTrash.js`](../src/client/panel/useTrash.js) | 批次读取与代次保护、单批选择、确认快照失效、单飞锁、回执/刷新告警与焦点归还状态 |
+| [`trashView.js`](../src/client/panel/trashView.js) | 直接渲染批次/文件列表、选择摘要、加载/错误/空态、异常提示、恢复回执与刷新失败重试 |
+| [`icons.js`](../src/client/icons.js)、[`theme.js`](../src/client/theme.js) | 内联 SVG 批次展开图标与宿主主题 token 映射 |
 
-状态流为进入页签 → 读取 → 展开并选择单批 → 生成确认快照 → 复核快照并锁定发送 → 保留回执并刷新。按最小 React 运行时约束使用直接渲染函数和自定义 hook，effect 依赖先声明。样式沿用宿主 `--dsw-alias-*`、`--dsw-radius-*`、`--dsw-elevation-*`、`--dsw-mask-blur`，禁用 `dsh-client-ui-primitives`、自定蓝色和固定 rgba 底色。
+客户端按最小 React 运行时约束使用直接渲染函数和自定义 hook，effect 依赖在 effect 前声明。样式沿用宿主 `--dsw-alias-*`、`--dsw-radius-*`、`--dsw-elevation-*`、`--dsw-mask-blur`，禁用 `dsh-client-ui-primitives`、自定蓝色和固定 rgba 底色。
 
-### 12.4 待验收与拆分
+### 12.4 验收与覆盖边界
 
-| 层次 | 待验证 |
-|---|---|
-| [`trash.test.js`](../test/trash.test.js) | v1 扫描只读，统计一致，异常仅计数，待核实为子集，不可读与空有别；同路径新旧批次精确恢复，工具语义保持；批次、根、路径、链接及待核实冲突整批预检零移动，无回退；重名、同盘与跨盘、部分失败、崩溃对账、恢复与清退互斥 |
-| [`plugin.test.js`](../test/plugin.test.js) | 路由与逐请求准入、全部状态码、请求体限额、脱敏和相对回执；空列表、扫描失败、批次失效和混合非法项零移动 |
-| [`client.test.js`](../test/client.test.js) | 三页签、无会话、排序折叠与刷新、异常提示、默认空选、单批选择及数量大小、主题确认和 Esc/Tab 焦点、四态回执及刷新失败、迟到响应、失效确认、发送去重、关闭重开、丢失回执无自动重试 |
-| 构建与全量回归 | `npm run build`、`npm run build:check`、`npm run check`、`npm test` |
-| 真实宿主 | 获授权后按本机约定重载，核验版本和运行状态；检查深浅色、窄屏、长路径、大批次、无会话、同盘和跨盘恢复、重名改名、异常及待核实统计 |
+自动化覆盖范围与当前测试基线见 §9 的 `trash.test.js`、`plugin.test.js`、`client.test.js` 行；构建一致性使用 `npm run build:check`，全量回归使用 `npm test`。恢复与发布策略、已知限制分别见 §3.4、§11。
 
-D1 提取只读扫描和批次列表 → D2 实现精确恢复并独立安全复核 → D3 接入 HTTP → D4 接入浏览和选择 → D5 接入确认、回执和刷新 → D6 独立审查、回归与实机验收 → D7 同步文档、版本和构建产物。
+已在真实 DSH Desktop 中核验：
 
-首版排除跨批次恢复、自选恢复目录、覆盖或强制恢复、永久删除或清空、文件预览或比较、搜索筛选和回收站格式升级。
+- 深色及浅色主题；536 px 窄窗口、长路径与大批次滚动。
+- 单批选择与其他批次互斥；执行清理后切换到回收站页签可立即看到新批次。
+- 同盘恢复及重名自动改名 `(restored 1)` 不覆盖现有文件。
+- 跨盘恢复 50 个文件，恢复后内容一致。
+- 实际异常计数展示（异常 1、待核实 0）。
+- 取消及 Esc 后焦点归还「恢复所选」；Enter 确认提交后焦点归还顶部「刷新」；下一次 Tab 在有剩余批次和空列表时均留在面板内。
+
+清理测试使用插件实际 `moveToTrash()` 创建隔离测试批次，恢复通过真实 Desktop 面板完成。
+
+尚未完整实机覆盖的边界（自动化测试通过不等同于实机通过）：
+
+1. 无当前会话状态下的回收站浏览。
+2. 待核实数量大于零的真实场景。
+3. 从真实会话分析、面板清理到恢复的完整链路。
