@@ -417,6 +417,12 @@ function withTrashGuard(create, run, unavailable) {
   }
 }
 
+function compareBatches(left, right) {
+  return Date.parse(right.manifest.createdAt) - Date.parse(left.manifest.createdAt)
+    || right.manifest.sequence - left.manifest.sequence
+    || right.manifest.id.localeCompare(left.manifest.id)
+}
+
 /** Newest first, so a restore finds the file a later purge moved away. */
 function readBatches() {
   let names
@@ -433,11 +439,7 @@ function readBatches() {
     const batch = readBatch(path.join(root, entry.name))
     if (batch) batches.push(batch)
   }
-  batches.sort(({ manifest: left }, { manifest: right }) => {
-    return Date.parse(right.createdAt) - Date.parse(left.createdAt)
-      || right.sequence - left.sequence
-      || right.id.localeCompare(left.id)
-  })
+  batches.sort(compareBatches)
   return batches
 }
 
@@ -2160,11 +2162,29 @@ function restoreBatches(root, wanted, logger, verifyGuard) {
 
 
 export function listRestorableBatches() {
-  throw new Error('NOT_IMPLEMENTED: listRestorableBatches')
+  const scan = scanTrashInventory()
+  if (!scan.available) return { available: false, error: scan.error }
+  return {
+    available: true,
+    batches: scan.batches.map(({ manifest }) => ({
+      batchId: manifest.id,
+      createdAt: manifest.createdAt,
+      root: manifest.root,
+      sessionId: manifest.sessionId,
+      bytes: manifest.bytes,
+      files: manifest.files.map((file) => ({ path: file.path, size: file.size })),
+    })),
+    summary: {
+      batches: scan.batches.length,
+      files: scan.files,
+      bytes: scan.bytes,
+      abnormal: scan.abnormal,
+      pending: scan.pending,
+    },
+  }
 }
 
-/** Read-only snapshot. Pending entries are a subset of abnormal entries. */
-export function trashSummary() {
+function scanTrashInventory() {
   const root = trashRoot()
   let entries = []
   try {
@@ -2175,22 +2195,42 @@ export function trashSummary() {
   } catch (error) {
     return { available: false, error: diagnostic(error) }
   }
-  const pending = new Set(pendingBatches(entries).map(({ dir }) => path.basename(dir)))
+  const pendingNames = new Set(pendingBatches(entries).map(({ dir }) => path.basename(dir)))
   const candidates = entries.filter((entry) => !GUARD.test(entry.name))
-  const batches = candidates.flatMap((entry) => {
-    if (pending.has(entry.name) || !entry.isDirectory() || !isSafeSessionId(entry.name)) return []
+  const batches = []
+  let files = 0
+  let bytes = 0n
+  for (const entry of candidates) {
+    if (pendingNames.has(entry.name) || !entry.isDirectory() || !isSafeSessionId(entry.name)) continue
     const batch = readBatch(path.join(root, entry.name))
-    return batch && canSweep(batch) ? [batch.manifest] : []
-  })
-  const bytes = reportedBytes(batches.reduce((total, manifest) => total + BigInt(manifest.bytes), 0n))
+    if (!batch || !canSweep(batch)) continue
+    batches.push(batch)
+    files += batch.manifest.files.length
+    bytes += BigInt(batch.manifest.bytes)
+  }
+  batches.sort(compareBatches)
   return {
     available: true,
-    batches: batches.length,
-    files: batches.reduce((total, manifest) => total + manifest.files.length, 0),
-    bytes,
+    batches,
+    files,
+    bytes: reportedBytes(bytes),
     abnormal: candidates.length - batches.length,
-    pending: pending.size,
-    eligibleBatches: batches.length,
-    eligibleBytes: bytes,
+    pending: pendingNames.size,
+  }
+}
+
+/** Read-only snapshot. Pending entries are a subset of abnormal entries. */
+export function trashSummary() {
+  const scan = scanTrashInventory()
+  if (!scan.available) return { available: false, error: scan.error }
+  return {
+    available: true,
+    batches: scan.batches.length,
+    files: scan.files,
+    bytes: scan.bytes,
+    abnormal: scan.abnormal,
+    pending: scan.pending,
+    eligibleBatches: scan.batches.length,
+    eligibleBytes: scan.bytes,
   }
 }
