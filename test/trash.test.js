@@ -4067,9 +4067,11 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
     assert.equal(fs.readFileSync(source, 'utf8'), 'abc')
   })
 
-  for (const [title, parentChanged] of [
+  for (const [title, parentChanged, duringRescan] of [
     ['D2-T42 a parent becoming a file during preflight blocks every move', true],
     ['D2-T43 a planned target claimed during preflight blocks every move', false],
+    ['D2-T48 a parent becoming a file during the final source scan blocks every move', true, true],
+    ['D2-T49 a target claimed during the final source scan blocks every move', false, true],
   ]) {
     test(title, (t) => {
       const second = 'sub/b.log'
@@ -4082,18 +4084,28 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
       const destination = path.join(root, second)
       const competitor = parentChanged ? path.dirname(destination) : destination
       if (!parentChanged) fs.mkdirSync(path.dirname(destination))
-      const lstat = fs.lstatSync
       let raced = false
-      // The planner has observed a vacant second destination. Return that
-      // observation while another writer changes it before the journal starts.
-      t.mock.method(fs, 'lstatSync', (file, ...args) => {
-        const stat = lstat(file, ...args)
-        if (!raced && file === destination && !stat) {
-          fs.writeFileSync(competitor, 'competitor', { flag: 'wx' })
-          raced = true
-        }
-        return stat
-      })
+      function claim() {
+        fs.writeFileSync(competitor, 'competitor', { flag: 'wx' })
+        raced = true
+      }
+      if (duringRescan) {
+        // The first traversal establishes the source snapshot. The second
+        // happens after planning, while the operation is still uncommitted.
+        const read = fs.readdirSync
+        let scans = 0
+        t.mock.method(fs, 'readdirSync', (dir, ...args) => {
+          if (dir === batch.files && ++scans === 2) claim()
+          return read(dir, ...args)
+        })
+      } else {
+        const lstat = fs.lstatSync
+        t.mock.method(fs, 'lstatSync', (file, ...args) => {
+          const stat = lstat(file, ...args)
+          if (!raced && file === destination && !stat) claim()
+          return stat
+        })
+      }
       const result = attempt(['a.log', second])
       assert.equal(raced, true, 'the second target must change during preflight')
       assert.equal(fs.readFileSync(competitor, 'utf8'), 'competitor')
@@ -4104,14 +4116,20 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
     })
   }
 
-  for (const [id, code] of [['D2-T44', 'EACCES'], ['D2-T45', 'EIO']]) {
-    test(id + ' manifest open failure ' + code + ' returns a sanitized 500 without moving files', (t) => {
+  for (const [id, code, occurrence] of [
+    ['D2-T44', 'EACCES', 1], ['D2-T45', 'EIO', 1],
+    // Each of the two source scans brackets its traversal with manifest reads.
+    ['D2-T50', 'EIO', 2], ['D2-T50', 'EACCES', 3],
+    ['D2-T50', 'EACCES', 4], ['D2-T50', 'EIO', 5],
+  ]) {
+    test(id + ' manifest open failure ' + code + ' on read ' + occurrence + ' returns a sanitized 500 without moving files', (t) => {
       const batch = storedBatch(root, batchId)
       const manifest = fs.readFileSync(batch.manifest)
       const open = fs.openSync
       let injected = false
+      let reads = 0
       const mock = t.mock.method(fs, 'openSync', (file, ...args) => {
-        if (file === batch.manifest) {
+        if (file === batch.manifest && ++reads >= occurrence) {
           injected = true
           throw Object.assign(new Error(code + ': cannot read ' + file), { code })
         }
@@ -4124,4 +4142,96 @@ test.describe('D2d restoreTrashBatch safety regressions', () => {
       assert.deepEqual(result, { status: 500, message: 'operation failed' })
     })
   }
+
+  for (const [id, legacy, afterLink] of [
+    ['D2-T46', false, false], ['D2-T47', false, true],
+    ['D2-T52', true, false], ['D2-T52', true, true],
+  ]) {
+    const api = legacy ? 'restoreFromTrash' : 'restoreTrashBatch'
+    const race = afterLink ? 'replacement after linking' : 'write before reservation removal'
+    test(id + ' ' + api + ' preserves a competing ' + race, (t) => {
+      const batch = storedBatch(root, batchId)
+      const source = path.join(batch.files, 'a.log')
+      const target = path.join(root, 'a.log')
+      const { unlinkSync, linkSync } = fs
+      let raced = false
+      if (!afterLink) {
+        t.mock.method(fs, 'unlinkSync', (file) => {
+          if (!raced && file === target) {
+            // Write to the existing reservation without creating a missing file.
+            fs.writeFileSync(file, 'competitor', { flag: 'r+' })
+            raced = true
+          }
+          return unlinkSync(file)
+        })
+      }
+      t.mock.method(fs, 'linkSync', (from, to) => {
+        if (from !== source || to !== target || raced) return linkSync(from, to)
+        if (!afterLink) {
+          // Direct exclusive publication without a placeholder must also
+          // respect a writer that claims the vacant name just before linking.
+          fs.writeFileSync(to, 'competitor', { flag: 'wx' })
+          raced = true
+          return linkSync(from, to)
+        }
+        linkSync(from, to)
+        // Replace the directory entry, never write through the shared inode.
+        const fresh = path.join(root, 'writer.tmp')
+        fs.writeFileSync(fresh, 'competitor', { flag: 'wx' })
+        fs.renameSync(fresh, to)
+        raced = true
+      })
+      const input = { root, batchId, paths: ['a.log'] }
+      const result = legacy ? restoreFromTrash({ root, paths: input.paths }) : restoreTrashBatch(input)
+      assert.equal(raced, true, race)
+      function checkBoth() {
+        assert.equal(fs.readFileSync(target, 'utf8'), 'competitor')
+        assert.equal(fs.readFileSync(source, 'utf8'), 'abc')
+      }
+      checkBoth()
+      assert.deepEqual(result.restored, [])
+      assert.deepEqual(result.failed.map(({ path }) => path), ['a.log'])
+      assert.equal(result.pending, true)
+      assert.equal(reconcileTrash(), 1)
+      checkBoth()
+    })
+  }
+
+  test('D2-T51 a crash immediately after linking preserves both names and evidence across reconciliation', () => {
+    const batch = storedBatch(root, batchId)
+    const source = path.join(batch.files, 'a.log')
+    const target = path.join(root, 'a.log')
+    const manifest = fs.readFileSync(batch.manifest)
+    const input = { root, batchId, paths: ['a.log'] }
+    const program = [
+      "import fs from 'node:fs'",
+      'import { restoreTrashBatch } from ' + JSON.stringify(new URL('../src/trash.js', import.meta.url).href),
+      'const link = fs.linkSync',
+      'fs.linkSync = (from, to) => {',
+      '  link(from, to)',
+      '  if (to === ' + JSON.stringify(target) + ') process.exit(73)',
+      '}',
+      'restoreTrashBatch(' + JSON.stringify(input) + ')',
+    ].join('\n')
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', program], { encoding: 'utf8', timeout: 30000 })
+    assert.equal(child.status, 73, child.stderr || String(child.error || 'unexpected child exit'))
+    const journal = path.join(batch.dir, 'operation.json')
+    const evidence = fs.readFileSync(journal)
+    const original = fs.lstatSync(source, { bigint: true })
+    // Two live names are ambiguous. Never replay the move or silently
+    // discard either endpoint while the journal is awaiting verification.
+    for (let pass = 0; pass <= 2; pass++) {
+      if (pass) assert.equal(reconcileTrash(), 1)
+      for (const file of [source, target]) {
+        const stat = fs.lstatSync(file, { bigint: true })
+        assert.deepEqual([stat.dev, stat.ino, stat.nlink], [original.dev, original.ino, 2n])
+        assert.equal(fs.readFileSync(file, 'utf8'), 'abc')
+      }
+      assert.deepEqual(fs.readFileSync(journal), evidence)
+      assert.deepEqual(fs.readFileSync(batch.manifest), manifest)
+      const inventory = listRestorableBatches()
+      assert.equal(inventory.summary.pending, 1)
+      assert.deepEqual(inventory.batches, [])
+    }
+  })
 })
