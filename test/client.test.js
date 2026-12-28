@@ -93,7 +93,7 @@ const source = fs.readFileSync(path.join(process.cwd(), 'dist', 'client.js'), 'u
 // The bundle is an ESM file that only calls the stub; evaluating it is enough.
 const evaluate = new Function('window', 'globalThis', source + '\n//# sourceURL=client.js')
 evaluate(globalThis.window, globalThis)
-assert.equal(moduleId, 'dsh-session-tidy', 'the client bundle registers under dsh-session-tidy')
+assert.equal(moduleId, '@2x-8i11/dsh-session-tidy', 'the client bundle registers under @2x-8i11/dsh-session-tidy')
 assert.ok(moduleFactory, 'the client bundle registers a module factory')
 
 // The bundle must load with `react` alone now: the header sparkle is an inline

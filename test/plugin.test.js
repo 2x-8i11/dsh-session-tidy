@@ -46,11 +46,12 @@ function workspace() {
 
 test('the manifest exposes the display name, description and icon', () => {
   const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'))
-  assert.equal(manifest.name, 'dsh-session-tidy')
+  assert.equal(manifest.name, '@2x-8i11/dsh-session-tidy')
+  assert.equal(manifest.publishConfig?.access, 'public')
   assert.equal(pluginName, 'session-tidy')
   const patch = fs.readFileSync('cordis.patch.yml', 'utf8')
   assert.match(patch, /id:\s*session-tidy/)
-  assert.match(patch, /name:\s*'dsh-session-tidy'/)
+  assert.match(patch, /name:\s*'@2x-8i11\/dsh-session-tidy'/)
   assert.equal(manifest.exports['./client'], './dist/client.js')
   assert.equal(manifest.exports['./icon'], './icon.svg')
   assert.equal(manifest.exports['./locale/*.json'], './locale/*.json')

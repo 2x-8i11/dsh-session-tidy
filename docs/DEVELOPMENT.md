@@ -19,7 +19,7 @@
 | [src/client/panel/trashView.js](../src/client/panel/trashView.js) | 回收站页签的直接渲染函数：批次折叠、全选与文件选择、选择摘要、异常/待核实提示、加载/错误/空态、恢复回执与刷新失败重试。 |
 | [src/client/api.js](../src/client/api.js)、[src/client/panel/format.js](../src/client/panel/format.js)、[src/client/panel/dialogs.js](../src/client/panel/dialogs.js) | 回收站列表与恢复请求封装、选择指纹与回执校验、统一时间格式，以及恢复确认对话框的直接渲染和焦点陷阱。 |
 | [src/preferences.js](../src/preferences.js) | `panel` / `analysis` 偏好默认值、校验与原子写入；`readModelCatalog`；`checkFixedRoute`。 |
-| [src/client/](../src/client/) → [dist/client.js](../dist/client.js) | 客户端拆分为多个 ES 模块（`index.js`、`constants.js`、`theme.js`、`icons.js`、`api.js`、`store.js`、`entries.js`、`panel/*`、`settings/*`），由 [scripts/build-client.mjs](../scripts/build-client.mjs)（`esbuild` devDependency）打包为 `window.__ModuleLoader__.load({ id: 'dsh-session-tidy', factory })` 形式；末尾暴露 `__test` 供测试调用。 |
+| [src/client/](../src/client/) → [dist/client.js](../dist/client.js) | 客户端拆分为多个 ES 模块（`index.js`、`constants.js`、`theme.js`、`icons.js`、`api.js`、`store.js`、`entries.js`、`panel/*`、`settings/*`），由 [scripts/build-client.mjs](../scripts/build-client.mjs)（`esbuild` devDependency）打包为 `window.__ModuleLoader__.load({ id: '@2x-8i11/dsh-session-tidy', factory })` 形式；末尾暴露 `__test` 供测试调用。 |
 | [test/](../test/) | 7 个 `node:test` 测试文件，详见[测试](#9-测试)。 |
 | [locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json) | 插件详情页元数据标题/简介（不是界面 i18n）。 |
 | [cordis.patch.yml](../cordis.patch.yml)、[icon.svg](../icon.svg) | bundle 插入 `id: session-tidy` 的宿主行；插件图标。 |
@@ -278,6 +278,12 @@
 
 首次使用 `desktop` profile 时，先打开 DSH 桌面应用一次，让它初始化 profile。安装前，完全退出 DSH 桌面应用。确认 `dsh` 已加入当前终端的 `PATH`，再执行 `dsh plugin --profile desktop` 相关命令或修改 profile。
 
+### 从 npm 安装
+
+```sh
+dsh plugin --profile desktop add @2x-8i11/dsh-session-tidy
+```
+
 ### 从源码链接安装
 
 完全退出桌面版后，在源码仓库根目录用 PowerShell 或 POSIX shell 执行下列命令。仓库附带客户端产物 `dist/client.js`，修改客户端源码后用 `npm run build` 重新生成。若使用其他 profile，请将 `desktop` 替换为实际名称。
@@ -286,7 +292,7 @@
 dsh plugin --profile desktop add "link:$PWD"
 ```
 
-确认目标 profile 的 `package.json` 中，插件依赖 `dsh-session-tidy` 的 `link:` 指向源码仓库，`dsh.profile.bundles` 包含 `dsh-session-tidy`。插件自带的 [cordis.patch.yml](../cordis.patch.yml) 由 bundle 加载，插入 `id: session-tidy` 的宿主行。完成后启动 DSH，在插件管理中核对插件版本和启用状态，并从会话标题栏或侧边栏会话菜单打开「会话清扫」，确认面板可用。
+确认目标 profile 的 `package.json` 中，插件依赖 `@2x-8i11/dsh-session-tidy` 的 `link:` 指向源码仓库，`dsh.profile.bundles` 包含 `@2x-8i11/dsh-session-tidy`。此前以旧包名 `dsh-session-tidy` 链接安装的环境需按新包名重新链接，原有 `<DSH_HOME>/session-tidy/` 数据目录保持不变。插件自带的 [cordis.patch.yml](../cordis.patch.yml) 由 bundle 加载，插入 `id: session-tidy` 的宿主行。完成后启动 DSH，在插件管理中核对插件版本和启用状态，并从会话标题栏或侧边栏会话菜单打开「会话清扫」，确认面板可用。
 
 ### 源码改动后生效
 

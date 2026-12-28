@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-DSH 插件 **会话清扫**（**Session tidy**，包名 `dsh-session-tidy`）盘点会话产物，给出保留、待定或清理建议，确认后移入可恢复的回收站。[宿主](src/index.js)负责扫描、判定、模型调用和回收站操作，[客户端](src/client/)经同源 HTTP 访问宿主，负责面板、设置、确认和状态展示。标题栏和侧边栏会话菜单均可打开 `shell.overlay` 分析面板。详见[开发文档](docs/DEVELOPMENT.md)。
+DSH 插件 **会话清扫**（**Session tidy**，包名 `@2x-8i11/dsh-session-tidy`）盘点会话产物，给出保留、待定或清理建议，确认后移入可恢复的回收站。[宿主](src/index.js)负责扫描、判定、模型调用和回收站操作，[客户端](src/client/)经同源 HTTP 访问宿主，负责面板、设置、确认和状态展示。标题栏和侧边栏会话菜单均可打开 `shell.overlay` 分析面板。详见[开发文档](docs/DEVELOPMENT.md)。
 
 ## 核心业务与安全约束
 
