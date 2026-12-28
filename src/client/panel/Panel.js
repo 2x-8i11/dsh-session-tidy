@@ -794,6 +794,7 @@ export function Panel(props) {
         trash.openRestore()
       },
       restoreEntryRef: trash.restoreEntryRef,
+      restoreRefreshRef: trash.restoreRefreshRef,
       restoreInFlight: trash.restoreInFlight,
       restoreNotice: trash.restoreNotice,
       restoreReceipt: trash.restoreReceipt,

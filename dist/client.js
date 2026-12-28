@@ -2105,8 +2105,10 @@ var __dshSessionTidyBundle__ = (() => {
     const restoreCancelRef = react_default.useRef(null);
     const restoreConfirmButtonRef = react_default.useRef(null);
     const restoreEntryRef = react_default.useRef(null);
+    const restoreRefreshRef = react_default.useRef(null);
     const restoreDialogRef = react_default.useRef(null);
     const restoreWasOpenRef = react_default.useRef(false);
+    const restoreFocusRef = react_default.useRef(null);
     const restoreSeq = react_default.useRef(0);
     const restoreAttemptSeq = react_default.useRef(0);
     const batches = Array.isArray(list.batches) ? list.batches : [];
@@ -2252,9 +2254,11 @@ var __dshSessionTidyBundle__ = (() => {
       restoreConfirmRef.current = descriptor;
       setRestoreConfirm(descriptor);
       setRestoreNotice(null);
+      restoreFocusRef.current = null;
     }, []);
     const cancelRestoreConfirm = react_default.useCallback(() => {
       if (!restoreConfirmRef.current || restoreSubmittingRef.current) return;
+      restoreFocusRef.current = "restore";
       restoreConfirmRef.current = null;
       setRestoreConfirm(null);
     }, []);
@@ -2337,6 +2341,7 @@ var __dshSessionTidyBundle__ = (() => {
           }
         }
         restoreConfirmRef.current = null;
+        restoreFocusRef.current = "refresh";
         setRestoreConfirm(null);
         setRestoreNotice(null);
         setRestoreReceipt(nextReceipt);
@@ -2368,6 +2373,7 @@ var __dshSessionTidyBundle__ = (() => {
         setRestoreReceipt(null);
         setRestoreNotice(null);
         setRestoreRefreshWarning(null);
+        restoreFocusRef.current = null;
       }
       if (!open) return;
       if (tab === "trash" && (changed || previous.tab !== "trash")) void refresh();
@@ -2377,6 +2383,7 @@ var __dshSessionTidyBundle__ = (() => {
       if (restoreConfirmRef.current && restoreConfirmRef.current.id !== restoreConfirm.id) return;
       if (restoreSubmittingRef.current) return;
       if (!open || panelState.opening !== restoreConfirm.opening) return;
+      restoreFocusRef.current = tab === "trash" ? "restore" : null;
       restoreConfirmRef.current = null;
       setRestoreConfirm(null);
       setRestoreNotice(restoreInvalidNotice);
@@ -2384,14 +2391,25 @@ var __dshSessionTidyBundle__ = (() => {
     react_default.useEffect(() => {
       if (restoreConfirmId) {
         restoreWasOpenRef.current = true;
-        const node2 = restoreCancelRef.current;
-        if (node2 && typeof node2.focus === "function") node2.focus();
+        const node = restoreCancelRef.current;
+        if (node && typeof node.focus === "function") node.focus();
         return;
       }
       if (!restoreWasOpenRef.current) return;
       restoreWasOpenRef.current = false;
-      const node = restoreEntryRef.current;
-      if (node && typeof node.focus === "function") node.focus();
+      const target = restoreFocusRef.current;
+      restoreFocusRef.current = null;
+      if (target === "refresh") {
+        if (open && tab === "trash") {
+          const node = restoreRefreshRef.current;
+          if (node && typeof node.focus === "function") node.focus();
+        }
+        return;
+      }
+      if (target === "restore") {
+        const node = restoreEntryRef.current;
+        if (node && typeof node.focus === "function") node.focus();
+      }
     }, [restoreConfirmId]);
     return {
       list,
@@ -2415,6 +2433,7 @@ var __dshSessionTidyBundle__ = (() => {
       restoreCancelRef,
       restoreConfirmButtonRef,
       restoreEntryRef,
+      restoreRefreshRef,
       restoreDialogRef,
       openRestore,
       cancelRestoreConfirm,
@@ -2437,6 +2456,7 @@ var __dshSessionTidyBundle__ = (() => {
     onClearSelection,
     onRestore,
     restoreEntryRef,
+    restoreRefreshRef,
     restoreInFlight,
     restoreNotice,
     restoreReceipt,
@@ -2464,6 +2484,7 @@ var __dshSessionTidyBundle__ = (() => {
       react_default.createElement("button", {
         type: "button",
         "data-cleanup-trash-refresh": "true",
+        ref: restoreRefreshRef,
         onClick: onRefresh,
         style: outlineButton("sm", false)
       }, "刷新")
@@ -4013,6 +4034,7 @@ var __dshSessionTidyBundle__ = (() => {
         trash.openRestore();
       },
       restoreEntryRef: trash.restoreEntryRef,
+      restoreRefreshRef: trash.restoreRefreshRef,
       restoreInFlight: trash.restoreInFlight,
       restoreNotice: trash.restoreNotice,
       restoreReceipt: trash.restoreReceipt,

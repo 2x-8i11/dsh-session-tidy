@@ -16,6 +16,7 @@ export function renderTrashView({
   onClearSelection,
   onRestore,
   restoreEntryRef,
+  restoreRefreshRef,
   restoreInFlight,
   restoreNotice,
   restoreReceipt,
@@ -46,6 +47,7 @@ export function renderTrashView({
   React.createElement('button', {
     type: 'button',
     'data-cleanup-trash-refresh': 'true',
+    ref: restoreRefreshRef,
     onClick: onRefresh,
     style: outlineButton('sm', false),
   }, '刷新'))

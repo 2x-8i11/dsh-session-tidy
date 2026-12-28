@@ -8008,6 +8008,69 @@ test.describe('D5 trash restore confirm, receipt and refresh', () => {
     }
   })
 
+  test('D6-A5 returns focus to restore on cancel and to the trash refresh button after success', async () => {
+    const batch = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [{ path: 'a.log', size: 10 }])
+    const refresh = deferred()
+    const server = makePanelServer({
+      trashBatches: makeTrashPayload([batch]),
+      handle(call) {
+        if (call.method === 'GET' && call.url.endsWith('/trash-batches') && listCalls(server).length === 2) return refresh.promise
+        if (call.method === 'POST' && call.url.endsWith('/restore')) {
+          return jsonResponse({ batchId: 'batch-a', restored: [{ path: 'a.log', to: 'a.log' }], failed: [], pending: false })
+        }
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    const restoreKey = 'data-cleanup-trash-restore'
+    const refreshKey = 'data-cleanup-trash-refresh'
+    const button = (key) => byData(app.tree(), key, 'true')
+    let focused = null
+    const attachFocus = (key) => {
+      const ref = button(key).props.ref
+      if (!ref) return
+      const node = {
+        get disabled() { return button(key)?.props.disabled === true },
+        focus() { if (button(key) && !this.disabled) focused = key },
+      }
+      if (typeof ref === 'function') ref(node)
+      else ref.current = node
+    }
+    try {
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-a', ['a.log'])
+      attachFocus(restoreKey)
+      attachFocus(refreshKey)
+      button(restoreKey).props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'cancel').props.onClick()
+      app.mounted.flush()
+      assert.equal(restoreDialog(app.tree()), null)
+      assert.equal(restoreCalls(server).length, 0)
+      assert.equal(button(restoreKey).props.disabled, false)
+      assert.equal(focused, restoreKey)
+
+      focused = null
+      button(restoreKey).props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'success') && listCalls(server).length === 2, 'success receipt and list refresh request')
+      assert.equal(restoreCalls(server).length, 1)
+      refresh.resolve(await jsonResponse(makeTrashPayload([])))
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-empty', 'true'), 'empty trash after refresh')
+      assert.equal(restoreDialog(app.tree()), null)
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+      assert.equal(button(restoreKey).props.disabled, true)
+      assert.equal(textOf(button(refreshKey)), '刷新')
+      assert.equal(focused, refreshKey)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
   test('D5-T07 handles 409 and 400 preflight rejections with sanitized Chinese diagnostics and refreshes list', async () => {
     const batch = makeTrashBatch('batch-r', '2026-12-28T02:00:00.000Z', 'E:\\work\\r', [{ path: 'r.log', size: 10 }])
     let step = 0

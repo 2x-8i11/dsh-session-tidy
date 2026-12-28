@@ -39,8 +39,10 @@ export function useTrash({ open, opening, tab }) {
   const restoreCancelRef = React.useRef(null)
   const restoreConfirmButtonRef = React.useRef(null)
   const restoreEntryRef = React.useRef(null)
+  const restoreRefreshRef = React.useRef(null)
   const restoreDialogRef = React.useRef(null)
   const restoreWasOpenRef = React.useRef(false)
+  const restoreFocusRef = React.useRef(null)
   const restoreSeq = React.useRef(0)
   const restoreAttemptSeq = React.useRef(0)
 
@@ -217,10 +219,12 @@ export function useTrash({ open, opening, tab }) {
     restoreConfirmRef.current = descriptor
     setRestoreConfirm(descriptor)
     setRestoreNotice(null)
+    restoreFocusRef.current = null
   }, [])
 
   const cancelRestoreConfirm = React.useCallback(() => {
     if (!restoreConfirmRef.current || restoreSubmittingRef.current) return
+    restoreFocusRef.current = 'restore'
     restoreConfirmRef.current = null
     setRestoreConfirm(null)
   }, [])
@@ -318,6 +322,7 @@ export function useTrash({ open, opening, tab }) {
         }
       }
       restoreConfirmRef.current = null
+      restoreFocusRef.current = 'refresh'
       setRestoreConfirm(null)
       setRestoreNotice(null)
       setRestoreReceipt(nextReceipt)
@@ -350,6 +355,7 @@ export function useTrash({ open, opening, tab }) {
       setRestoreReceipt(null)
       setRestoreNotice(null)
       setRestoreRefreshWarning(null)
+      restoreFocusRef.current = null
     }
     if (!open) return
     if (tab === 'trash' && (changed || previous.tab !== 'trash')) void refresh()
@@ -360,6 +366,7 @@ export function useTrash({ open, opening, tab }) {
     if (restoreConfirmRef.current && restoreConfirmRef.current.id !== restoreConfirm.id) return
     if (restoreSubmittingRef.current) return
     if (!open || panelState.opening !== restoreConfirm.opening) return
+    restoreFocusRef.current = tab === 'trash' ? 'restore' : null
     restoreConfirmRef.current = null
     setRestoreConfirm(null)
     setRestoreNotice(restoreInvalidNotice)
@@ -374,8 +381,19 @@ export function useTrash({ open, opening, tab }) {
     }
     if (!restoreWasOpenRef.current) return
     restoreWasOpenRef.current = false
-    const node = restoreEntryRef.current
-    if (node && typeof node.focus === 'function') node.focus()
+    const target = restoreFocusRef.current
+    restoreFocusRef.current = null
+    if (target === 'refresh') {
+      if (open && tab === 'trash') {
+        const node = restoreRefreshRef.current
+        if (node && typeof node.focus === 'function') node.focus()
+      }
+      return
+    }
+    if (target === 'restore') {
+      const node = restoreEntryRef.current
+      if (node && typeof node.focus === 'function') node.focus()
+    }
   }, [restoreConfirmId])
 
   return {
@@ -400,6 +418,7 @@ export function useTrash({ open, opening, tab }) {
     restoreCancelRef,
     restoreConfirmButtonRef,
     restoreEntryRef,
+    restoreRefreshRef,
     restoreDialogRef,
     openRestore,
     cancelRestoreConfirm,
