@@ -3681,3 +3681,334 @@ test.describe('D2b restoreTrashBatch', () => {
     rejectUnchanged(request(), 409)
   })
 })
+
+// Exercise the public exact-batch API on real purge batches. Faults are scoped
+// to the test workspace and to the particular transfer or metadata file.
+test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
+  let root
+  test.beforeEach(() => {
+    freshHome()
+    root = workspace()
+  })
+
+  function purge(contents) {
+    const paths = Object.keys(contents)
+    for (const name of paths) fs.writeFileSync(path.join(root, name), contents[name])
+    const result = moveToTrash({ root, sessionId: 'd2c', paths })
+    assert.deepEqual(result.failed, [])
+    assert.equal(result.moved.length, paths.length)
+    const batchId = result.manifest.id
+    const dir = path.join(trashRootOf(), batchId)
+    return {
+      dir, journal: path.join(dir, 'operation.json'), manifest: path.join(dir, 'manifest.json'),
+      copy: (name) => path.join(dir, 'files', name),
+      request: { root, batchId, paths },
+    }
+  }
+
+  const read = (file) => fs.readFileSync(file, 'utf8')
+  const target = (name) => path.join(root, name)
+
+  function expectPending(batch) {
+    assert.equal(fs.existsSync(batch.journal), true)
+    const inventory = listRestorableBatches()
+    assert.equal(inventory.summary.pending, 1)
+    assert.ok(!inventory.batches.some(({ batchId }) => batchId === batch.request.batchId))
+  }
+
+  // Interrupt only the child. The parent observes the persisted journal and
+  // performs the next operation without synthesizing recovery metadata.
+  function interruptRestore(request, stage) {
+    const program = [
+      "import fs from 'node:fs'",
+      "import path from 'node:path'",
+      'import { restoreTrashBatch } from ' + JSON.stringify(new URL('../src/trash.js', import.meta.url).href),
+      'const input = ' + JSON.stringify(request),
+      'const destination = path.join(input.root, input.paths[0])',
+      'const { openSync, renameSync } = fs',
+      stage === 'before-reservation'
+        ? 'fs.openSync = (file, flags, ...args) => { if (file === destination && flags === "wx") process.exit(73); return openSync(file, flags, ...args) }'
+        : 'fs.renameSync = (from, to) => { renameSync(from, to); if (to === destination) process.exit(73) }',
+      'restoreTrashBatch(input)',
+    ].join('\n')
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', program], { encoding: 'utf8', timeout: 30000 })
+    assert.equal(child.status, 73, child.stderr || String(child.error || 'unexpected child exit'))
+  }
+
+  test('D2-T26 a live restore excludes another batch restore and retention sweep', (t) => {
+    const other = purge({ 'other.log': 'older' })
+    const active = purge({ 'active.log': 'active' })
+    ageBatch({ id: other.request.batchId }, 45)
+    const rename = fs.renameSync
+    let blocked
+    let sweep
+    t.mock.method(fs, 'renameSync', (from, to) => {
+      if (from === active.copy('active.log')) {
+        try { restoreTrashBatch(other.request) } catch (error) { blocked = error }
+        sweep = sweepTrash({ maxDays: 1, maxBytes: 1 })
+      }
+      return rename(from, to)
+    })
+    const result = restoreTrashBatch(active.request)
+    assert.equal(blocked?.status, 409)
+    assert.equal(sweep?.blocked, 'busy')
+    assert.deepEqual(sweep.dropped, [])
+    assert.equal(read(other.copy('other.log')), 'older')
+    assert.equal(fs.existsSync(target('other.log')), false)
+    assert.deepEqual(result.restored, [{ path: 'active.log', to: 'active.log' }])
+    assert.equal(result.pending, false)
+    assert.equal(read(target('active.log')), 'active')
+    assert.equal(restoreTrashBatch(other.request).pending, false)
+    assert.equal(read(target('other.log')), 'older')
+  })
+
+  test('D2-T27 an unfinished operation blocks even a disjoint selection in its own batch', () => {
+    const batch = purge({ 'first.log': 'first', 'other.log': 'other' })
+    interruptRestore({ ...batch.request, paths: ['first.log'] }, 'before-reservation')
+    const journal = read(batch.journal)
+    const manifest = read(batch.manifest)
+    assert.throws(() => restoreTrashBatch({ ...batch.request, paths: ['other.log'] }), { status: 409 })
+    expectPending(batch)
+    assert.equal(read(batch.journal), journal)
+    assert.equal(read(batch.manifest), manifest)
+    for (const name of batch.request.paths) {
+      assert.equal(fs.existsSync(target(name)), false)
+      assert.equal(read(batch.copy(name)), path.parse(name).name)
+    }
+  })
+
+  for (const renamed of [false, true]) {
+    const title = renamed
+      ? 'D2-T29 a pending path in another batch blocks the planned automatic rename'
+      : 'D2-T28 a pending path in another batch blocks its original name'
+    test(title, () => {
+      const conflict = renamed ? 'x (restored 1).log' : 'x.log'
+      const pending = purge({ [conflict]: 'pending' })
+      const selected = purge({ 'safe.log': 'safe', 'x.log': 'selected' })
+      const independent = purge({ 'separate.log': 'unrelated' })
+      if (renamed) fs.writeFileSync(target('x.log'), 'current')
+      interruptRestore(pending.request, 'before-reservation')
+      const journal = read(pending.journal)
+      const manifest = read(selected.manifest)
+      assert.throws(() => restoreTrashBatch(selected.request), { status: 409 })
+      assert.equal(fs.existsSync(target('safe.log')), false)
+      assert.equal(fs.existsSync(target(conflict)), false)
+      if (renamed) assert.equal(read(target('x.log')), 'current')
+      assert.equal(read(selected.copy('safe.log')), 'safe')
+      assert.equal(read(selected.copy('x.log')), 'selected')
+      assert.equal(read(selected.manifest), manifest)
+      assert.equal(fs.existsSync(selected.journal), false)
+      assert.equal(restoreTrashBatch(independent.request).pending, false)
+      assert.equal(read(target('separate.log')), 'unrelated')
+      expectPending(pending)
+      assert.equal(read(pending.journal), journal)
+      assert.equal(read(pending.copy(conflict)), 'pending')
+    })
+  }
+
+  test('D2-T30 a competing writer wins the planned target before exclusive reservation', (t) => {
+    const batch = purge({ 'x.log': 'copy' })
+    fs.writeFileSync(target('x.log'), 'current')
+    const destination = target('x (restored 1).log')
+    const open = fs.openSync
+    let raced = false
+    t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+      if (!raced && file === destination && flags === 'wx') {
+        raced = true
+        fs.writeFileSync(file, 'competitor', { flag: 'wx' })
+      }
+      return open(file, flags, ...args)
+    })
+    const result = restoreTrashBatch(batch.request)
+    assert.equal(raced, true)
+    assert.deepEqual(result.restored, [])
+    assert.deepEqual(result.failed, [{ path: 'x.log', error: 'destination already exists' }])
+    assert.equal(result.pending, true)
+    assert.equal(reconcileTrash(), 1)
+    expectPending(batch)
+    assert.equal(read(target('x.log')), 'current')
+    assert.equal(read(destination), 'competitor')
+    assert.equal(read(batch.copy('x.log')), 'copy')
+    assert.equal(fs.existsSync(target('x (restored 2).log')), false)
+  })
+
+  test('D2-T31 EXDEV records a verified multi-chunk copy before source removal', (t) => {
+    const payload = crypto.randomBytes(2 * 65536 + 19)
+    const batch = purge({ 'data.bin': payload })
+    const source = batch.copy('data.bin')
+    fs.writeFileSync(target('data.bin'), 'current')
+    const to = 'data (restored 1).bin'
+    injectExdev(t, (from) => from === source)
+    const unlink = fs.unlinkSync
+    let receipt
+    t.mock.method(fs, 'unlinkSync', (file) => {
+      if (file === source) {
+        const op = JSON.parse(read(batch.journal))
+        receipt = JSON.parse(read(path.join(batch.dir, '.copies-' + op.token + '.jsonl')))
+      }
+      return unlink(file)
+    })
+    const result = restoreTrashBatch(batch.request)
+    assert.equal(receipt?.kind, 'restore')
+    assert.equal(receipt.path, 'data.bin')
+    assert.equal(receipt.target, to)
+    assert.equal(receipt.copy.hash, crypto.createHash('sha256').update(payload).digest('hex'))
+    assert.deepEqual(result, {
+      batchId: batch.request.batchId, restored: [{ path: 'data.bin', to }], failed: [], pending: false,
+    })
+    assert.deepEqual(fs.readFileSync(target(to)), payload)
+    assert.equal(read(target('data.bin')), 'current')
+    assert.equal(fs.existsSync(batch.dir), false)
+  })
+
+  test('D2-T32 ENOSPC midway through an EXDEV copy preserves earlier success and both endpoints', (t) => {
+    const payload = Buffer.alloc(150000, 0x61)
+    const batch = purge({ 'first.log': 'done', 'full.bin': payload })
+    const source = batch.copy('full.bin')
+    const destination = target('full.bin')
+    injectExdev(t, (from) => from === source)
+    const { openSync, writeSync } = fs
+    let copyFd
+    let written = 0
+    let injected = false
+    t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+      const fd = openSync(file, flags, ...args)
+      if (file === destination && flags === 'wx+') copyFd = fd
+      return fd
+    })
+    t.mock.method(fs, 'writeSync', (fd, ...args) => {
+      if (fd !== copyFd || injected) return writeSync(fd, ...args)
+      if (written) {
+        injected = true
+        throw Object.assign(new Error('fixture disk full'), { code: 'ENOSPC' })
+      }
+      written = writeSync(fd, ...args)
+      return written
+    })
+    const result = restoreTrashBatch(batch.request)
+    assert.equal(injected, true)
+    assert.ok(written > 0 && written < payload.length)
+    assert.deepEqual(result.restored, [{ path: 'first.log', to: 'first.log' }])
+    assert.deepEqual(result.failed, [{ path: 'full.bin', error: 'no space left on device' }])
+    assert.equal(result.pending, true)
+    assert.equal(reconcileTrash(), 1)
+    expectPending(batch)
+    assert.equal(read(target('first.log')), 'done')
+    assert.equal(fs.existsSync(batch.copy('first.log')), false)
+    assert.deepEqual(fs.readFileSync(source), payload)
+    assert.deepEqual(fs.readFileSync(destination), payload.subarray(0, written))
+  })
+
+  test('D2-T33 EXDEV receipt or source removal failure retains evidence without claiming success', (t) => {
+    for (const stage of ['receipt', 'unlink']) {
+      freshHome()
+      root = workspace()
+      const batch = purge(stage === 'receipt' ? { 'x.log': 'copy', 'later.log': 'later' } : { 'x.log': 'copy' })
+      const source = batch.copy('x.log')
+      injectExdev(t, (from) => from === source)
+      const { openSync, unlinkSync } = fs
+      let injected = false
+      t.mock.method(fs, 'openSync', (file, flags, ...args) => {
+        if (stage === 'receipt' && flags === 'wx' && path.basename(file).startsWith('.copies-')) {
+          injected = true
+          failIO()
+        }
+        return openSync(file, flags, ...args)
+      })
+      t.mock.method(fs, 'unlinkSync', (file) => {
+        if (stage === 'unlink' && file === source) {
+          injected = true
+          failIO()
+        }
+        return unlinkSync(file)
+      })
+      const result = restoreTrashBatch(batch.request)
+      t.mock.restoreAll()
+      assert.equal(injected, true, stage)
+      assert.deepEqual(result.restored, [])
+      assert.deepEqual(result.failed.map(({ path }) => path), batch.request.paths)
+      assert.equal(result.pending, true)
+      assert.equal(reconcileTrash(), 1)
+      expectPending(batch)
+      assert.equal(read(source), 'copy')
+      assert.equal(read(target('x.log')), 'copy')
+      if (stage === 'receipt') {
+        assert.equal(read(batch.copy('later.log')), 'later')
+        assert.equal(fs.existsSync(target('later.log')), false)
+      } else {
+        const { token } = JSON.parse(read(batch.journal))
+        assert.equal(JSON.parse(read(path.join(batch.dir, '.copies-' + token + '.jsonl'))).path, 'x.log')
+      }
+    }
+  })
+
+  test('D2-T34 journal failure prevents transfer, manifest failure preserves the actual receipt', (t) => {
+    const batch = purge({ 'x.log': 'copy', 'untouched.log': 'other' })
+    const input = { ...batch.request, paths: ['x.log'] }
+    const before = read(batch.manifest)
+    const { linkSync, renameSync } = fs
+    let journalBlocked = false
+    const link = t.mock.method(fs, 'linkSync', (from, to) => {
+      if (to === batch.journal) {
+        journalBlocked = true
+        failIO()
+      }
+      return linkSync(from, to)
+    })
+    const aborted = restoreTrashBatch(input)
+    link.mock.restore()
+    assert.equal(journalBlocked, true)
+    assert.deepEqual(aborted.restored, [])
+    assert.deepEqual(aborted.failed, [{ path: 'x.log', error: 'could not persist trash operation' }])
+    assert.equal(aborted.pending, false)
+    assert.equal(fs.existsSync(target('x.log')), false)
+    assert.equal(read(batch.copy('x.log')), 'copy')
+    assert.equal(read(batch.manifest), before)
+    assert.deepEqual(fs.readdirSync(batch.dir).sort(), ['files', 'manifest.json'])
+
+    let attempts = 0
+    const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === batch.manifest) {
+        attempts += 1
+        failIO()
+      }
+      return renameSync(from, to)
+    })
+    const moved = restoreTrashBatch(input)
+    rename.mock.restore()
+    assert.ok(attempts >= 2, 'publication must be retried')
+    assert.deepEqual(moved.restored, [{ path: 'x.log', to: 'x.log' }])
+    assert.deepEqual(moved.failed, [])
+    assert.equal(moved.pending, true)
+    expectPending(batch)
+    assert.equal(read(batch.manifest), before)
+    assert.equal(fs.existsSync(batch.copy('x.log')), false)
+    assert.equal(read(target('x.log')), 'copy')
+    assert.equal(reconcileTrash(), 0)
+    assert.equal(fs.existsSync(batch.journal), false)
+    assert.deepEqual(JSON.parse(read(batch.manifest)).files, [{ path: 'untouched.log', size: 5 }])
+    assert.equal(read(batch.copy('untouched.log')), 'other')
+  })
+
+  test('D2-T35 crash after the first rename reconciles only completed moves and never replays the rest', () => {
+    const batch = purge({ 'a.log': 'first', 'b.log': 'second' })
+    interruptRestore(batch.request, 'after-rename')
+    expectPending(batch)
+    assert.equal(fs.existsSync(batch.copy('a.log')), false)
+    assert.equal(read(target('a.log')), 'first')
+    assert.equal(JSON.parse(read(batch.manifest)).files.length, 2)
+    assert.equal(reconcileTrash(), 0)
+    const published = read(batch.manifest)
+    assert.deepEqual(JSON.parse(published).files, [{ path: 'b.log', size: 6 }])
+    assert.equal(reconcileTrash(), 0)
+    assert.equal(read(batch.manifest), published)
+    assert.equal(fs.existsSync(batch.journal), false)
+    assert.equal(read(target('a.log')), 'first')
+    assert.equal(fs.existsSync(target('b.log')), false)
+    assert.equal(read(batch.copy('b.log')), 'second')
+    assert.deepEqual(listRestorableBatches().summary, { batches: 1, files: 1, bytes: 6, abnormal: 0, pending: 0 })
+    assert.deepEqual(restoreTrashBatch({ ...batch.request, paths: ['b.log'] }).restored, [{ path: 'b.log', to: 'b.log' }])
+    assert.equal(read(target('b.log')), 'second')
+    assert.equal(fs.existsSync(batch.dir), false)
+  })
+})
