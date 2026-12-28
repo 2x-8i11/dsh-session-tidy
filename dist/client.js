@@ -354,6 +354,40 @@ var __dshSessionTidyBundle__ = (() => {
     }
     return (unit === 0 ? String(value) : value.toFixed(1)) + " " + units[unit];
   };
+  var formatTrashTime = (value) => {
+    const time = Date.parse(value);
+    return Number.isFinite(time) ? new Date(time).toLocaleString("zh-CN", { hour12: false }) : String(value || "");
+  };
+  var restoreSelectionFingerprint = (batchId, root, paths) => JSON.stringify([
+    String(batchId || ""),
+    String(root || ""),
+    Array.from(new Set(Array.isArray(paths) ? paths : [])).sort()
+  ]);
+  function validRestoreReceipt(receipt, batchId, requestedPaths) {
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
+    if (receipt.batchId !== batchId || typeof receipt.pending !== "boolean") return false;
+    if (!Array.isArray(receipt.restored) || !Array.isArray(receipt.failed)) return false;
+    const requested = new Set(Array.isArray(requestedPaths) ? requestedPaths : []);
+    if (requested.size === 0) return false;
+    const seen = /* @__PURE__ */ new Set();
+    for (const item of receipt.restored) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      if (typeof item.path !== "string" || displayRelativePath(item.path) === null) return false;
+      if (typeof item.to !== "string" || displayRelativePath(item.to) === null) return false;
+      if (!requested.has(item.path) || seen.has(item.path)) return false;
+      seen.add(item.path);
+    }
+    for (const item of receipt.failed) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      if (typeof item.path !== "string" || displayRelativePath(item.path) === null) return false;
+      if (typeof item.error !== "string" || item.error.trim() === "") return false;
+      if (!requested.has(item.path) || seen.has(item.path)) return false;
+      seen.add(item.path);
+    }
+    if (seen.size !== requested.size) return false;
+    for (const relative of requested) if (!seen.has(relative)) return false;
+    return true;
+  }
   var progressLabel = (progress, modelStartedAt, modelStage) => {
     const elapsed = (from) => {
       if (!from) return "";
@@ -601,6 +635,9 @@ var __dshSessionTidyBundle__ = (() => {
       throw Object.assign(new Error(message), { status: response.status });
     }
     return data;
+  };
+  var restoreTrashBatchRequest = async ({ batchId, root, paths }) => {
+    return postJSON("/restore", { batchId, root, paths });
   };
   var readJob = async (analysisId) => {
     const response = await fetch(API + "/analysis?id=" + encodeURIComponent(analysisId), { credentials: "same-origin", cache: "no-store" });
@@ -1559,6 +1596,152 @@ var __dshSessionTidyBundle__ = (() => {
       )
     );
   }
+  function renderRestoreConfirmDialog({
+    restoreConfirm,
+    restoreInFlight,
+    restoreDialogRef,
+    restoreCancelRef,
+    restoreConfirmButtonRef,
+    isSubmitting,
+    onCancel,
+    onConfirm,
+    onKeyDown
+  }) {
+    const busy = Boolean(restoreInFlight);
+    return react_default.createElement(
+      "div",
+      {
+        key: "restore-confirm",
+        "data-cleanup-restore-mask": "true",
+        onMouseDown: (event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.preventDefault) event.preventDefault();
+          if (event.stopPropagation) event.stopPropagation();
+          if (isSubmitting && isSubmitting()) return;
+          onCancel();
+        },
+        onClick: (event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.stopPropagation) event.stopPropagation();
+        },
+        style: {
+          position: "fixed",
+          inset: 0,
+          zIndex: 1100,
+          background: T.mask,
+          backdropFilter: T.maskBlur,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: "24px",
+          boxSizing: "border-box"
+        }
+      },
+      react_default.createElement(
+        "div",
+        {
+          "data-cleanup-restore-dialog": "true",
+          role: "alertdialog",
+          "aria-modal": "true",
+          "aria-labelledby": "cleanup-restore-title",
+          "aria-describedby": "cleanup-restore-description",
+          tabIndex: -1,
+          ref: restoreDialogRef,
+          onKeyDown,
+          onMouseDown: (event) => {
+            if (event.stopPropagation) event.stopPropagation();
+          },
+          style: {
+            boxSizing: "border-box",
+            width: "min(520px, 100%)",
+            maxHeight: "100%",
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+            padding: 24,
+            background: T.surface,
+            color: T.text,
+            border: 0,
+            borderRadius: T.radiusLg,
+            boxShadow: T.elevation,
+            fontSize: 14,
+            lineHeight: "22px"
+          }
+        },
+        react_default.createElement("div", {
+          id: "cleanup-restore-title",
+          style: { fontSize: 16, lineHeight: "24px", fontWeight: 600, color: T.text }
+        }, "确认恢复所选文件？"),
+        react_default.createElement(
+          "div",
+          {
+            style: { display: "flex", flexDirection: "column", gap: 8, padding: "10px 12px", borderRadius: T.radiusMd, background: T.layer }
+          },
+          react_default.createElement(
+            "div",
+            { style: { display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap" } },
+            react_default.createElement("span", { style: { flex: "0 0 auto", color: T.dim, fontSize: 12 } }, "批次工作区"),
+            react_default.createElement("span", {
+              "data-cleanup-restore-root": "true",
+              style: { color: T.text, fontWeight: 500, overflowWrap: "anywhere", minWidth: 0 }
+            }, restoreConfirm.root)
+          ),
+          react_default.createElement(
+            "div",
+            { style: { display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap" } },
+            react_default.createElement("span", { style: { flex: "0 0 auto", color: T.dim, fontSize: 12 } }, "批次时间"),
+            react_default.createElement("span", {
+              "data-cleanup-restore-time": "true",
+              style: { color: T.text, fontSize: 12, lineHeight: "18px" }
+            }, formatTrashTime(restoreConfirm.createdAt))
+          ),
+          react_default.createElement("div", {
+            "data-cleanup-restore-summary": "true",
+            style: { color: T.text, fontWeight: 500 }
+          }, "恢复 " + restoreConfirm.count + " 个文件（" + fmtBytes(restoreConfirm.bytes) + "）")
+        ),
+        react_default.createElement(
+          "div",
+          {
+            id: "cleanup-restore-description",
+            style: { display: "flex", flexDirection: "column", gap: 8, fontSize: 13, lineHeight: "20px", color: T.text }
+          },
+          react_default.createElement("div", {
+            style: { padding: "10px 12px", borderRadius: T.radiusMd, background: tint(T.warn, 10) }
+          }, "目标位置已有同名文件时会自动改名（如 (restored 1)），不会覆盖现有文件。"),
+          react_default.createElement(
+            "div",
+            { style: { color: T.dim } },
+            "取消不会改动任何文件。"
+          )
+        ),
+        react_default.createElement(
+          "div",
+          { style: { display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 } },
+          react_default.createElement("button", {
+            type: "button",
+            "data-cleanup-restore-cancel": "true",
+            ref: restoreCancelRef,
+            autoFocus: true,
+            disabled: busy,
+            onClick: onCancel,
+            style: outlineButton("md", busy)
+          }, "取消"),
+          react_default.createElement("button", {
+            type: "button",
+            "data-cleanup-restore-confirm": "true",
+            ref: restoreConfirmButtonRef,
+            disabled: busy,
+            onClick: () => {
+              void onConfirm(restoreConfirm);
+            },
+            style: primaryButton("md", busy)
+          }, busy ? "恢复中…" : "确认恢复")
+        )
+      )
+    );
+  }
 
   // src/client/panel/useHandoff.js
   function useHandoff({
@@ -1905,15 +2088,53 @@ var __dshSessionTidyBundle__ = (() => {
     if (Number.isFinite(time) && time !== 0) return time;
     return String(right && right.batchId || "").localeCompare(String(left && left.batchId || ""));
   });
+  var restoreInvalidNotice = "选择或回收站列表已变化，之前的恢复确认已失效；未恢复或移动任何文件。请重新选择并点击「恢复所选」。";
   function useTrash({ open, opening, tab }) {
     const [list, setList] = react_default.useState(emptyTrashList);
     const [expanded, setExpanded] = react_default.useState(() => /* @__PURE__ */ new Set());
     const [selection, setSelection] = react_default.useState(() => ({ batchId: null, paths: /* @__PURE__ */ new Set() }));
+    const [restoreConfirm, setRestoreConfirm] = react_default.useState(null);
+    const [restoreInFlight, setRestoreInFlight] = react_default.useState(false);
+    const [restoreReceipt, setRestoreReceipt] = react_default.useState(null);
+    const [restoreNotice, setRestoreNotice] = react_default.useState(null);
+    const [restoreRefreshWarning, setRestoreRefreshWarning] = react_default.useState(null);
     const trashRun = react_default.useRef(0);
     const lifecycle = react_default.useRef({ open: false, opening: null, tab: "current" });
+    const restoreConfirmRef = react_default.useRef(null);
+    const restoreSubmittingRef = react_default.useRef(false);
+    const restoreCancelRef = react_default.useRef(null);
+    const restoreConfirmButtonRef = react_default.useRef(null);
+    const restoreEntryRef = react_default.useRef(null);
+    const restoreDialogRef = react_default.useRef(null);
+    const restoreWasOpenRef = react_default.useRef(false);
+    const restoreSeq = react_default.useRef(0);
+    const restoreAttemptSeq = react_default.useRef(0);
+    const batches = Array.isArray(list.batches) ? list.batches : [];
+    const selectedBatch = selection.batchId === null ? null : batches.find((batch) => batch.batchId === selection.batchId) || null;
+    const selectedPathsList = selectedBatch && Array.isArray(selectedBatch.files) ? selectedBatch.files.filter((file) => selection.paths.has(file.path)).map((file) => file.path) : [];
+    const selectedBytes = selectedBatch && Array.isArray(selectedBatch.files) ? selectedBatch.files.reduce((total, file) => total + (selection.paths.has(file.path) ? Number(file.size) || 0 : 0), 0) : 0;
+    const snapshot2 = {
+      open: Boolean(open),
+      opening,
+      tab,
+      batchId: selection.batchId,
+      root: selectedBatch ? selectedBatch.root : null,
+      createdAt: selectedBatch ? selectedBatch.createdAt : null,
+      paths: selectedPathsList,
+      selectionKey: restoreSelectionFingerprint(selection.batchId, selectedBatch ? selectedBatch.root : null, selectedPathsList),
+      generation: Number.isFinite(list.generation) ? list.generation : 0,
+      count: selectedPathsList.length,
+      bytes: selectedBytes
+    };
+    const snapshotRef = react_default.useRef(snapshot2);
+    snapshotRef.current = snapshot2;
+    const restoreSubmitting = Boolean(restoreConfirm && restoreConfirmRef.current && restoreConfirm.id === restoreConfirmRef.current.id && restoreSubmittingRef.current);
+    const restoreLive = Boolean(restoreConfirm && restoreConfirmRef.current && restoreConfirm.id === restoreConfirmRef.current.id && panelState.open && panelState.opening === restoreConfirm.opening && open && opening === restoreConfirm.opening && tab === "trash" && (restoreSubmitting || snapshot2.batchId === restoreConfirm.batchId && snapshot2.root === restoreConfirm.root && snapshot2.createdAt === restoreConfirm.createdAt && snapshot2.selectionKey === restoreConfirm.selectionKey && snapshot2.generation === restoreConfirm.generation && snapshot2.count === restoreConfirm.count && snapshot2.bytes === restoreConfirm.bytes && snapshot2.paths.join("\n") === restoreConfirm.paths.join("\n")));
+    const restoreConfirmId = restoreLive ? restoreConfirm.id : null;
     const refresh = react_default.useCallback(() => {
       const run = ++trashRun.current;
       setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
+      setRestoreRefreshWarning(null);
       setList((previous) => ({
         ...emptyTrashList(),
         status: "loading",
@@ -1922,31 +2143,62 @@ var __dshSessionTidyBundle__ = (() => {
       return (async () => {
         try {
           const data = await fetchTrashBatches();
-          if (trashRun.current !== run) return;
-          const batches = sortTrashBatches(data.batches);
+          if (trashRun.current !== run) return false;
+          const nextBatches = sortTrashBatches(data.batches);
           setList((previous) => ({
             status: "ready",
-            batches,
+            batches: nextBatches,
             summary: data.summary,
             error: null,
             generation: (previous.generation || 0) + 1
           }));
-          const present = new Set(batches.map((batch) => batch.batchId));
+          const present = new Set(nextBatches.map((batch) => batch.batchId));
           setExpanded((previous) => {
             const next = new Set([...previous].filter((batchId) => present.has(batchId)));
             return next.size === previous.size ? previous : next;
           });
+          setRestoreRefreshWarning(null);
+          return true;
         } catch (error) {
-          if (trashRun.current !== run) return;
+          if (trashRun.current !== run) return false;
           setList((previous) => ({
             ...emptyTrashList(),
             status: "error",
             error: error && typeof error.message === "string" ? error.message : String(error),
             generation: previous.generation || 0
           }));
+          return false;
         }
       })();
     }, []);
+    const refreshAfterRestore = react_default.useCallback(async () => {
+      const run = ++trashRun.current;
+      try {
+        const data = await fetchTrashBatches();
+        if (trashRun.current !== run) return;
+        const nextBatches = sortTrashBatches(data.batches);
+        setList((previous) => ({
+          status: "ready",
+          batches: nextBatches,
+          summary: data.summary,
+          error: null,
+          generation: (previous.generation || 0) + 1
+        }));
+        const present = new Set(nextBatches.map((batch) => batch.batchId));
+        setExpanded((previous) => {
+          const next = new Set([...previous].filter((batchId) => present.has(batchId)));
+          return next.size === previous.size ? previous : next;
+        });
+        setRestoreRefreshWarning(null);
+      } catch (error) {
+        if (trashRun.current !== run) return;
+        setRestoreRefreshWarning(error && typeof error.message === "string" ? error.message : String(error));
+      }
+    }, []);
+    const retryRestoreRefresh = react_default.useCallback(() => {
+      setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
+      return refreshAfterRestore();
+    }, [refreshAfterRestore]);
     const toggleBatchExpand = react_default.useCallback((batchId) => {
       setExpanded((previous) => {
         const next = new Set(previous);
@@ -1977,6 +2229,130 @@ var __dshSessionTidyBundle__ = (() => {
         return allSelected ? { batchId: null, paths: /* @__PURE__ */ new Set() } : { batchId, paths: new Set(paths) };
       });
     }, [list.batches]);
+    const openRestore = react_default.useCallback(() => {
+      if (!panelState.open) return;
+      if (restoreConfirmRef.current || restoreSubmittingRef.current) return;
+      const current = snapshotRef.current;
+      if (!current.open || current.tab !== "trash" || current.opening !== panelState.opening) return;
+      if (!current.batchId || current.count === 0 || !current.root || typeof current.createdAt !== "string") return;
+      restoreSeq.current += 1;
+      const descriptor = {
+        id: restoreSeq.current,
+        opening: current.opening,
+        batchId: current.batchId,
+        root: current.root,
+        createdAt: current.createdAt,
+        paths: [...current.paths],
+        selectionKey: current.selectionKey,
+        generation: current.generation,
+        count: current.count,
+        bytes: current.bytes
+      };
+      restoreConfirmRef.current = descriptor;
+      setRestoreConfirm(descriptor);
+      setRestoreNotice(null);
+    }, []);
+    const cancelRestoreConfirm = react_default.useCallback(() => {
+      if (!restoreConfirmRef.current || restoreSubmittingRef.current) return;
+      restoreConfirmRef.current = null;
+      setRestoreConfirm(null);
+    }, []);
+    const isRestoreSubmitting = react_default.useCallback(() => Boolean(restoreSubmittingRef.current), []);
+    const onRestoreKeyDown = react_default.useCallback((event) => {
+      if (!event || !restoreConfirmRef.current) return;
+      const busy = Boolean(restoreSubmittingRef.current);
+      if (event.key === "Escape") {
+        if (event.preventDefault) event.preventDefault();
+        if (event.stopPropagation) event.stopPropagation();
+        if (!busy) cancelRestoreConfirm();
+        return;
+      }
+      if (event.key === "Tab") {
+        trapTwoButtonFocus(event, restoreCancelRef, restoreConfirmButtonRef, busy);
+      }
+    }, [cancelRestoreConfirm]);
+    const confirmRestore = react_default.useCallback(async (descriptor) => {
+      const current = restoreConfirmRef.current;
+      if (!descriptor || !current || current.id !== descriptor.id) return;
+      if (restoreSubmittingRef.current) return;
+      const live = snapshotRef.current;
+      const matches = panelState.open && live.open && live.opening === descriptor.opening && descriptor.opening === panelState.opening && live.tab === "trash" && live.batchId === descriptor.batchId && live.root === descriptor.root && live.createdAt === descriptor.createdAt && live.selectionKey === descriptor.selectionKey && live.generation === descriptor.generation && live.count === descriptor.count && live.bytes === descriptor.bytes && live.paths.length === descriptor.paths.length && live.paths.every((relative, index) => relative === descriptor.paths[index]);
+      if (!matches) {
+        restoreConfirmRef.current = null;
+        setRestoreConfirm(null);
+        setRestoreNotice(restoreInvalidNotice);
+        return;
+      }
+      restoreSubmittingRef.current = true;
+      const attempt = ++restoreAttemptSeq.current;
+      setRestoreInFlight(true);
+      setRestoreReceipt(null);
+      setRestoreRefreshWarning(null);
+      const isCurrentAttempt = () => panelState.open && panelState.opening === descriptor.opening && restoreAttemptSeq.current === attempt && snapshotRef.current.open === true && snapshotRef.current.opening === descriptor.opening && snapshotRef.current.tab === "trash";
+      try {
+        let nextReceipt;
+        try {
+          const data = await restoreTrashBatchRequest({
+            batchId: descriptor.batchId,
+            root: descriptor.root,
+            paths: descriptor.paths
+          });
+          if (!isCurrentAttempt()) return;
+          if (validRestoreReceipt(data, descriptor.batchId, descriptor.paths)) {
+            const state = data.pending === true ? "pending" : data.restored.length > 0 ? data.failed.length === 0 ? "success" : "partial" : "failed";
+            nextReceipt = {
+              state,
+              batchId: descriptor.batchId,
+              restored: data.restored.map(({ path: p, to }) => ({ path: p, to })),
+              failed: data.failed.map(({ path: p, error }) => ({ path: p, error }))
+            };
+          } else {
+            nextReceipt = {
+              state: "unknown",
+              batchId: descriptor.batchId,
+              restored: [],
+              failed: [],
+              error: "invalid response"
+            };
+          }
+        } catch (error) {
+          if (!isCurrentAttempt()) return;
+          if (error && (error.status === 400 || error.status === 409)) {
+            nextReceipt = {
+              state: "rejected",
+              batchId: descriptor.batchId,
+              restored: [],
+              failed: [],
+              error: error && typeof error.message === "string" ? error.message : String(error)
+            };
+          } else {
+            nextReceipt = {
+              state: "unknown",
+              batchId: descriptor.batchId,
+              restored: [],
+              failed: [],
+              error: error && typeof error.message === "string" ? error.message : String(error)
+            };
+          }
+        }
+        restoreConfirmRef.current = null;
+        setRestoreConfirm(null);
+        setRestoreNotice(null);
+        setRestoreReceipt(nextReceipt);
+        setRestoreRefreshWarning(null);
+        setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
+        void refreshAfterRestore();
+      } finally {
+        if (restoreAttemptSeq.current === attempt) {
+          restoreSubmittingRef.current = false;
+          setRestoreInFlight(false);
+          if (restoreConfirmRef.current && restoreConfirmRef.current.id === descriptor.id) {
+            restoreConfirmRef.current = null;
+            setRestoreConfirm(null);
+          }
+        }
+      }
+    }, [refreshAfterRestore]);
     react_default.useEffect(() => {
       const previous = lifecycle.current;
       const changed = previous.open !== open || previous.opening !== opening;
@@ -1986,10 +2362,36 @@ var __dshSessionTidyBundle__ = (() => {
         setList(emptyTrashList());
         setExpanded(/* @__PURE__ */ new Set());
         setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
+        restoreConfirmRef.current = null;
+        setRestoreConfirm(null);
+        setRestoreReceipt(null);
+        setRestoreNotice(null);
+        setRestoreRefreshWarning(null);
       }
       if (!open) return;
-      if (tab === "trash" && previous.tab !== "trash") void refresh();
+      if (tab === "trash" && (changed || previous.tab !== "trash")) void refresh();
     }, [open, opening, tab, refresh]);
+    react_default.useEffect(() => {
+      if (!restoreConfirm || restoreLive) return;
+      if (restoreConfirmRef.current && restoreConfirmRef.current.id !== restoreConfirm.id) return;
+      if (restoreSubmittingRef.current) return;
+      if (!open || panelState.opening !== restoreConfirm.opening) return;
+      restoreConfirmRef.current = null;
+      setRestoreConfirm(null);
+      setRestoreNotice(restoreInvalidNotice);
+    }, [restoreConfirmId, restoreLive, open, tab, restoreConfirm]);
+    react_default.useEffect(() => {
+      if (restoreConfirmId) {
+        restoreWasOpenRef.current = true;
+        const node2 = restoreCancelRef.current;
+        if (node2 && typeof node2.focus === "function") node2.focus();
+        return;
+      }
+      if (!restoreWasOpenRef.current) return;
+      restoreWasOpenRef.current = false;
+      const node = restoreEntryRef.current;
+      if (node && typeof node.focus === "function") node.focus();
+    }, [restoreConfirmId]);
     return {
       list,
       expanded,
@@ -1999,15 +2401,29 @@ var __dshSessionTidyBundle__ = (() => {
       toggleFile,
       toggleBatchSelectAll,
       clearSelection,
-      refresh
+      refresh,
+      retryRestoreRefresh,
+      restoreConfirm,
+      restoreConfirmId,
+      restoreConfirmBusy: restoreSubmitting,
+      restoreInFlight,
+      restoreReceipt,
+      restoreNotice,
+      restoreRefreshWarning,
+      restoreConfirmRef,
+      restoreCancelRef,
+      restoreConfirmButtonRef,
+      restoreEntryRef,
+      restoreDialogRef,
+      openRestore,
+      cancelRestoreConfirm,
+      confirmRestore,
+      onRestoreKeyDown,
+      isRestoreSubmitting
     };
   }
 
   // src/client/panel/trashView.js
-  var formatTrashTime = (value) => {
-    const time = Date.parse(value);
-    return Number.isFinite(time) ? new Date(time).toLocaleString("zh-CN", { hour12: false }) : String(value || "");
-  };
   function renderTrashView({
     list,
     expanded,
@@ -2018,7 +2434,13 @@ var __dshSessionTidyBundle__ = (() => {
     onToggleFile,
     onToggleBatchSelectAll,
     onClearSelection,
-    onRestore
+    onRestore,
+    restoreEntryRef,
+    restoreInFlight,
+    restoreNotice,
+    restoreReceipt,
+    restoreRefreshWarning,
+    onRetryRefresh
   }) {
     const batches = list && Array.isArray(list.batches) ? list.batches : [];
     const summary = list && list.summary && typeof list.summary === "object" ? list.summary : { batches: 0, files: 0, bytes: 0, abnormal: 0, pending: 0 };
@@ -2191,7 +2613,113 @@ var __dshSessionTidyBundle__ = (() => {
         fileRows
       );
     }) : null;
-    const restoreDisabled = selectedCount === 0 || typeof onRestore !== "function";
+    const noticeNode = restoreNotice ? react_default.createElement("div", {
+      key: "notice",
+      "data-cleanup-trash-notice": "true",
+      style: {
+        padding: "8px 10px",
+        borderRadius: T.radiusMd,
+        background: tint(T.warn, 10),
+        color: T.text,
+        fontSize: 12,
+        lineHeight: "18px"
+      }
+    }, restoreNotice) : null;
+    let receiptNode = null;
+    if (restoreReceipt && typeof restoreReceipt === "object") {
+      const state = restoreReceipt.state;
+      const restored = Array.isArray(restoreReceipt.restored) ? restoreReceipt.restored : [];
+      const failedItems = Array.isArray(restoreReceipt.failed) ? restoreReceipt.failed : [];
+      const receiptColor = state === "success" ? T.success : state === "failed" || state === "rejected" ? T.danger : T.warn;
+      const itemNodes = [
+        ...restored.map((item) => react_default.createElement("div", {
+          key: "restored:" + item.path,
+          "data-cleanup-trash-receipt-item": "restored",
+          style: { color: T.text, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
+        }, (() => {
+          const source = displayRelativePath(item.path) ?? "（路径未显示）";
+          const target = displayRelativePath(item.to) ?? "（路径未显示）";
+          return item.to && item.to !== item.path ? source + " → " + target : source;
+        })())),
+        ...failedItems.map((item) => react_default.createElement("div", {
+          key: "failed:" + item.path,
+          "data-cleanup-trash-receipt-item": "failed",
+          style: { color: T.danger, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
+        }, (displayRelativePath(item.path) ?? "（路径未显示）") + "：" + diagnosticText(item.error)))
+      ];
+      let message = "";
+      if (state === "pending") {
+        const failedSuffix = failedItems.length > 0 ? "，失败 " + failedItems.length + " 项" : "";
+        message = restored.length > 0 ? "待核实：已报告恢复 " + restored.length + " 个文件" + failedSuffix + "，回收站状态待核实。" + verifyCopies : "待核实：没有确认恢复的文件" + failedSuffix + "，回收站存在待核实记录。" + verifyCopies;
+      } else if (state === "success") {
+        message = "恢复成功：已恢复 " + restored.length + " 个文件。";
+      } else if (state === "partial") {
+        message = "部分成功：已恢复 " + restored.length + " 个文件，" + failedItems.length + " 项失败。";
+      } else if (state === "failed") {
+        message = "恢复失败：所选文件均未恢复。";
+      } else if (state === "rejected") {
+        message = "恢复请求被拒绝：" + diagnosticText(restoreReceipt.error, "未知原因") + "。未移动或恢复任何文件。";
+      } else if (state === "unknown") {
+        message = "未收到有效恢复回执（" + diagnosticText(restoreReceipt.error, "未知原因") + "），结果未知，不会自动重试，已刷新列表供核对。" + verifyCopies;
+      }
+      const receiptChildren = [
+        react_default.createElement("div", { key: "message", style: { color: T.text, fontWeight: 500 } }, message)
+      ];
+      if (itemNodes.length > 0) {
+        receiptChildren.push(react_default.createElement("div", {
+          key: "items",
+          "data-cleanup-trash-receipt-items": "true",
+          style: { maxHeight: 140, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }
+        }, itemNodes));
+      }
+      receiptNode = react_default.createElement("div", {
+        key: "receipt",
+        "data-cleanup-trash-receipt": state,
+        style: {
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+          padding: "10px 12px",
+          borderRadius: T.radiusMd,
+          border: "1px solid " + T.border,
+          background: tint(receiptColor, 8),
+          color: T.text,
+          fontSize: 13,
+          lineHeight: "20px"
+        }
+      }, receiptChildren);
+    }
+    const warningNode = restoreRefreshWarning ? react_default.createElement(
+      "div",
+      {
+        key: "refresh-warning",
+        "data-cleanup-trash-refresh-warning": "true",
+        style: {
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+          padding: "8px 10px",
+          borderRadius: T.radiusMd,
+          background: tint(T.warn, 10),
+          color: T.text,
+          fontSize: 12,
+          lineHeight: "18px"
+        }
+      },
+      react_default.createElement(
+        "span",
+        { style: { flex: 1, minWidth: 0 } },
+        "刷新回收站列表失败：" + diagnosticText(restoreRefreshWarning, "未知原因") + "。本次恢复回执已保留。"
+      ),
+      react_default.createElement("button", {
+        type: "button",
+        "data-cleanup-trash-refresh-retry": "true",
+        onClick: onRetryRefresh,
+        style: outlineButton("sm", false)
+      }, "重试刷新")
+    ) : null;
+    const restoreDisabled = selectedCount === 0 || Boolean(restoreInFlight);
     const footer = react_default.createElement(
       "div",
       {
@@ -2220,8 +2748,9 @@ var __dshSessionTidyBundle__ = (() => {
       react_default.createElement("button", {
         type: "button",
         "data-cleanup-trash-restore": "true",
+        ref: restoreEntryRef,
         disabled: restoreDisabled,
-        onClick: restoreDisabled ? void 0 : () => onRestore(),
+        onClick: restoreDisabled || typeof onRestore !== "function" ? void 0 : () => onRestore(),
         style: primaryButton("sm", restoreDisabled)
       }, "恢复所选")
     );
@@ -2232,7 +2761,7 @@ var __dshSessionTidyBundle__ = (() => {
     return react_default.createElement("div", {
       "data-cleanup-trash-view": "true",
       style: { flex: 1, minHeight: 0, display: "flex", flexDirection: "column", gap: 12, padding: "0 24px 4px", color: T.text }
-    }, header, abnormal, body, footer);
+    }, header, abnormal, noticeNode, body, receiptNode, warningNode, footer);
   }
 
   // src/client/panel/views.js
@@ -2941,6 +3470,7 @@ var __dshSessionTidyBundle__ = (() => {
     sharedHandoffRef.current = handoffState.handoffRef.current;
     const { handoffId } = handoffState;
     const { purgeConfirmId } = purge;
+    const { restoreConfirmId } = trash;
     react_default.useEffect(() => {
       if (!open || !job || job.state !== "running") return void 0;
       const timer = setInterval(() => setTick((value) => value + 1), 1e3);
@@ -3173,6 +3703,10 @@ var __dshSessionTidyBundle__ = (() => {
     react_default.useEffect(() => {
       if (!open) return void 0;
       const onKey = (event) => {
+        if (trash.restoreConfirmRef.current) {
+          if (event.key === "Escape" || event.key === "Tab") trash.onRestoreKeyDown(event);
+          return;
+        }
         if (purge.purgeConfirmRef.current) {
           if (event.key === "Escape" || event.key === "Tab") purge.onPurgeConfirmKeyDown(event);
           return;
@@ -3198,7 +3732,7 @@ var __dshSessionTidyBundle__ = (() => {
       };
       window.addEventListener("keydown", onKey);
       return () => window.removeEventListener("keydown", onKey);
-    }, [open, filterOpen, sortOpen, handoffId, purgeConfirmId]);
+    }, [open, filterOpen, sortOpen, handoffId, purgeConfirmId, restoreConfirmId]);
     react_default.useEffect(() => {
       if (tab !== "sessions") {
         if (filterOpen) setFilterOpen(false);
@@ -3426,7 +3960,10 @@ var __dshSessionTidyBundle__ = (() => {
       cancel,
       retry,
       startAnalysis,
-      openPurgeConfirm: purge.openPurgeConfirm,
+      openPurgeConfirm: () => {
+        if (trash.restoreConfirmRef.current || handoffState.handoffRef.current) return;
+        purge.openPurgeConfirm();
+      },
       purgeEntryRef: purge.purgeEntryRef,
       purgeConfirmId
     }) : null;
@@ -3469,7 +4006,17 @@ var __dshSessionTidyBundle__ = (() => {
       onToggleExpand: trash.toggleBatchExpand,
       onToggleFile: trash.toggleFile,
       onToggleBatchSelectAll: trash.toggleBatchSelectAll,
-      onClearSelection: trash.clearSelection
+      onClearSelection: trash.clearSelection,
+      onRestore: () => {
+        if (handoffState.handoffRef.current || purge.purgeConfirmRef.current) return;
+        trash.openRestore();
+      },
+      restoreEntryRef: trash.restoreEntryRef,
+      restoreInFlight: trash.restoreInFlight,
+      restoreNotice: trash.restoreNotice,
+      restoreReceipt: trash.restoreReceipt,
+      restoreRefreshWarning: trash.restoreRefreshWarning,
+      onRetryRefresh: trash.retryRestoreRefresh
     }) : null;
     return react_default.createElement(
       "div",
@@ -3552,7 +4099,10 @@ var __dshSessionTidyBundle__ = (() => {
           react_default.createElement("button", {
             type: "button",
             ref: handoffState.handoffEntryRef,
-            onClick: handoffState.openHandoff,
+            onClick: () => {
+              if (trash.restoreConfirmRef.current || purge.purgeConfirmRef.current) return;
+              handoffState.openHandoff();
+            },
             "data-cleanup-send-to-session": "true",
             "aria-haspopup": "dialog",
             "aria-expanded": handoffId !== null,
@@ -3584,6 +4134,17 @@ var __dshSessionTidyBundle__ = (() => {
         onCancel: purge.cancelPurgeConfirm,
         onConfirm: confirmPurge,
         onKeyDown: purge.onPurgeConfirmKeyDown
+      }) : null,
+      restoreConfirmId ? renderRestoreConfirmDialog({
+        restoreConfirm: trash.restoreConfirm,
+        restoreInFlight: trash.restoreConfirmBusy,
+        restoreDialogRef: trash.restoreDialogRef,
+        restoreCancelRef: trash.restoreCancelRef,
+        restoreConfirmButtonRef: trash.restoreConfirmButtonRef,
+        isSubmitting: trash.isRestoreSubmitting,
+        onCancel: trash.cancelRestoreConfirm,
+        onConfirm: trash.confirmRestore,
+        onKeyDown: trash.onRestoreKeyDown
       }) : null
     );
   }

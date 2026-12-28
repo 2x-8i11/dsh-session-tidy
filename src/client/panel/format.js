@@ -1,5 +1,5 @@
 import React from 'react'
-import { diagnosticText, retentionReadNotice } from '../../diagnostics.js'
+import { diagnosticText, displayRelativePath, retentionReadNotice } from '../../diagnostics.js'
 import { T, VERDICT, VERDICT_ORDER, tagStyle, tint } from '../theme.js'
 
 export const fmtBytes = (bytes) => {
@@ -9,6 +9,43 @@ export const fmtBytes = (bytes) => {
   let unit = 0
   while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1 }
   return (unit === 0 ? String(value) : value.toFixed(1)) + ' ' + units[unit]
+}
+
+export const formatTrashTime = (value) => {
+  const time = Date.parse(value)
+  return Number.isFinite(time) ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : String(value || '')
+}
+
+export const restoreSelectionFingerprint = (batchId, root, paths) => JSON.stringify([
+  String(batchId || ''),
+  String(root || ''),
+  Array.from(new Set(Array.isArray(paths) ? paths : [])).sort(),
+])
+
+export function validRestoreReceipt(receipt, batchId, requestedPaths) {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return false
+  if (receipt.batchId !== batchId || typeof receipt.pending !== 'boolean') return false
+  if (!Array.isArray(receipt.restored) || !Array.isArray(receipt.failed)) return false
+  const requested = new Set(Array.isArray(requestedPaths) ? requestedPaths : [])
+  if (requested.size === 0) return false
+  const seen = new Set()
+  for (const item of receipt.restored) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+    if (typeof item.path !== 'string' || displayRelativePath(item.path) === null) return false
+    if (typeof item.to !== 'string' || displayRelativePath(item.to) === null) return false
+    if (!requested.has(item.path) || seen.has(item.path)) return false
+    seen.add(item.path)
+  }
+  for (const item of receipt.failed) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+    if (typeof item.path !== 'string' || displayRelativePath(item.path) === null) return false
+    if (typeof item.error !== 'string' || item.error.trim() === '') return false
+    if (!requested.has(item.path) || seen.has(item.path)) return false
+    seen.add(item.path)
+  }
+  if (seen.size !== requested.size) return false
+  for (const relative of requested) if (!seen.has(relative)) return false
+  return true
 }
 
 export const progressLabel = (progress, modelStartedAt, modelStage) => {

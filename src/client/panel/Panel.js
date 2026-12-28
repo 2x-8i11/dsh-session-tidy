@@ -22,7 +22,7 @@ import {
   sessionListKey,
   sessionSortDirection,
 } from './sessions.js'
-import { renderHandoffDialog, renderPurgeConfirmDialog } from './dialogs.js'
+import { renderHandoffDialog, renderPurgeConfirmDialog, renderRestoreConfirmDialog } from './dialogs.js'
 import { useHandoff } from './useHandoff.js'
 import { usePurgeConfirm } from './usePurgeConfirm.js'
 import { useTrash } from './useTrash.js'
@@ -152,6 +152,7 @@ export function Panel(props) {
 
   const { handoffId } = handoffState
   const { purgeConfirmId } = purge
+  const { restoreConfirmId } = trash
 
   // While a job runs, tick once a second so the elapsed time is visible:
   // "模型复核中 42s" tells the user it is alive, not that it is stuck.
@@ -428,6 +429,10 @@ export function Panel(props) {
     const onKey = (event) => {
       // Modal confirmations own Escape and Tab while open: Escape closes
       // only the confirmation and Tab stays inside it.
+      if (trash.restoreConfirmRef.current) {
+        if (event.key === 'Escape' || event.key === 'Tab') trash.onRestoreKeyDown(event)
+        return
+      }
       if (purge.purgeConfirmRef.current) {
         if (event.key === 'Escape' || event.key === 'Tab') purge.onPurgeConfirmKeyDown(event)
         return
@@ -456,7 +461,7 @@ export function Panel(props) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, filterOpen, sortOpen, handoffId, purgeConfirmId])
+  }, [open, filterOpen, sortOpen, handoffId, purgeConfirmId, restoreConfirmId])
 
   // Leaving the sessions tab drops either open menu so it cannot swallow
   // Escape on the detail tab or linger into the next visit.
@@ -733,7 +738,10 @@ export function Panel(props) {
       cancel,
       retry,
       startAnalysis,
-      openPurgeConfirm: purge.openPurgeConfirm,
+      openPurgeConfirm: () => {
+        if (trash.restoreConfirmRef.current || handoffState.handoffRef.current) return
+        purge.openPurgeConfirm()
+      },
       purgeEntryRef: purge.purgeEntryRef,
       purgeConfirmId,
     })
@@ -781,6 +789,16 @@ export function Panel(props) {
       onToggleFile: trash.toggleFile,
       onToggleBatchSelectAll: trash.toggleBatchSelectAll,
       onClearSelection: trash.clearSelection,
+      onRestore: () => {
+        if (handoffState.handoffRef.current || purge.purgeConfirmRef.current) return
+        trash.openRestore()
+      },
+      restoreEntryRef: trash.restoreEntryRef,
+      restoreInFlight: trash.restoreInFlight,
+      restoreNotice: trash.restoreNotice,
+      restoreReceipt: trash.restoreReceipt,
+      restoreRefreshWarning: trash.restoreRefreshWarning,
+      onRetryRefresh: trash.retryRestoreRefresh,
     })
     : null
 
@@ -835,7 +853,11 @@ export function Panel(props) {
         React.createElement('span', null, '分析结果不写入任何会话上下文；清理只进回收站。'),
         React.createElement('span', { style: { flex: 1 } }),
         React.createElement('button', {
-          type: 'button', ref: handoffState.handoffEntryRef, onClick: handoffState.openHandoff,
+          type: 'button', ref: handoffState.handoffEntryRef,
+          onClick: () => {
+            if (trash.restoreConfirmRef.current || purge.purgeConfirmRef.current) return
+            handoffState.openHandoff()
+          },
           'data-cleanup-send-to-session': 'true',
           'aria-haspopup': 'dialog', 'aria-expanded': handoffId !== null,
           title: '交由被分析的会话自己处理：把清理流程发进被分析的会话，用它的完整上下文再判断一次。通常更精确，但会作为用户消息发进该会话的上下文。清理仍需你确认，不会自动执行。',
@@ -867,6 +889,19 @@ export function Panel(props) {
         onCancel: purge.cancelPurgeConfirm,
         onConfirm: confirmPurge,
         onKeyDown: purge.onPurgeConfirmKeyDown,
+      })
+      : null,
+    restoreConfirmId
+      ? renderRestoreConfirmDialog({
+        restoreConfirm: trash.restoreConfirm,
+        restoreInFlight: trash.restoreConfirmBusy,
+        restoreDialogRef: trash.restoreDialogRef,
+        restoreCancelRef: trash.restoreCancelRef,
+        restoreConfirmButtonRef: trash.restoreConfirmButtonRef,
+        isSubmitting: trash.isRestoreSubmitting,
+        onCancel: trash.cancelRestoreConfirm,
+        onConfirm: trash.confirmRestore,
+        onKeyDown: trash.onRestoreKeyDown,
       })
       : null)
 }

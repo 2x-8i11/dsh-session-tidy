@@ -1,13 +1,8 @@
 import React from 'react'
-import { diagnosticText, displayRelativePath } from '../../diagnostics.js'
+import { diagnosticText, displayRelativePath, verifyCopies } from '../../diagnostics.js'
 import { T, outlineButton, primaryButton, tint } from '../theme.js'
 import { batchChevronIcon } from '../icons.js'
-import { fmtBytes } from './format.js'
-
-const formatTrashTime = (value) => {
-  const time = Date.parse(value)
-  return Number.isFinite(time) ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : String(value || '')
-}
+import { fmtBytes, formatTrashTime } from './format.js'
 
 export function renderTrashView({
   list,
@@ -20,6 +15,12 @@ export function renderTrashView({
   onToggleBatchSelectAll,
   onClearSelection,
   onRestore,
+  restoreEntryRef,
+  restoreInFlight,
+  restoreNotice,
+  restoreReceipt,
+  restoreRefreshWarning,
+  onRetryRefresh,
 }) {
   const batches = list && Array.isArray(list.batches) ? list.batches : []
   const summary = list && list.summary && typeof list.summary === 'object'
@@ -168,7 +169,104 @@ export function renderTrashView({
     })
     : null
 
-  const restoreDisabled = selectedCount === 0 || typeof onRestore !== 'function'
+  const noticeNode = restoreNotice
+    ? React.createElement('div', {
+      key: 'notice',
+      'data-cleanup-trash-notice': 'true',
+      style: {
+        padding: '8px 10px', borderRadius: T.radiusMd,
+        background: tint(T.warn, 10), color: T.text,
+        fontSize: 12, lineHeight: '18px',
+      },
+    }, restoreNotice)
+    : null
+
+  let receiptNode = null
+  if (restoreReceipt && typeof restoreReceipt === 'object') {
+    const state = restoreReceipt.state
+    const restored = Array.isArray(restoreReceipt.restored) ? restoreReceipt.restored : []
+    const failedItems = Array.isArray(restoreReceipt.failed) ? restoreReceipt.failed : []
+    const receiptColor = state === 'success' ? T.success
+      : state === 'failed' || state === 'rejected' ? T.danger
+        : T.warn
+    const itemNodes = [
+      ...restored.map((item) => React.createElement('div', {
+        key: 'restored:' + item.path,
+        'data-cleanup-trash-receipt-item': 'restored',
+        style: { color: T.text, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
+      }, (() => {
+        const source = displayRelativePath(item.path) ?? '（路径未显示）'
+        const target = displayRelativePath(item.to) ?? '（路径未显示）'
+        return item.to && item.to !== item.path ? source + ' → ' + target : source
+      })())),
+      ...failedItems.map((item) => React.createElement('div', {
+        key: 'failed:' + item.path,
+        'data-cleanup-trash-receipt-item': 'failed',
+        style: { color: T.danger, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
+      }, (displayRelativePath(item.path) ?? '（路径未显示）') + '：' + diagnosticText(item.error)))
+    ]
+    let message = ''
+    if (state === 'pending') {
+      const failedSuffix = failedItems.length > 0 ? '，失败 ' + failedItems.length + ' 项' : ''
+      message = restored.length > 0
+        ? '待核实：已报告恢复 ' + restored.length + ' 个文件' + failedSuffix + '，回收站状态待核实。' + verifyCopies
+        : '待核实：没有确认恢复的文件' + failedSuffix + '，回收站存在待核实记录。' + verifyCopies
+    } else if (state === 'success') {
+      message = '恢复成功：已恢复 ' + restored.length + ' 个文件。'
+    } else if (state === 'partial') {
+      message = '部分成功：已恢复 ' + restored.length + ' 个文件，' + failedItems.length + ' 项失败。'
+    } else if (state === 'failed') {
+      message = '恢复失败：所选文件均未恢复。'
+    } else if (state === 'rejected') {
+      message = '恢复请求被拒绝：' + diagnosticText(restoreReceipt.error, '未知原因') + '。未移动或恢复任何文件。'
+    } else if (state === 'unknown') {
+      message = '未收到有效恢复回执（' + diagnosticText(restoreReceipt.error, '未知原因')
+        + '），结果未知，不会自动重试，已刷新列表供核对。' + verifyCopies
+    }
+    const receiptChildren = [
+      React.createElement('div', { key: 'message', style: { color: T.text, fontWeight: 500 } }, message),
+    ]
+    if (itemNodes.length > 0) {
+      receiptChildren.push(React.createElement('div', {
+        key: 'items',
+        'data-cleanup-trash-receipt-items': 'true',
+        style: { maxHeight: 140, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 },
+      }, itemNodes))
+    }
+    receiptNode = React.createElement('div', {
+      key: 'receipt',
+      'data-cleanup-trash-receipt': state,
+      style: {
+        display: 'flex', flexDirection: 'column', gap: 6,
+        padding: '10px 12px', borderRadius: T.radiusMd,
+        border: '1px solid ' + T.border, background: tint(receiptColor, 8), color: T.text,
+        fontSize: 13, lineHeight: '20px',
+      },
+    }, receiptChildren)
+  }
+
+  const warningNode = restoreRefreshWarning
+    ? React.createElement('div', {
+      key: 'refresh-warning',
+      'data-cleanup-trash-refresh-warning': 'true',
+      style: {
+        display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+        padding: '8px 10px', borderRadius: T.radiusMd,
+        background: tint(T.warn, 10), color: T.text,
+        fontSize: 12, lineHeight: '18px',
+      },
+    },
+    React.createElement('span', { style: { flex: 1, minWidth: 0 } },
+      '刷新回收站列表失败：' + diagnosticText(restoreRefreshWarning, '未知原因') + '。本次恢复回执已保留。'),
+    React.createElement('button', {
+      type: 'button',
+      'data-cleanup-trash-refresh-retry': 'true',
+      onClick: onRetryRefresh,
+      style: outlineButton('sm', false),
+    }, '重试刷新'))
+    : null
+
+  const restoreDisabled = selectedCount === 0 || Boolean(restoreInFlight)
   const footer = React.createElement('div', {
     key: 'footer',
     style: {
@@ -191,8 +289,9 @@ export function renderTrashView({
   React.createElement('button', {
     type: 'button',
     'data-cleanup-trash-restore': 'true',
+    ref: restoreEntryRef,
     disabled: restoreDisabled,
-    onClick: restoreDisabled ? undefined : () => onRestore(),
+    onClick: restoreDisabled || typeof onRestore !== 'function' ? undefined : () => onRestore(),
     style: primaryButton('sm', restoreDisabled),
   }, '恢复所选'))
 
@@ -204,5 +303,5 @@ export function renderTrashView({
   return React.createElement('div', {
     'data-cleanup-trash-view': 'true',
     style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 12, padding: '0 24px 4px', color: T.text },
-  }, header, abnormal, body, footer)
+  }, header, abnormal, noticeNode, body, receiptNode, warningNode, footer)
 }

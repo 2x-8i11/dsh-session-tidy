@@ -1,6 +1,6 @@
 import React from 'react'
 import { T, outlineButton, primaryButton, tagStyle, tint } from '../theme.js'
-import { fmtBytes, retentionPolicyText } from './format.js'
+import { fmtBytes, formatTrashTime, retentionPolicyText } from './format.js'
 
 export function trapTwoButtonFocus(event, cancelRef, confirmRef, isBusy) {
   if (event.preventDefault) event.preventDefault()
@@ -215,4 +215,103 @@ export function renderPurgeConfirmDialog({
           onClick: () => { void onConfirm(purgeConfirm) },
           style: primaryButton('md', purgeConfirmBusy),
         }, purgeConfirmBusy ? '处理中…' : '确认移入回收站'))))
+}
+
+export function renderRestoreConfirmDialog({
+  restoreConfirm,
+  restoreInFlight,
+  restoreDialogRef,
+  restoreCancelRef,
+  restoreConfirmButtonRef,
+  isSubmitting,
+  onCancel,
+  onConfirm,
+  onKeyDown,
+}) {
+  const busy = Boolean(restoreInFlight)
+  return React.createElement('div', {
+    key: 'restore-confirm',
+    'data-cleanup-restore-mask': 'true',
+    onMouseDown: (event) => {
+      if (event.target !== event.currentTarget) return
+      if (event.preventDefault) event.preventDefault()
+      if (event.stopPropagation) event.stopPropagation()
+      if (isSubmitting && isSubmitting()) return
+      onCancel()
+    },
+    onClick: (event) => {
+      if (event.target !== event.currentTarget) return
+      if (event.stopPropagation) event.stopPropagation()
+    },
+    style: {
+      position: 'fixed', inset: 0, zIndex: 1100, background: T.mask, backdropFilter: T.maskBlur,
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      padding: '24px', boxSizing: 'border-box',
+    },
+  },
+  React.createElement('div', {
+    'data-cleanup-restore-dialog': 'true',
+    role: 'alertdialog', 'aria-modal': 'true',
+    'aria-labelledby': 'cleanup-restore-title', 'aria-describedby': 'cleanup-restore-description',
+    tabIndex: -1,
+    ref: restoreDialogRef,
+    onKeyDown,
+    onMouseDown: (event) => { if (event.stopPropagation) event.stopPropagation() },
+    style: {
+      boxSizing: 'border-box', width: 'min(520px, 100%)', maxHeight: '100%', overflowY: 'auto',
+      display: 'flex', flexDirection: 'column', gap: 14, padding: 24,
+      background: T.surface, color: T.text, border: 0, borderRadius: T.radiusLg,
+      boxShadow: T.elevation, fontSize: 14, lineHeight: '22px',
+    },
+  },
+    React.createElement('div', {
+      id: 'cleanup-restore-title',
+      style: { fontSize: 16, lineHeight: '24px', fontWeight: 600, color: T.text },
+    }, '确认恢复所选文件？'),
+    React.createElement('div', {
+      style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: T.radiusMd, background: T.layer },
+    },
+      React.createElement('div', { style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } },
+        React.createElement('span', { style: { flex: '0 0 auto', color: T.dim, fontSize: 12 } }, '批次工作区'),
+        React.createElement('span', {
+          'data-cleanup-restore-root': 'true',
+          style: { color: T.text, fontWeight: 500, overflowWrap: 'anywhere', minWidth: 0 },
+        }, restoreConfirm.root)),
+      React.createElement('div', { style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } },
+        React.createElement('span', { style: { flex: '0 0 auto', color: T.dim, fontSize: 12 } }, '批次时间'),
+        React.createElement('span', {
+          'data-cleanup-restore-time': 'true',
+          style: { color: T.text, fontSize: 12, lineHeight: '18px' },
+        }, formatTrashTime(restoreConfirm.createdAt))),
+      React.createElement('div', {
+        'data-cleanup-restore-summary': 'true',
+        style: { color: T.text, fontWeight: 500 },
+      }, '恢复 ' + restoreConfirm.count + ' 个文件（' + fmtBytes(restoreConfirm.bytes) + '）')),
+    React.createElement('div', {
+      id: 'cleanup-restore-description',
+      style: { display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13, lineHeight: '20px', color: T.text },
+    },
+      React.createElement('div', {
+        style: { padding: '10px 12px', borderRadius: T.radiusMd, background: tint(T.warn, 10) },
+      }, '目标位置已有同名文件时会自动改名（如 (restored 1)），不会覆盖现有文件。'),
+      React.createElement('div', { style: { color: T.dim } },
+        '取消不会改动任何文件。')),
+    React.createElement('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 2 } },
+      React.createElement('button', {
+        type: 'button',
+        'data-cleanup-restore-cancel': 'true',
+        ref: restoreCancelRef,
+        autoFocus: true,
+        disabled: busy,
+        onClick: onCancel,
+        style: outlineButton('md', busy),
+      }, '取消'),
+      React.createElement('button', {
+        type: 'button',
+        'data-cleanup-restore-confirm': 'true',
+        ref: restoreConfirmButtonRef,
+        disabled: busy,
+        onClick: () => { void onConfirm(restoreConfirm) },
+        style: primaryButton('md', busy),
+      }, busy ? '恢复中…' : '确认恢复'))))
 }

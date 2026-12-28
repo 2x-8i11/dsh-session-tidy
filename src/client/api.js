@@ -60,6 +60,10 @@ export const fetchTrashBatches = async () => {
   return data
 }
 
+export const restoreTrashBatchRequest = async ({ batchId, root, paths }) => {
+  return postJSON('/restore', { batchId, root, paths })
+}
+
 export const readJob = async (analysisId) => {
   const response = await fetch(API + '/analysis?id=' + encodeURIComponent(analysisId), { credentials: 'same-origin', cache: 'no-store' })
   const data = await response.json().catch(() => ({}))

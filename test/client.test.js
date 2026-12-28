@@ -7039,49 +7039,58 @@ test('P2-2: settings handle non-JSON errors, HTTP 500 preferences, stale sweep n
   }
 })
 
-test.describe('D4 trash browse and selection', () => {
-  function makeTrashBatch(batchId, createdAt, root, files, sessionId = 'session-trash') {
-    const bytes = files.reduce((sum, file) => sum + file.size, 0)
-    return { batchId, createdAt, root, sessionId, bytes, files }
-  }
+function makeTrashBatch(batchId, createdAt, root, files, sessionId = 'session-trash') {
+  const bytes = files.reduce((sum, file) => sum + file.size, 0)
+  return { batchId, createdAt, root, sessionId, bytes, files }
+}
 
-  function makeTrashPayload(batches, extra = {}) {
-    const files = batches.reduce((sum, batch) => sum + batch.files.length, 0)
-    const bytes = batches.reduce((sum, batch) => sum + batch.bytes, 0)
-    return {
-      batches,
-      summary: {
-        batches: batches.length,
-        files,
-        bytes,
-        abnormal: extra.abnormal || 0,
-        pending: extra.pending || 0,
-      },
-    }
+function makeTrashPayload(batches, extra = {}) {
+  const files = batches.reduce((sum, batch) => sum + batch.files.length, 0)
+  const bytes = batches.reduce((sum, batch) => sum + batch.bytes, 0)
+  return {
+    batches,
+    summary: {
+      batches: batches.length,
+      files,
+      bytes,
+      abnormal: extra.abnormal || 0,
+      pending: extra.pending || 0,
+    },
   }
+}
 
-  function collectStyleViolations(node, violations = []) {
-    if (node === null || node === undefined || typeof node !== 'object') return violations
-    if (Array.isArray(node)) {
-      for (const child of node) collectStyleViolations(child, violations)
-      return violations
-    }
-    const style = node.props && node.props.style
-    if (style && typeof style === 'object') {
-      for (const key of ['background', 'backgroundColor', 'color']) {
-        const value = style[key]
-        if (typeof value !== 'string' || value === '' || value === 'transparent' || value === 'inherit' || value === 'currentColor') continue
-        if (!value.includes('var(--dsw-') && !value.includes('color-mix(')) {
-          violations.push(key + ': ' + value)
-        }
+function collectStyleViolations(node, violations = []) {
+  if (node === null || node === undefined || typeof node !== 'object') return violations
+  if (Array.isArray(node)) {
+    for (const child of node) collectStyleViolations(child, violations)
+    return violations
+  }
+  const style = node.props && node.props.style
+  if (style && typeof style === 'object') {
+    for (const key of ['background', 'backgroundColor', 'color']) {
+      const value = style[key]
+      if (typeof value !== 'string' || value === '' || value === 'transparent' || value === 'inherit' || value === 'currentColor') continue
+      if (!value.includes('var(--dsw-') && !value.includes('color-mix(')) {
+        violations.push(key + ': ' + value)
       }
     }
-    return collectStyleViolations(node.props && node.props.children, violations)
   }
+  return collectStyleViolations(node.props && node.props.children, violations)
+}
 
-  function checkboxIn(node) {
-    return findElement(node, (child) => child.type === 'input' && child.props && child.props.type === 'checkbox')
-  }
+function checkboxIn(node) {
+  return findElement(node, (child) => child.type === 'input' && child.props && child.props.type === 'checkbox')
+}
+
+function restoreDialog(tree) {
+  return byData(tree, 'data-cleanup-restore-dialog', 'true')
+}
+
+function restoreControl(tree, part) {
+  return byData(tree, 'data-cleanup-restore-' + part, 'true')
+}
+
+test.describe('D4 trash browse and selection', () => {
 
   test('D4-T01 three tabs and browsing trash without a current session', async () => {
     const batchA = makeTrashBatch('batch-a', '2026-12-27T08:00:00.000Z', 'E:\\work\\demo', [
@@ -7283,7 +7292,7 @@ test.describe('D4 trash browse and selection', () => {
     }
   })
 
-  test('D4-T05 updates live selection count/bytes, clears via 取消选择, and keeps 恢复所选 disabled in D4 without posting /restore', async () => {
+  test('D4-T05 updates live selection count/bytes, clears via 取消选择, and toggles 恢复所选 disabled state without posting /restore', async () => {
     const batchA = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [
       { path: 'a1.log', size: 1024 },
       { path: 'a2.log', size: 512 },
@@ -7311,18 +7320,19 @@ test.describe('D4 trash browse and selection', () => {
       app.mounted.flush()
       assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 1 个 · 1\.0 KB/)
       assert.equal(byData(app.tree(), 'data-cleanup-trash-clear', 'true').props.disabled, false)
-      assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, true)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, false)
 
       checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a2.log')).props.onChange()
       app.mounted.flush()
       assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 2 个 · 1\.5 KB/)
-      assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, true)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, false)
       assert.equal(server.calls.some((call) => call.url.endsWith('/restore')), false)
 
       byData(app.tree(), 'data-cleanup-trash-clear', 'true').props.onClick()
       app.mounted.flush()
       assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
       assert.equal(byData(app.tree(), 'data-cleanup-trash-clear', 'true').props.disabled, true)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, true)
       assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a1.log')).props.checked, false)
       assert.equal(byData(app.tree(), 'data-cleanup-trash-select-batch', 'batch-b').props.disabled, false)
     } finally {
@@ -7454,6 +7464,668 @@ test.describe('D4 trash browse and selection', () => {
       d[5].resolve(await jsonResponse(makeTrashPayload([makeTrashBatch('batch-fresh', '2026-12-28T07:00:00.000Z', 'E:\\work\\fresh', [{ path: 'r.log', size: 5 }])])))
       await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-fresh'), 'reopened fresh batch')
       assert.equal(byData(app.tree(), 'data-cleanup-trash-batch', 'batch-closed'), null)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+})
+
+test.describe('D5 trash restore confirm, receipt and refresh', () => {
+  const restoreCalls = (server) => server.calls.filter((call) => call.method === 'POST' && call.url.endsWith('/restore'))
+  const listCalls = (server) => server.calls.filter((call) => call.method === 'GET' && call.url.endsWith('/trash-batches'))
+
+  async function openTrashAndSelect(app, batchId, paths) {
+    app.tab('回收站')
+    await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', batchId), 'batch ' + batchId + ' loaded')
+    if (byData(app.tree(), 'data-cleanup-trash-toggle', batchId).props['aria-expanded'] !== true) {
+      byData(app.tree(), 'data-cleanup-trash-toggle', batchId).props.onClick()
+      app.mounted.flush()
+    }
+    for (const filePath of paths) {
+      checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', filePath)).props.onChange()
+      app.mounted.flush()
+    }
+  }
+
+  test('D5-T01 opens a themed alertdialog without window.confirm, shows root/time/summary/auto-rename copy, traps focus and handles Cancel/Esc/mask', async () => {
+    assert.equal(source.includes('window.confirm'), false, 'client bundle must never call window.confirm')
+    const batch = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\demo', [
+      { path: 'out/report.txt', size: 2048 },
+      { path: 'out/trace.log', size: 1024 },
+    ])
+    const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    let nativeConfirmCalls = 0
+    const app = makeInteractivePanel({ confirm: () => { nativeConfirmCalls += 1; return true } })
+    const focusLog = []
+    const focusNode = (name) => ({ focus() { focusLog.push(name) } })
+    try {
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-a', ['out/report.txt', 'out/trace.log'])
+
+      const entry = byData(app.tree(), 'data-cleanup-trash-restore', 'true')
+      assert.ok(entry && entry.props.disabled === false)
+      entry.props.onClick()
+      app.mounted.flush()
+
+      assert.equal(nativeConfirmCalls, 0)
+      assert.equal(restoreCalls(server).length, 0)
+      const dialog = restoreDialog(app.tree())
+      assert.ok(dialog, 'restore alertdialog opens')
+      assert.equal(dialog.props.role, 'alertdialog')
+      assert.equal(dialog.props['aria-modal'], 'true')
+      assert.deepEqual(collectStyleViolations(dialog), [])
+      assert.match(dialog.props.style.background, /var\(--dsw-/)
+      const mask = restoreControl(app.tree(), 'mask')
+      assert.ok(mask, 'blocking mask sits behind restore dialog')
+      assert.match(mask.props.style.background, /var\(--dsw-/)
+      assert.ok(Number(mask.props.style.zIndex) > 1000)
+
+      assert.match(textOf(restoreControl(app.tree(), 'root')), /E:\\work\\demo/)
+      assert.match(textOf(restoreControl(app.tree(), 'time')), /2026/)
+      const summaryText = textOf(restoreControl(app.tree(), 'summary'))
+      assert.match(summaryText, /2 个文件/)
+      assert.match(summaryText, /3\.0 KB/)
+      const dialogText = textOf(dialog)
+      assert.match(dialogText, /自动改名/)
+      assert.match(dialogText, /不会覆盖|禁止覆盖/)
+
+      const cancel = restoreControl(app.tree(), 'cancel')
+      const confirm = restoreControl(app.tree(), 'confirm')
+      assert.ok(cancel && confirm)
+      assert.equal(cancel.props.autoFocus, true)
+      assert.notEqual(confirm.props.autoFocus, true)
+
+      dialog.props.onKeyDown({ ...menuKey('Enter'), target: cancel })
+      app.mounted.flush()
+      assert.equal(restoreCalls(server).length, 0)
+      assert.ok(restoreDialog(app.tree()))
+
+      const cancelNode = focusNode('cancel')
+      const confirmNode = focusNode('confirm')
+      cancel.props.ref.current = cancelNode
+      confirm.props.ref.current = confirmNode
+
+      const tab1 = { ...menuKey('Tab'), target: cancelNode }
+      dialog.props.onKeyDown(tab1)
+      assert.equal(tab1.calls.prevented, 1)
+      assert.equal(tab1.calls.stopped, 1)
+      assert.equal(focusLog.at(-1), 'confirm')
+
+      const tab2 = { ...menuKey('Tab'), target: confirmNode }
+      dialog.props.onKeyDown(tab2)
+      assert.equal(focusLog.at(-1), 'cancel')
+
+      const shift1 = { ...menuKey('Tab'), target: cancelNode, shiftKey: true }
+      dialog.props.onKeyDown(shift1)
+      assert.equal(shift1.calls.prevented, 1)
+      assert.equal(shift1.calls.stopped, 1)
+      assert.equal(focusLog.at(-1), 'confirm')
+
+      const shift2 = { ...menuKey('Tab'), target: confirmNode, shiftKey: true }
+      dialog.props.onKeyDown(shift2)
+      assert.equal(focusLog.at(-1), 'cancel')
+
+      const entryRef = byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.ref
+      assert.ok(entryRef && typeof entryRef === 'object')
+      entryRef.current = focusNode('restore-entry')
+      cancel.props.onClick()
+      app.mounted.flush()
+      assert.equal(restoreDialog(app.tree()), null)
+      assert.ok(currentDialog(app.tree()))
+      assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'out/report.txt')).props.checked, true)
+      assert.equal(focusLog.at(-1), 'restore-entry')
+
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      const winEsc = menuKey('Escape')
+      app.emitWindow('keydown', winEsc)
+      assert.equal(winEsc.calls.prevented, 1)
+      assert.equal(winEsc.calls.stopped, 1)
+      assert.equal(restoreDialog(app.tree()), null)
+      assert.ok(currentDialog(app.tree()))
+      assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'out/report.txt')).props.checked, true)
+      assert.equal(focusLog.at(-1), 'restore-entry')
+
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      let cardStopped = 0
+      restoreDialog(app.tree()).props.onMouseDown({ stopPropagation() { cardStopped += 1 } })
+      assert.equal(cardStopped, 1)
+      assert.ok(restoreDialog(app.tree()))
+      const maskNow = restoreControl(app.tree(), 'mask')
+      let maskPrevented = 0
+      let maskStopped = 0
+      maskNow.props.onMouseDown({ target: maskNow, currentTarget: maskNow, preventDefault() { maskPrevented += 1 }, stopPropagation() { maskStopped += 1 } })
+      app.mounted.flush()
+      assert.equal(maskPrevented, 1)
+      assert.equal(maskStopped, 1)
+      assert.equal(restoreDialog(app.tree()), null)
+      assert.ok(currentDialog(app.tree()))
+      assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'out/report.txt')).props.checked, true)
+      assert.equal(restoreCalls(server).length, 0)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D5-T02 invalidates unsubmitted confirmation on selection, refresh generation or tab changes and ignores stale callbacks', async () => {
+    const batchInitial = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [
+      { path: 'a1.log', size: 100 },
+      { path: 'a2.log', size: 200 },
+    ])
+    const batchUpdated = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a-updated', [
+      { path: 'a1.log', size: 100 },
+      { path: 'a2.log', size: 200 },
+    ])
+    let listStep = 0
+    const server = makePanelServer({
+      handle(call) {
+        if (!call.url.endsWith('/trash-batches')) return undefined
+        listStep += 1
+        return jsonResponse(makeTrashPayload([listStep === 1 ? batchInitial : batchUpdated]))
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-a', ['a1.log'])
+
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      const staleAfterSelection = restoreControl(app.tree(), 'confirm').props.onClick
+      checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a2.log')).props.onChange()
+      app.mounted.flush()
+      assert.equal(restoreDialog(app.tree()), null)
+      const notice = byData(app.tree(), 'data-cleanup-trash-notice', 'true')
+      assert.ok(notice)
+      assert.match(textOf(notice), /已变化|已失效/)
+      assert.match(textOf(notice), /未恢复|未移动/)
+      staleAfterSelection()
+      await app.mounted.settle(20)
+      assert.equal(restoreCalls(server).length, 0)
+
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      const staleAfterRefresh = restoreControl(app.tree(), 'confirm').props.onClick
+      byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => textOf(byData(tree, 'data-cleanup-trash-batch', 'batch-a')).includes('a-updated'), 'refreshed batch')
+      assert.equal(restoreDialog(app.tree()), null)
+      staleAfterRefresh()
+      await app.mounted.settle(20)
+      assert.equal(restoreCalls(server).length, 0)
+
+      checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a1.log')).props.onChange()
+      app.mounted.flush()
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      const staleAfterTab = restoreControl(app.tree(), 'confirm').props.onClick
+      app.tab('分析详情')
+      assert.equal(restoreDialog(app.tree()), null)
+      staleAfterTab()
+      await app.mounted.settle(20)
+      assert.equal(restoreCalls(server).length, 0)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D5-T03 single-flight lock prevents duplicate /restore submits and blocks cancel/Esc/mask while in flight', async () => {
+    const batch = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [
+      { path: 'a1.log', size: 128 },
+    ])
+    const gate = deferred()
+    const server = makePanelServer({
+      trashBatches: makeTrashPayload([batch]),
+      handle(call) {
+        if (call.method === 'POST' && call.url.endsWith('/restore')) return gate.promise
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-a', ['a1.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+
+      const confirmClick = restoreControl(app.tree(), 'confirm').props.onClick
+      confirmClick()
+      app.mounted.flush()
+
+      const calls = restoreCalls(server)
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].options.credentials, 'same-origin')
+      assert.deepEqual(calls[0].body, { batchId: 'batch-a', root: 'E:\\work\\a', paths: ['a1.log'] })
+
+      const confirmBusy = restoreControl(app.tree(), 'confirm')
+      const cancelBusy = restoreControl(app.tree(), 'cancel')
+      assert.equal(confirmBusy.props.disabled, true)
+      assert.equal(cancelBusy.props.disabled, true)
+      assert.match(textOf(confirmBusy), /恢复中/)
+
+      confirmBusy.props.onClick()
+      confirmClick()
+      cancelBusy.props.onClick()
+      app.emitWindow('keydown', menuKey('Escape'))
+      restoreDialog(app.tree()).props.onKeyDown(menuKey('Escape'))
+      const maskNow = restoreControl(app.tree(), 'mask')
+      maskNow.props.onMouseDown({ target: maskNow, currentTarget: maskNow, preventDefault() {}, stopPropagation() {} })
+      app.mounted.flush()
+
+      assert.ok(restoreDialog(app.tree()))
+      assert.equal(restoreCalls(server).length, 1)
+
+      gate.resolve(await jsonResponse({
+        batchId: 'batch-a',
+        restored: [{ path: 'a1.log', to: 'a1.log' }],
+        failed: [],
+        pending: false,
+      }))
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'success'), 'success receipt rendered')
+      assert.equal(restoreDialog(app.tree()), null)
+      assert.equal(restoreCalls(server).length, 1)
+      assert.equal(listCalls(server).length, 2)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D5-T04 renders success, partial and failed receipts with auto-renamed targets, clears selection and refreshes list', async () => {
+    const batch1 = makeTrashBatch('batch-1', '2026-12-28T03:00:00.000Z', 'E:\\work\\one', [
+      { path: 'out/report.txt', size: 100 },
+      { path: 'out/plain.log', size: 200 },
+    ])
+    const batch2 = makeTrashBatch('batch-2', '2026-12-28T02:00:00.000Z', 'E:\\work\\two', [
+      { path: 'p1.log', size: 100 },
+      { path: 'p2.log', size: 100 },
+    ])
+    const batch3 = makeTrashBatch('batch-3', '2026-12-28T01:00:00.000Z', 'E:\\work\\three', [
+      { path: 'f1.log', size: 100 },
+    ])
+    const lists = [batch1, batch2, batch3]
+    let listIndex = 0
+    const server = makePanelServer({
+      handle(call) {
+        if (call.method === 'GET' && call.url.endsWith('/trash-batches')) {
+          const item = lists[Math.min(listIndex, lists.length - 1)]
+          listIndex += 1
+          return jsonResponse(makeTrashPayload([item]))
+        }
+        if (call.method === 'POST' && call.url.endsWith('/restore')) {
+          if (call.body.batchId === 'batch-1') {
+            return jsonResponse({
+              batchId: 'batch-1',
+              restored: [
+                { path: 'out/report.txt', to: 'out/report (restored 1).txt' },
+                { path: 'out/plain.log', to: 'out/plain.log' },
+              ],
+              failed: [],
+              pending: false,
+            })
+          }
+          if (call.body.batchId === 'batch-2') {
+            return jsonResponse({
+              batchId: 'batch-2',
+              restored: [{ path: 'p1.log', to: 'p1 (restored 1).log' }],
+              failed: [{ path: 'p2.log', error: 'permission denied' }],
+              pending: false,
+            })
+          }
+          return jsonResponse({
+            batchId: 'batch-3',
+            restored: [],
+            failed: [{ path: 'f1.log', error: 'no free restore name' }],
+            pending: false,
+          })
+        }
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+
+      await openTrashAndSelect(app, 'batch-1', ['out/report.txt', 'out/plain.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'success') && byData(tree, 'data-cleanup-trash-batch', 'batch-2'), 'success receipt and refresh')
+      const successReceipt = byData(app.tree(), 'data-cleanup-trash-receipt', 'success')
+      assert.deepEqual(collectStyleViolations(successReceipt), [])
+      assert.match(textOf(successReceipt), /out\/report \(restored 1\)\.txt/)
+      assert.match(textOf(successReceipt), /out\/plain\.log/)
+      assert.deepEqual(findAll(successReceipt, (node) => node.props && typeof node.props['data-cleanup-trash-receipt-item'] === 'string').map((node) => node.props['data-cleanup-trash-receipt-item']), ['restored', 'restored'])
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+
+      await openTrashAndSelect(app, 'batch-2', ['p1.log', 'p2.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'partial') && byData(tree, 'data-cleanup-trash-batch', 'batch-3'), 'partial receipt and refresh')
+      const partialReceipt = byData(app.tree(), 'data-cleanup-trash-receipt', 'partial')
+      assert.match(textOf(partialReceipt), /p1 \(restored 1\)\.log/)
+      assert.match(textOf(partialReceipt), /p2\.log/)
+      assert.match(textOf(partialReceipt), /没有权限/)
+      assert.deepEqual(findAll(partialReceipt, (node) => node.props && typeof node.props['data-cleanup-trash-receipt-item'] === 'string').map((node) => node.props['data-cleanup-trash-receipt-item']), ['restored', 'failed'])
+
+      await openTrashAndSelect(app, 'batch-3', ['f1.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'failed'), 'failed receipt')
+      const failedReceipt = byData(app.tree(), 'data-cleanup-trash-receipt', 'failed')
+      assert.match(textOf(failedReceipt), /f1\.log/)
+      assert.match(textOf(failedReceipt), /未找到可用的副本名称/)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D5-T05 prioritizes pending state over success/partial/failed and preserves every per-item result', async () => {
+    const batch = makeTrashBatch('batch-p', '2026-12-28T02:00:00.000Z', 'E:\\work\\p', [
+      { path: 'a.log', size: 10 },
+      { path: 'b.log', size: 10 },
+      { path: 'c.log', size: 10 },
+      { path: 'd.log', size: 10 },
+    ])
+    const responses = [
+      {
+        batchId: 'batch-p',
+        restored: [{ path: 'a.log', to: 'a (restored 1).log' }],
+        failed: [{ path: 'b.log', error: 'file busy' }],
+        pending: true,
+      },
+      {
+        batchId: 'batch-p',
+        restored: [{ path: 'c.log', to: 'c.log' }],
+        failed: [],
+        pending: true,
+      },
+      {
+        batchId: 'batch-p',
+        restored: [],
+        failed: [{ path: 'd.log', error: 'trash manifest update is awaiting verification' }],
+        pending: true,
+      },
+    ]
+    let index = 0
+    const server = makePanelServer({
+      trashBatches: makeTrashPayload([batch]),
+      handle(call) {
+        if (call.method === 'POST' && call.url.endsWith('/restore')) {
+          return jsonResponse(responses[index++])
+        }
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+
+      await openTrashAndSelect(app, 'batch-p', ['a.log', 'b.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'pending'), 'pending partial')
+      const r1 = textOf(byData(app.tree(), 'data-cleanup-trash-receipt', 'pending'))
+      assert.match(r1, /待核实/)
+      assert.match(r1, /a \(restored 1\)\.log/)
+      assert.match(r1, /b\.log/)
+      assert.match(r1, /核对工作区和回收站/)
+
+      await openTrashAndSelect(app, 'batch-p', ['c.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => textOf(byData(tree, 'data-cleanup-trash-receipt', 'pending')).includes('c.log'), 'pending restored-only')
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-receipt', 'success'), null)
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-receipt', 'pending')), /待核实/)
+
+      await openTrashAndSelect(app, 'batch-p', ['d.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => textOf(byData(tree, 'data-cleanup-trash-receipt', 'pending')).includes('d.log'), 'pending failed-only')
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-receipt', 'failed'), null)
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-receipt', 'pending')), /待核实/)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D5-T06 keeps restore receipt when post-submit refresh fails and offers a separate refresh retry', async () => {
+    const batch = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [{ path: 'a.log', size: 10 }])
+    let listStep = 0
+    const server = makePanelServer({
+      handle(call) {
+        if (call.method === 'GET' && call.url.endsWith('/trash-batches')) {
+          listStep += 1
+          if (listStep === 1) return jsonResponse(makeTrashPayload([batch]))
+          if (listStep === 2) return Promise.resolve({ ok: false, status: 500, json: async () => ({ error: 'permission denied' }) })
+          return jsonResponse(makeTrashPayload([]))
+        }
+        if (call.method === 'POST' && call.url.endsWith('/restore')) {
+          return jsonResponse({
+            batchId: 'batch-a',
+            restored: [{ path: 'a.log', to: 'a (restored 1).log' }],
+            failed: [],
+            pending: false,
+          })
+        }
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-a', ['a.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-refresh-warning', 'true'), 'refresh warning rendered')
+      const receipt = byData(app.tree(), 'data-cleanup-trash-receipt', 'success')
+      assert.ok(receipt, 'success receipt must remain visible despite refresh failure')
+      assert.match(textOf(receipt), /a \(restored 1\)\.log/)
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-refresh-warning', 'true')), /没有权限/)
+
+      byData(app.tree(), 'data-cleanup-trash-refresh-retry', 'true').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-empty', 'true'), 'empty after retry')
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-refresh-warning', 'true'), null)
+      assert.equal(restoreCalls(server).length, 1)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D5-T07 handles 409 and 400 preflight rejections with sanitized Chinese diagnostics and refreshes list', async () => {
+    const batch = makeTrashBatch('batch-r', '2026-12-28T02:00:00.000Z', 'E:\\work\\r', [{ path: 'r.log', size: 10 }])
+    let step = 0
+    const server = makePanelServer({
+      trashBatches: makeTrashPayload([batch]),
+      handle(call) {
+        if (call.method === 'POST' && call.url.endsWith('/restore')) {
+          step += 1
+          if (step === 1) return Promise.resolve({ ok: false, status: 409, json: async () => ({ error: 'trash batch changed' }) })
+          return Promise.resolve({ ok: false, status: 400, json: async () => ({ error: 'selected path is not in this trash batch' }) })
+        }
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-r', ['r.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'rejected'), '409 rejected')
+      const text409 = textOf(byData(app.tree(), 'data-cleanup-trash-receipt', 'rejected'))
+      assert.match(text409, /回收站批次内容已发生变化/)
+      assert.match(text409, /未移动|未恢复/)
+      assert.equal(listCalls(server).length, 2)
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+
+      await openTrashAndSelect(app, 'batch-r', ['r.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => textOf(byData(tree, 'data-cleanup-trash-receipt', 'rejected')).includes('不在该回收站批次中'), '400 rejected')
+      assert.equal(restoreCalls(server).length, 2)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D5-T08 treats 500, network failure and invalid 200 receipts as unknown outcome, refreshes once and never auto-retries', async () => {
+    const batch = makeTrashBatch('batch-u', '2026-12-28T02:00:00.000Z', 'E:\\work\\u', [{ path: 'u.log', size: 10 }])
+    const replies = [
+      () => Promise.resolve({ ok: false, status: 500, json: async () => ({ error: 'operation failed' }) }),
+      () => Promise.reject(new Error('network down')),
+      () => jsonResponse({ batchId: 'batch-u', restored: [], failed: [], pending: false }),
+      () => jsonResponse({ batchId: 'batch-u', restored: [{ path: 'u.log', to: 'E:\\escape\\u.log' }], failed: [], pending: false }),
+    ]
+    let step = 0
+    const server = makePanelServer({
+      trashBatches: makeTrashPayload([batch]),
+      handle(call) {
+        if (call.method === 'POST' && call.url.endsWith('/restore')) {
+          return replies[step++]()
+        }
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      assert.equal(listCalls(server).length, 0)
+      for (let i = 0; i < replies.length; i += 1) {
+        await openTrashAndSelect(app, 'batch-u', ['u.log'])
+        const beforeLists = listCalls(server).length
+        byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+        app.mounted.flush()
+        restoreControl(app.tree(), 'confirm').props.onClick()
+        app.mounted.flush()
+        await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'unknown') && listCalls(server).length === beforeLists + 1, 'unknown outcome case ' + i)
+        const text = textOf(byData(app.tree(), 'data-cleanup-trash-receipt', 'unknown'))
+        assert.match(text, /结果未知|未收到有效恢复回执/)
+        assert.match(text, /不会自动重试|未自动重试/)
+        assert.equal(restoreCalls(server).length, i + 1)
+      }
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D5-T09 closing and reopening while in flight never resends, keeps lock until settled, ignores late receipt and unlocks afterward', async () => {
+    const batch = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [{ path: 'a.log', size: 10 }])
+    const gate1 = deferred()
+    let restoreCount = 0
+    const server = makePanelServer({
+      trashBatches: makeTrashPayload([batch]),
+      handle(call) {
+        if (call.method === 'POST' && call.url.endsWith('/restore')) {
+          restoreCount += 1
+          if (restoreCount === 1) return gate1.promise
+          return jsonResponse({
+            batchId: 'batch-a',
+            restored: [{ path: 'a.log', to: 'a.log' }],
+            failed: [],
+            pending: false,
+          })
+        }
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-a', ['a.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      assert.equal(restoreCalls(server).length, 1)
+
+      const closeButton = findElement(app.tree(), (node) => node.type === 'button' && node.props['aria-label'] === '关闭')
+      assert.ok(closeButton)
+      closeButton.props.onClick()
+      app.mounted.flush()
+      assert.equal(app.tree(), null)
+
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-a', ['a.log'])
+      assert.equal(listCalls(server).length, 2)
+      assert.equal(restoreCalls(server).length, 1)
+      assert.equal(restoreDialog(app.tree()), null)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-receipt', 'success'), null)
+
+      const restoreBtnWhileInFlight = byData(app.tree(), 'data-cleanup-trash-restore', 'true')
+      if (!restoreBtnWhileInFlight.props.disabled) {
+        restoreBtnWhileInFlight.props.onClick()
+        app.mounted.flush()
+        const maybeConfirm = restoreControl(app.tree(), 'confirm')
+        if (maybeConfirm && !maybeConfirm.props.disabled) maybeConfirm.props.onClick()
+        app.mounted.flush()
+      }
+      assert.equal(restoreCalls(server).length, 1, 'in-flight lock prevents duplicate restore across close/reopen')
+
+      gate1.resolve(await jsonResponse({
+        batchId: 'batch-a',
+        restored: [{ path: 'a.log', to: 'a.log' }],
+        failed: [],
+        pending: false,
+      }))
+      await app.mounted.settle(30)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-receipt', 'success'), null, 'late receipt from closed opening must not pollute reopened panel')
+      assert.equal(restoreCalls(server).length, 1)
+
+      const restoreBtnUnlocked = byData(app.tree(), 'data-cleanup-trash-restore', 'true')
+      assert.equal(restoreBtnUnlocked.props.disabled, false)
+      restoreBtnUnlocked.props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'success'), 'second restore after unlock')
+      assert.equal(restoreCalls(server).length, 2)
     } finally {
       app.mounted.unmount()
       globalThis.fetch = originalFetch
