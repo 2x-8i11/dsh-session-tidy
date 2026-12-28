@@ -2067,6 +2067,46 @@ function matchingBatch(batches, relative, planned = new Set(), planningBatch = n
     (batch !== planningBatch || !planned.has(file)) && (file === key || file.startsWith(key + '/'))))
 }
 
+function planRestoreFile(batch, fileKey, file, root, planned, reserved, conflicts) {
+  const dir = path.join(batch.dir, 'files')
+  checkBatch(batch)
+  const { stat, value: identity } = fileIdentity(path.resolve(dir, file.path), dir)
+  if (stat.size !== file.size) throw new Error('trash copy size changed')
+  const absolute = workspacePath(root, file.path)
+  try {
+    directory(path.dirname(absolute), false, root)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  const destination = freeTarget(absolute, reserved)
+  const target = path.relative(root, destination).split(path.sep).join('/')
+  if (conflicts(root, file.path, batch) || conflicts(root, target, batch)) throw new Error(PENDING)
+  reserved.add(pathKey(destination))
+  planned.add(fileKey)
+  return { stat, item: { path: file.path, target, identity } }
+}
+
+function executeRestoreBatch(batch, plan, logger, verifyGuard) {
+  const restored = []
+  const failed = []
+  let state
+  try {
+    verifyGuard?.(BUSY)
+    checkBatch(batch)
+    state = startOperation(batch, 'restore', batch.manifest, plan.map(({ item }) => item))
+  } catch (error) {
+    const unresolved = recoverStartFailure(batch, logger)
+    const reason = unresolved ? PENDING : (error?.message === BUSY ? BUSY : PREWRITE_FAILED)
+    logger?.warn?.('session-tidy: ' + reason)
+    for (const { item } of plan) failed.push({ path: item.path, error: reason })
+    return { restored, failed, pending: unresolved, settled: false }
+  }
+  const settled = runTransfer(batch, state, plan, (item, target) => {
+    restored.push({ path: item.path, to: target })
+  }, failed, logger, verifyGuard)
+  return { restored, failed, pending: !settled, settled }
+}
+
 function restoreBatches(root, wanted, logger, verifyGuard) {
   const batches = readBatches().filter(({ manifest }) => samePath(manifest.root, root))
   const restored = []
@@ -2095,7 +2135,6 @@ function restoreBatches(root, wanted, logger, verifyGuard) {
       failed.push({ path: relative, error: PENDING })
       continue
     }
-    const dir = path.join(batch.dir, 'files')
     const plan = []
     const planned = new Set()
     const reserved = new Set()
@@ -2106,21 +2145,7 @@ function restoreBatches(root, wanted, logger, verifyGuard) {
       for (const [fileKey, file] of batch.files) {
         if (planned.has(fileKey) || (fileKey !== request && !fileKey.startsWith(request + '/'))) continue
         try {
-          checkBatch(batch)
-          const { stat, value: identity } = fileIdentity(path.resolve(dir, file.path), dir)
-          if (stat.size !== file.size) throw new Error('trash copy size changed')
-          const absolute = workspacePath(root, file.path)
-          try {
-            directory(path.dirname(absolute), false, root)
-          } catch (error) {
-            if (error.code !== 'ENOENT') throw error
-          }
-          const destination = freeTarget(absolute, reserved)
-          const target = path.relative(root, destination).split(path.sep).join('/')
-          if (conflicts(root, file.path, batch) || conflicts(root, target, batch)) throw new Error(PENDING)
-          reserved.add(pathKey(destination))
-          planned.add(fileKey)
-          plan.push({ stat, item: { path: file.path, target, identity } })
+          plan.push(planRestoreFile(batch, fileKey, file, root, planned, reserved, conflicts))
         } catch (error) {
           failed.push({ path: file.path, error: error.code === 'ENOENT' ? 'the trash copy is gone' : ioErrorReason(error) })
         }
@@ -2130,25 +2155,11 @@ function restoreBatches(root, wanted, logger, verifyGuard) {
       index += 1
     } while (true)
     if (!plan.length) continue
-    let state
-    try {
-      verifyGuard?.(BUSY)
-      checkBatch(batch)
-      state = startOperation(batch, 'restore', batch.manifest, plan.map(({ item }) => item))
-    } catch (error) {
-      const unresolved = recoverStartFailure(batch, logger)
-      if (unresolved) pending = true
-      const reason = unresolved ? PENDING : (error?.message === BUSY ? BUSY : PREWRITE_FAILED)
-      logger?.warn?.('session-tidy: ' + reason)
-      for (const { item } of plan) failed.push({ path: item.path, error: reason })
-      conflicts = pendingConflicts()
-      continue
-    }
-    const settled = runTransfer(batch, state, plan, (item, target) => {
-      restored.push({ path: item.path, to: target })
-    }, failed, logger, verifyGuard)
-    if (!settled) {
-      pending = true
+    const outcome = executeRestoreBatch(batch, plan, logger, verifyGuard)
+    for (const entry of outcome.restored) restored.push(entry)
+    for (const entry of outcome.failed) failed.push(entry)
+    if (outcome.pending) pending = true
+    if (!outcome.settled) {
       conflicts = pendingConflicts()
     } else {
       const updated = readBatch(batch.dir)
