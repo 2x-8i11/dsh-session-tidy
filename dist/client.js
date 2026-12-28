@@ -2176,6 +2176,7 @@ var __dshSessionTidyBundle__ = (() => {
       try {
         const data = await fetchTrashBatches();
         if (trashRun.current !== run) return;
+        setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
         const nextBatches = sortTrashBatches(data.batches);
         setList((previous) => ({
           status: "ready",

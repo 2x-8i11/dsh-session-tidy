@@ -7966,6 +7966,48 @@ test.describe('D5 trash restore confirm, receipt and refresh', () => {
     }
   })
 
+  test('D6-A2 clears an old row reselected during post-restore refresh and allows another batch', async () => {
+    const batch = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [{ path: 'a.log', size: 10 }])
+    const other = makeTrashBatch('batch-b', '2026-12-28T01:00:00.000Z', 'E:\\work\\b', [{ path: 'b.log', size: 20 }])
+    const refresh = deferred()
+    const server = makePanelServer({
+      trashBatches: makeTrashPayload([batch, other]),
+      handle(call) {
+        if (call.url.endsWith('/trash-batches') && listCalls(server).length === 2) return refresh.promise
+        if (call.url.endsWith('/restore')) {
+          return jsonResponse({ batchId: 'batch-a', restored: [{ path: 'a.log', to: 'a.log' }], failed: [], pending: false })
+        }
+        return undefined
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    const selectionText = () => textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true'))
+    try {
+      app.openWithoutSession()
+      await openTrashAndSelect(app, 'batch-a', ['a.log'])
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'success') && listCalls(server).length === 2, 'refresh pending')
+
+      checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a.log')).props.onChange()
+      app.mounted.flush()
+      assert.match(selectionText(), /已选 1 个 · 10 B/)
+
+      refresh.resolve(await jsonResponse(makeTrashPayload([other])))
+      await app.mounted.waitFor((tree) => !byData(tree, 'data-cleanup-trash-batch', 'batch-a'), 'old batch removed')
+      assert.match(selectionText(), /已选 0 个 · 0 B/)
+      await openTrashAndSelect(app, 'batch-b', ['b.log'])
+      assert.match(selectionText(), /已选 1 个 · 20 B/)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
   test('D5-T07 handles 409 and 400 preflight rejections with sanitized Chinese diagnostics and refreshes list', async () => {
     const batch = makeTrashBatch('batch-r', '2026-12-28T02:00:00.000Z', 'E:\\work\\r', [{ path: 'r.log', size: 10 }])
     let step = 0

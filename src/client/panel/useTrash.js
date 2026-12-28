@@ -133,6 +133,7 @@ export function useTrash({ open, opening, tab }) {
     try {
       const data = await fetchTrashBatches()
       if (trashRun.current !== run) return
+      setSelection({ batchId: null, paths: new Set() })
       const nextBatches = sortTrashBatches(data.batches)
       setList((previous) => ({
         status: 'ready',
