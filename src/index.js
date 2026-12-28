@@ -497,21 +497,46 @@ export function apply(ctx, rawConfig) {
     const chunks = []
     let size = 0
     let settled = false
+    let oversized = false
+    let drained = 0
+    const MAX_DRAIN_BYTES = 16 * 1024 * 1024
+    const MAX_DRAIN_MS = 10_000
+    let drainTimer = null
+    const clearDrainTimer = () => {
+      if (!drainTimer) return
+      clearTimeout(drainTimer)
+      drainTimer = null
+    }
     const finish = (fn, value) => {
       if (settled) return
       settled = true
       fn(value)
     }
     req.on('data', (chunk) => {
+      if (oversized) {
+        drained += chunk.length
+        if (drained > MAX_DRAIN_BYTES && !req.destroyed) req.destroy()
+        return
+      }
       size += chunk.length
       if (size > 64 * 1024) {
+        oversized = true
         finish(reject, Object.assign(new Error('body too large'), { status: 413 }))
-        req.destroy()
+        if (typeof req.resume === 'function') req.resume()
+        drainTimer = setTimeout(() => {
+          drainTimer = null
+          if (!req.complete && !req.destroyed) req.destroy()
+        }, MAX_DRAIN_MS)
+        if (typeof drainTimer.unref === 'function') drainTimer.unref()
+        req.once('end', clearDrainTimer)
+        req.once('close', clearDrainTimer)
         return
       }
       chunks.push(chunk)
     })
     req.on('end', () => {
+      clearDrainTimer()
+      if (settled || oversized) return
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
         if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -523,7 +548,10 @@ export function apply(ctx, rawConfig) {
         finish(reject, Object.assign(new Error('body is not JSON'), { status: 400 }))
       }
     })
-    req.on('error', (error) => finish(reject, error))
+    req.on('error', (error) => {
+      clearDrainTimer()
+      finish(reject, error)
+    })
   })
 
   const retentionView = (policy) => {

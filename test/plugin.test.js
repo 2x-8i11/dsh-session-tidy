@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import fs from 'node:fs'
+import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -1717,6 +1719,51 @@ test.describe('D3 trash HTTP routes', async () => {
       const serialized = JSON.stringify(res.body)
       assert.equal(serialized.includes(root), false, code)
       assert.equal(serialized.includes('private-secret'), false, code)
+    }
+  })
+
+  test('D6-A1 POST /restore returns JSON 413 for an oversized body over localhost HTTP', async () => {
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+    const server = createServer(web.routes.get(RESTORE_ROUTE).handler)
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}${RESTORE_ROUTE}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ padding: 'x'.repeat(64 * 1024) }),
+        signal: AbortSignal.timeout(3000),
+      })
+      assert.equal(response.status, 413)
+      assert.deepEqual(await response.json(), { error: 'body too large' })
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('D6-A1-1MiB POST /restore returns JSON 413 for a 1 MiB body over localhost HTTP', async () => {
+    const bodySize = 1048576
+    const emptyBody = JSON.stringify({ padding: '' })
+    const body = JSON.stringify({ padding: 'x'.repeat(bodySize - Buffer.byteLength(emptyBody)) })
+    assert.equal(Buffer.byteLength(body), bodySize)
+
+    const { ctx, web } = fakeContextWithWeb()
+    apply(ctx, {})
+    const server = createServer(web.routes.get(RESTORE_ROUTE).handler)
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    try {
+      const response = await fetch(`http://127.0.0.1:${server.address().port}${RESTORE_ROUTE}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(3000),
+      })
+      assert.equal(response.status, 413)
+      assert.deepEqual(await response.json(), { error: 'body too large' })
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
     }
   })
 
