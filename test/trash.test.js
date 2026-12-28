@@ -3605,4 +3605,79 @@ test.describe('D2b restoreTrashBatch', () => {
     assert.equal(fs.readFileSync(path.join(root, file), 'utf8'), 'replacement')
     assert.equal(fs.readFileSync(path.join(root, to), 'utf8'), 'scratch')
   })
+
+  for (const paths of [
+    ['a.txt', 'a (restored 1).txt/b.txt'],
+    ['a (restored 1).txt/b.txt', 'a.txt'],
+  ]) {
+    test('D2b rejects a renamed target that would also be a parent, starting with ' + paths[0], () => {
+      seed({ 'a.txt': 'copy', 'a (restored 1).txt/b.txt': 'nested' })
+      fs.writeFileSync(path.join(root, 'a.txt'), 'existing')
+      rejectUnchanged(request(paths), 409)
+    })
+  }
+
+  for (const { copy, paths } of [
+    { copy: 'x.log', paths: ['a.log', 'x.log'] },
+    { copy: 'nested/x.log', paths: ['a.log'] },
+  ]) {
+    test('D2b rejects a same-size replacement after the first inspection of ' + copy, (t) => {
+      const batch = seed({ 'a.log': 'first', [copy]: 'abc' })
+      const file = path.join(batch.files, copy)
+      const saved = path.join(process.env.DSH_HOME, 'original.log')
+      const before = snapshot(root)
+      const manifest = fs.readFileSync(batch.manifest)
+      const open = fs.openSync
+      const close = fs.closeSync
+      let copyFd
+      let replaced = false
+      t.mock.method(fs, 'openSync', (name, ...args) => {
+        const fd = open(name, ...args)
+        if (!replaced && name === file) copyFd = fd
+        return fd
+      })
+      t.mock.method(fs, 'closeSync', (fd) => {
+        close(fd)
+        if (fd !== copyFd || replaced) return
+        replaced = true
+        fs.renameSync(file, saved)
+        fs.writeFileSync(file, 'xyz')
+      })
+
+      expectStatus(request(paths), 409)
+      assert.equal(replaced, true)
+      assert.deepEqual(snapshot(root), before)
+      assert.deepEqual(fs.readdirSync(trashRootOf()), ['selected'])
+      assert.deepEqual(fs.readdirSync(batch.dir).sort(), ['files', 'manifest.json'])
+      assert.deepEqual(fs.readFileSync(batch.manifest), manifest)
+      assert.equal(fs.readFileSync(path.join(batch.files, 'a.log'), 'utf8'), 'first')
+      assert.equal(fs.readFileSync(file, 'utf8'), 'xyz')
+      assert.equal(fs.readFileSync(saved, 'utf8'), 'abc')
+    })
+  }
+
+  for (const pendingScan of [false, true]) {
+    test('D2b returns a sanitized 500 when ' + (pendingScan ? 'pending' : 'guard') + ' enumeration is denied', (t) => {
+      seed()
+      const trash = trashRootOf()
+      const before = [snapshot(trash), snapshot(root)]
+      const read = fs.readdirSync
+      const mock = t.mock.method(fs, 'readdirSync', (dir, options) => {
+        if (dir === trash && Boolean(options?.withFileTypes) === pendingScan) {
+          throw Object.assign(new Error('cannot read ' + trash), { code: 'EACCES' })
+        }
+        return read(dir, options)
+      })
+      assert.throws(() => restoreTrashBatch(request()), { status: 500, message: 'operation failed' })
+      mock.mock.restore()
+      assert.deepEqual([snapshot(trash), snapshot(root)], before)
+    })
+  }
+
+  test('D2b keeps missing trash and a live guard as 409 conflicts', () => {
+    expectStatus(request(), 409)
+    seed()
+    fs.mkdirSync(path.join(trashRootOf(), '.operation-' + process.pid + '-' + crypto.randomUUID()))
+    rejectUnchanged(request(), 409)
+  })
 })

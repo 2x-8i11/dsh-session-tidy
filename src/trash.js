@@ -2048,8 +2048,104 @@ function freeTarget(absolute, reserved) {
   throw new Error('no free restore name')
 }
 
+function restoreBatchError(status, message) {
+  return Object.assign(new Error(message), { status })
+}
+
+function restoreBatchConflict(error) {
+  return restoreBatchError(409, diagnostic(error, 'trash batch changed'))
+}
+
+function validateRestoreSelection(batchId, root, paths) {
+  if (!isSafeSessionId(batchId)) throw restoreBatchError(400, 'batchId must be a single safe name segment')
+  if (!validManifestRoot(root)) throw restoreBatchError(400, 'root must be an absolute workspace path')
+  if (!Array.isArray(paths) || paths.length === 0) throw restoreBatchError(400, 'paths must be a nonempty array')
+  const seen = new Set()
+  for (const relative of paths) {
+    if (typeof relative !== 'string' || relative === '' || relative.trim() !== relative
+      || relative.includes('\\') || relativeKey(relative) === null) {
+      throw restoreBatchError(400, 'paths must be canonical workspace-relative paths')
+    }
+    const key = relative.toLowerCase()
+    if (seen.has(key)) throw restoreBatchError(400, 'selected paths contain duplicates or case collisions')
+    seen.add(key)
+  }
+}
+
 export function restoreTrashBatch({ batchId, root, paths, logger }) {
-  throw new Error('NOT_IMPLEMENTED: restoreTrashBatch')
+  validateRestoreSelection(batchId, root, paths)
+  const result = withTrashGuard(false, (verifyGuard) => {
+    const batch = readBatch(path.join(trashRoot(), batchId))
+    if (!batch || batch.manifest.id !== batchId) throw restoreBatchError(409, 'trash batch is no longer available')
+    if (!samePath(batch.manifest.root, root)) {
+      throw restoreBatchError(409, 'trash batch belongs to a different workspace')
+    }
+    const manifestRoot = batch.manifest.root
+    const selected = paths.map((relative) => {
+      const fileKey = relativeKey(relative)
+      const file = batch.files.get(fileKey)
+      if (file?.path !== relative) throw restoreBatchError(400, 'selected path is not in this trash batch')
+      return { fileKey, file }
+    })
+    let initial
+    try {
+      initial = new Map(verifiedBatchTree(batch).map((entry) => [pathKey(entry.dir ?? entry.file), entry]))
+    } catch (error) {
+      throw restoreBatchConflict(error)
+    }
+    let conflicts
+    try {
+      conflicts = pendingConflicts()
+    } catch {
+      throw restoreBatchError(500, 'operation failed')
+    }
+    const plan = []
+    const planned = new Set()
+    const reserved = new Set()
+    try {
+      for (const { fileKey, file } of selected) {
+        const entry = planRestoreFile(batch, fileKey, file, manifestRoot, planned, reserved, conflicts)
+        const source = path.join(batch.dir, 'files', file.path)
+        if (!sameFile(initial.get(pathKey(source))?.stat, entry.stat)) throw new Error('trash batch changed')
+        plan.push(entry)
+      }
+      for (const { item } of plan) {
+        let parent = path.dirname(path.resolve(manifestRoot, item.target))
+        while (!samePath(parent, manifestRoot)) {
+          if (reserved.has(pathKey(parent))) throw new Error('destination already exists')
+          parent = path.dirname(parent)
+        }
+      }
+      const current = verifiedBatchTree(batch)
+      if (current.length !== initial.size) throw new Error('trash batch changed')
+      for (const { dir, file, stat } of current) {
+        const original = initial.get(pathKey(dir ?? file))
+        if (!original || original.dir !== dir || original.file !== file || !sameFile(original.stat, stat)) {
+          throw new Error('trash batch changed')
+        }
+        const live = dir ? directory(dir, false, batch.dir) : regularFile(file, batch.dir)
+        if (!sameFile(original.stat, live)) throw new Error('trash batch changed')
+      }
+      checkBatch(batch)
+    } catch (error) {
+      throw restoreBatchConflict(error)
+    }
+    const outcome = executeRestoreBatch(batch, plan, logger, verifyGuard)
+    return {
+      batchId,
+      restored: outcome.restored.map((entry) => ({
+        path: entry.path,
+        to: path.relative(manifestRoot, entry.to).split(path.sep).join('/'),
+      })),
+      failed: outcome.failed,
+      pending: Boolean(outcome.pending),
+    }
+  }, (blocked, error) => {
+    if (error && error.code !== 'ENOENT') return restoreBatchError(500, 'operation failed')
+    return restoreBatchError(409, blocked && !error ? BUSY : 'trash batch is no longer available')
+  })
+  if (result instanceof Error) throw result
+  return result
 }
 
 export function restoreFromTrash({ root, paths, logger }) {
