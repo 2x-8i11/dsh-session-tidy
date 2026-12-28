@@ -25,6 +25,8 @@ import {
 import { renderHandoffDialog, renderPurgeConfirmDialog } from './dialogs.js'
 import { useHandoff } from './useHandoff.js'
 import { usePurgeConfirm } from './usePurgeConfirm.js'
+import { useTrash } from './useTrash.js'
+import { renderTrashView } from './trashView.js'
 import {
   renderCurrentView,
   renderPurgeReport,
@@ -89,6 +91,7 @@ export function Panel(props) {
   const opening = panelState.opening
   const explicitOpening = panelState.explicit
   const currentSessionId = panelState.currentSessionId
+  const trash = useTrash({ open, opening, tab })
   // A target left over from the previous opening or seed belongs to an
   // outdated lifecycle; until the reset effect catches up, the seed is the
   // only target this view may name or request a title for.
@@ -767,6 +770,19 @@ export function Panel(props) {
       startAnalysis,
     })
     : null
+  const trashView = tab === 'trash'
+    ? renderTrashView({
+      list: trash.list,
+      expanded: trash.expanded,
+      selectedBatchId: trash.selectedBatchId,
+      selectedPaths: trash.selectedPaths,
+      onRefresh: trash.refresh,
+      onToggleExpand: trash.toggleBatchExpand,
+      onToggleFile: trash.toggleFile,
+      onToggleBatchSelectAll: trash.toggleBatchSelectAll,
+      onClearSelection: trash.clearSelection,
+    })
+    : null
 
   return React.createElement('div', {
     'data-cleanup-panel-overlay': 'true',
@@ -804,7 +820,7 @@ export function Panel(props) {
           type: 'button', onClick: closePanel, title: '关闭', 'aria-label': '关闭',
           style: { flex: 'none', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 28, height: 28, padding: 0, border: 'none', borderRadius: T.radiusSm, background: 'transparent', color: T.dim, cursor: 'pointer', fontSize: 14, lineHeight: 1 },
         }, '✕')),
-      tab === 'current' ? currentView : sessionView,
+      tab === 'current' ? currentView : tab === 'sessions' ? sessionView : trashView,
       message
         ? React.createElement('div', {
           'data-cleanup-message': tone,

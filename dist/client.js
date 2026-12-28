@@ -593,6 +593,15 @@ var __dshSessionTidyBundle__ = (() => {
     const { maxDays, maxBytes } = data.policy;
     return { status: "ready", policy: { maxDays, maxBytes }, error: null };
   };
+  var fetchTrashBatches = async () => {
+    const response = await fetch(API + "/trash-batches", { credentials: "same-origin", cache: "no-store" });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || data?.error || !Array.isArray(data?.batches) || data.summary === null || typeof data?.summary !== "object" || Array.isArray(data.summary)) {
+      const message = data && data.error ? String(data.error) : !response.ok ? "HTTP " + response.status : "invalid response";
+      throw Object.assign(new Error(message), { status: response.status });
+    }
+    return data;
+  };
   var readJob = async (analysisId) => {
     const response = await fetch(API + "/analysis?id=" + encodeURIComponent(analysisId), { credentials: "same-origin", cache: "no-store" });
     const data = await response.json().catch(() => ({}));
@@ -804,6 +813,26 @@ var __dshSessionTidyBundle__ = (() => {
       react_default.createElement("path", { d: "M10 11v5M14 11v5", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" })
     );
   }
+  var batchChevronIcon = (expanded) => react_default.createElement(
+    "svg",
+    {
+      width: 14,
+      height: 14,
+      viewBox: "0 0 16 16",
+      fill: "none",
+      "aria-hidden": true,
+      "data-cleanup-trash-chevron": expanded ? "expanded" : "collapsed",
+      style: { flex: "0 0 auto", display: "block", color: "currentColor" }
+    },
+    react_default.createElement("path", {
+      d: expanded ? "m4 6 4 4 4-4" : "m6 4 4 4-4 4",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: 1,
+      strokeLinecap: "round",
+      strokeLinejoin: "round"
+    })
+  );
 
   // src/client/entries.js
   function HeaderButton(props) {
@@ -1862,6 +1891,350 @@ var __dshSessionTidyBundle__ = (() => {
     };
   }
 
+  // src/client/panel/useTrash.js
+  var emptySummary = () => ({ batches: 0, files: 0, bytes: 0, abnormal: 0, pending: 0 });
+  var emptyTrashList = () => ({
+    status: "idle",
+    batches: [],
+    summary: emptySummary(),
+    error: null,
+    generation: 0
+  });
+  var sortTrashBatches = (batches) => [...Array.isArray(batches) ? batches : []].sort((left, right) => {
+    const time = Date.parse(right && right.createdAt) - Date.parse(left && left.createdAt);
+    if (Number.isFinite(time) && time !== 0) return time;
+    return String(right && right.batchId || "").localeCompare(String(left && left.batchId || ""));
+  });
+  function useTrash({ open, opening, tab }) {
+    const [list, setList] = react_default.useState(emptyTrashList);
+    const [expanded, setExpanded] = react_default.useState(() => /* @__PURE__ */ new Set());
+    const [selection, setSelection] = react_default.useState(() => ({ batchId: null, paths: /* @__PURE__ */ new Set() }));
+    const trashRun = react_default.useRef(0);
+    const lifecycle = react_default.useRef({ open: false, opening: null, tab: "current" });
+    const refresh = react_default.useCallback(() => {
+      const run = ++trashRun.current;
+      setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
+      setList((previous) => ({
+        ...emptyTrashList(),
+        status: "loading",
+        generation: previous.generation || 0
+      }));
+      return (async () => {
+        try {
+          const data = await fetchTrashBatches();
+          if (trashRun.current !== run) return;
+          const batches = sortTrashBatches(data.batches);
+          setList((previous) => ({
+            status: "ready",
+            batches,
+            summary: data.summary,
+            error: null,
+            generation: (previous.generation || 0) + 1
+          }));
+          const present = new Set(batches.map((batch) => batch.batchId));
+          setExpanded((previous) => {
+            const next = new Set([...previous].filter((batchId) => present.has(batchId)));
+            return next.size === previous.size ? previous : next;
+          });
+        } catch (error) {
+          if (trashRun.current !== run) return;
+          setList((previous) => ({
+            ...emptyTrashList(),
+            status: "error",
+            error: error && typeof error.message === "string" ? error.message : String(error),
+            generation: previous.generation || 0
+          }));
+        }
+      })();
+    }, []);
+    const toggleBatchExpand = react_default.useCallback((batchId) => {
+      setExpanded((previous) => {
+        const next = new Set(previous);
+        if (next.has(batchId)) next.delete(batchId);
+        else next.add(batchId);
+        return next;
+      });
+    }, []);
+    const clearSelection = react_default.useCallback(() => {
+      setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
+    }, []);
+    const toggleFile = react_default.useCallback((batchId, filePath) => {
+      setSelection((previous) => {
+        if (previous.batchId !== null && previous.batchId !== batchId) return previous;
+        const next = new Set(previous.paths);
+        if (next.has(filePath)) next.delete(filePath);
+        else next.add(filePath);
+        return { batchId: next.size === 0 ? null : batchId, paths: next };
+      });
+    }, []);
+    const toggleBatchSelectAll = react_default.useCallback((batchId) => {
+      setSelection((previous) => {
+        if (previous.batchId !== null && previous.batchId !== batchId) return previous;
+        const batch = list.batches.find((item) => item.batchId === batchId);
+        if (!batch || !Array.isArray(batch.files) || batch.files.length === 0) return previous;
+        const paths = batch.files.map((file) => file.path);
+        const allSelected = previous.batchId === batchId && paths.every((filePath) => previous.paths.has(filePath));
+        return allSelected ? { batchId: null, paths: /* @__PURE__ */ new Set() } : { batchId, paths: new Set(paths) };
+      });
+    }, [list.batches]);
+    react_default.useEffect(() => {
+      const previous = lifecycle.current;
+      const changed = previous.open !== open || previous.opening !== opening;
+      lifecycle.current = { open, opening, tab };
+      if (changed) {
+        trashRun.current += 1;
+        setList(emptyTrashList());
+        setExpanded(/* @__PURE__ */ new Set());
+        setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
+      }
+      if (!open) return;
+      if (tab === "trash" && previous.tab !== "trash") void refresh();
+    }, [open, opening, tab, refresh]);
+    return {
+      list,
+      expanded,
+      selectedBatchId: selection.batchId,
+      selectedPaths: selection.paths,
+      toggleBatchExpand,
+      toggleFile,
+      toggleBatchSelectAll,
+      clearSelection,
+      refresh
+    };
+  }
+
+  // src/client/panel/trashView.js
+  var formatTrashTime = (value) => {
+    const time = Date.parse(value);
+    return Number.isFinite(time) ? new Date(time).toLocaleString("zh-CN", { hour12: false }) : String(value || "");
+  };
+  function renderTrashView({
+    list,
+    expanded,
+    selectedBatchId,
+    selectedPaths,
+    onRefresh,
+    onToggleExpand,
+    onToggleFile,
+    onToggleBatchSelectAll,
+    onClearSelection,
+    onRestore
+  }) {
+    const batches = list && Array.isArray(list.batches) ? list.batches : [];
+    const summary = list && list.summary && typeof list.summary === "object" ? list.summary : { batches: 0, files: 0, bytes: 0, abnormal: 0, pending: 0 };
+    const loading = !list || list.status === "idle" || list.status === "loading";
+    const failed = list && list.status === "error";
+    const ready = list && list.status === "ready";
+    const expandedSet = expanded instanceof Set ? expanded : /* @__PURE__ */ new Set();
+    const chosenBatch = selectedBatchId === null || selectedBatchId === void 0 ? null : batches.find((batch) => batch.batchId === selectedBatchId) || null;
+    const paths = selectedPaths instanceof Set ? selectedPaths : /* @__PURE__ */ new Set();
+    const selectedCount = paths.size;
+    const selectedBytes = chosenBatch && Array.isArray(chosenBatch.files) ? chosenBatch.files.reduce((total, file) => total + (paths.has(file.path) ? Number(file.size) || 0 : 0), 0) : 0;
+    const header = react_default.createElement(
+      "div",
+      {
+        key: "header",
+        style: { display: "flex", alignItems: "center", gap: 8 }
+      },
+      react_default.createElement("div", { style: { fontSize: 14, lineHeight: "20px", fontWeight: 500, color: T.text } }, "回收站批次"),
+      react_default.createElement("div", { style: { flex: 1 } }),
+      react_default.createElement("button", {
+        type: "button",
+        "data-cleanup-trash-refresh": "true",
+        onClick: onRefresh,
+        style: outlineButton("sm", false)
+      }, "刷新")
+    );
+    const abnormal = summary.abnormal > 0 || summary.pending > 0 ? react_default.createElement("div", {
+      key: "abnormal",
+      "data-cleanup-trash-abnormal": "true",
+      style: {
+        padding: "6px 10px",
+        borderRadius: T.radiusSm,
+        background: tint(T.warn, 10),
+        color: T.warn,
+        fontSize: 12,
+        lineHeight: "18px"
+      }
+    }, "异常 " + (summary.abnormal || 0) + " 项 · 其中待核实 " + (summary.pending || 0) + " 项") : null;
+    const loadingNode = loading ? react_default.createElement("div", {
+      key: "loading",
+      "data-cleanup-trash-loading": "true",
+      style: { padding: "12px 2px", color: T.dim, fontSize: 13, lineHeight: "20px" }
+    }, "正在读取回收站批次…") : null;
+    const errorNode = failed ? react_default.createElement(
+      "div",
+      {
+        key: "error",
+        "data-cleanup-trash-error": "true",
+        style: {
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          flexWrap: "wrap",
+          padding: "10px 12px",
+          borderRadius: T.radiusMd,
+          background: tint(T.danger, 8),
+          color: T.danger,
+          fontSize: 13,
+          lineHeight: "20px"
+        }
+      },
+      react_default.createElement("span", null, "读取回收站失败：" + diagnosticText(list.error, "未知原因")),
+      react_default.createElement("button", {
+        type: "button",
+        onClick: onRefresh,
+        style: outlineButton("sm", false)
+      }, "重试")
+    ) : null;
+    const emptyNode = ready && batches.length === 0 ? react_default.createElement("div", {
+      key: "empty",
+      "data-cleanup-trash-empty": "true",
+      style: { padding: "18px 2px", color: T.dim, fontSize: 13, lineHeight: "20px" }
+    }, "回收站里没有可恢复的批次。") : null;
+    const batchNodes = ready && batches.length > 0 ? batches.map((batch) => {
+      const isExpanded = expandedSet.has(batch.batchId);
+      const files = Array.isArray(batch.files) ? batch.files : [];
+      const batchDisabled = selectedBatchId !== null && selectedBatchId !== void 0 && selectedBatchId !== batch.batchId;
+      const allSelected = selectedBatchId === batch.batchId && files.length > 0 && files.every((file) => paths.has(file.path));
+      const fileRows = isExpanded ? files.map((file) => {
+        const checked = selectedBatchId === batch.batchId && paths.has(file.path);
+        return react_default.createElement(
+          "label",
+          {
+            key: file.path,
+            "data-cleanup-trash-file": file.path,
+            style: {
+              display: "grid",
+              gridTemplateColumns: "20px minmax(0, 1fr) auto",
+              gap: 8,
+              alignItems: "center",
+              padding: "6px 6px 6px 26px",
+              borderRadius: T.radiusSm,
+              cursor: batchDisabled ? "not-allowed" : "pointer",
+              color: batchDisabled ? T.faint : T.text,
+              background: checked ? T.ghostActiveFill : "transparent"
+            }
+          },
+          react_default.createElement("input", {
+            type: "checkbox",
+            checked,
+            disabled: batchDisabled,
+            onChange: () => onToggleFile(batch.batchId, file.path)
+          }),
+          react_default.createElement("span", {
+            style: { minWidth: 0, fontSize: 13, lineHeight: "19px", wordBreak: "break-all" }
+          }, displayRelativePath(file.path) ?? "（路径未显示）"),
+          react_default.createElement("span", {
+            style: { fontSize: 12, color: T.faint, fontVariantNumeric: "tabular-nums" }
+          }, fmtBytes(file.size))
+        );
+      }) : null;
+      return react_default.createElement(
+        "div",
+        {
+          key: batch.batchId,
+          "data-cleanup-trash-batch": batch.batchId,
+          style: {
+            border: "1px solid " + T.border,
+            borderRadius: T.radiusMd,
+            background: T.layer,
+            padding: "8px 10px"
+          }
+        },
+        react_default.createElement(
+          "div",
+          { style: { display: "flex", alignItems: "center", gap: 8 } },
+          react_default.createElement(
+            "button",
+            {
+              type: "button",
+              "data-cleanup-trash-toggle": batch.batchId,
+              "aria-expanded": isExpanded,
+              onClick: () => onToggleExpand(batch.batchId),
+              style: {
+                flex: 1,
+                minWidth: 0,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                padding: 0,
+                border: "none",
+                background: "transparent",
+                color: T.text,
+                cursor: "pointer",
+                fontFamily: "inherit",
+                textAlign: "left"
+              }
+            },
+            batchChevronIcon(isExpanded),
+            react_default.createElement(
+              "span",
+              {
+                style: { display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: 8, minWidth: 0 }
+              },
+              react_default.createElement("span", { style: { fontSize: 13, lineHeight: "20px", fontWeight: 500, wordBreak: "break-all" } }, batch.root),
+              react_default.createElement("span", { style: { fontSize: 12, color: T.faint } }, formatTrashTime(batch.createdAt)),
+              react_default.createElement("span", { style: { fontSize: 12, color: T.dim } }, files.length + " 个文件"),
+              react_default.createElement("span", { style: { fontSize: 12, color: T.dim, fontVariantNumeric: "tabular-nums" } }, fmtBytes(batch.bytes))
+            )
+          ),
+          react_default.createElement("input", {
+            type: "checkbox",
+            "data-cleanup-trash-select-batch": batch.batchId,
+            checked: allSelected,
+            disabled: batchDisabled,
+            "aria-label": "全选本批 " + batch.batchId,
+            onChange: () => onToggleBatchSelectAll(batch.batchId)
+          })
+        ),
+        fileRows
+      );
+    }) : null;
+    const restoreDisabled = selectedCount === 0 || typeof onRestore !== "function";
+    const footer = react_default.createElement(
+      "div",
+      {
+        key: "footer",
+        style: {
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          flexWrap: "wrap",
+          paddingTop: 12,
+          borderTop: "1px solid " + T.border
+        }
+      },
+      react_default.createElement("span", {
+        "data-cleanup-trash-selection": "true",
+        style: { fontSize: 13, lineHeight: "20px", color: T.dim }
+      }, "已选 " + selectedCount + " 个 · " + fmtBytes(selectedBytes)),
+      react_default.createElement("span", { style: { flex: 1 } }),
+      react_default.createElement("button", {
+        type: "button",
+        "data-cleanup-trash-clear": "true",
+        disabled: selectedCount === 0,
+        onClick: onClearSelection,
+        style: outlineButton("sm", selectedCount === 0)
+      }, "取消选择"),
+      react_default.createElement("button", {
+        type: "button",
+        "data-cleanup-trash-restore": "true",
+        disabled: restoreDisabled,
+        onClick: restoreDisabled ? void 0 : () => onRestore(),
+        style: primaryButton("sm", restoreDisabled)
+      }, "恢复所选")
+    );
+    const body = react_default.createElement("div", {
+      key: "body",
+      style: { flex: 1, minHeight: 120, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }
+    }, loadingNode, errorNode, emptyNode, batchNodes);
+    return react_default.createElement("div", {
+      "data-cleanup-trash-view": "true",
+      style: { flex: 1, minHeight: 0, display: "flex", flexDirection: "column", gap: 12, padding: "0 24px 4px", color: T.text }
+    }, header, abnormal, body, footer);
+  }
+
   // src/client/panel/views.js
   var modelSourceLabel = (value) => value && value.source === "fixed" ? "固定" : value && value.source === "session" ? "跟随本会话" : value && value.source === "default" ? "跟随默认" : "";
   function renderTabs(tab, setTab) {
@@ -1891,7 +2264,7 @@ var __dshSessionTidyBundle__ = (() => {
       role: "tablist",
       "data-cleanup-tabs": "true",
       style: { display: "inline-flex", alignItems: "center", padding: 4, borderRadius: T.radiusLg, background: T.modulePlatform }
-    }, tabButton("current", "分析详情"), tabButton("sessions", "全部会话"));
+    }, tabButton("current", "分析详情"), tabButton("sessions", "全部会话"), tabButton("trash", "回收站"));
   }
   function renderCurrentView({
     sessionId,
@@ -2519,6 +2892,7 @@ var __dshSessionTidyBundle__ = (() => {
     const opening = panelState.opening;
     const explicitOpening = panelState.explicit;
     const currentSessionId = panelState.currentSessionId;
+    const trash = useTrash({ open, opening, tab });
     const lifecycleCurrent = lifecycle.current.open && lifecycle.current.seed === seed && lifecycle.current.opening === opening;
     const sessionId = target && lifecycleCurrent ? target.sessionId : seed;
     const titleEntry = sessionId ? sessionTitles[sessionId] : null;
@@ -3086,6 +3460,17 @@ var __dshSessionTidyBundle__ = (() => {
       setTab,
       startAnalysis
     }) : null;
+    const trashView = tab === "trash" ? renderTrashView({
+      list: trash.list,
+      expanded: trash.expanded,
+      selectedBatchId: trash.selectedBatchId,
+      selectedPaths: trash.selectedPaths,
+      onRefresh: trash.refresh,
+      onToggleExpand: trash.toggleBatchExpand,
+      onToggleFile: trash.toggleFile,
+      onToggleBatchSelectAll: trash.toggleBatchSelectAll,
+      onClearSelection: trash.clearSelection
+    }) : null;
     return react_default.createElement(
       "div",
       {
@@ -3150,7 +3535,7 @@ var __dshSessionTidyBundle__ = (() => {
             style: { flex: "none", display: "inline-flex", alignItems: "center", justifyContent: "center", width: 28, height: 28, padding: 0, border: "none", borderRadius: T.radiusSm, background: "transparent", color: T.dim, cursor: "pointer", fontSize: 14, lineHeight: 1 }
           }, "✕")
         ),
-        tab === "current" ? currentView : sessionView,
+        tab === "current" ? currentView : tab === "sessions" ? sessionView : trashView,
         message ? react_default.createElement("div", {
           "data-cleanup-message": tone,
           style: { padding: "0 24px", fontSize: 13, lineHeight: "20px", color: tone === "danger" ? T.danger : tone === "success" ? T.success : tone === "warn" ? T.warn : T.faint }

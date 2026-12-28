@@ -80,3 +80,14 @@ export function SettingsIcon(props) {
     React.createElement('path', { d: 'M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' }),
     React.createElement('path', { d: 'M10 11v5M14 11v5', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' }))
 }
+
+export const batchChevronIcon = (expanded) => React.createElement('svg', {
+  width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true,
+  'data-cleanup-trash-chevron': expanded ? 'expanded' : 'collapsed',
+  style: { flex: '0 0 auto', display: 'block', color: 'currentColor' },
+},
+React.createElement('path', {
+  d: expanded ? 'm4 6 4 4 4-4' : 'm6 4 4 4-4 4',
+  fill: 'none', stroke: 'currentColor', strokeWidth: 1,
+  strokeLinecap: 'round', strokeLinejoin: 'round',
+}))

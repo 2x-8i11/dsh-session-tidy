@@ -47,6 +47,19 @@ export const fetchRetentionPolicy = async () => {
   return { status: 'ready', policy: { maxDays, maxBytes }, error: null }
 }
 
+export const fetchTrashBatches = async () => {
+  const response = await fetch(API + '/trash-batches', { credentials: 'same-origin', cache: 'no-store' })
+  const data = await response.json().catch(() => null)
+  if (!response.ok || data?.error || !Array.isArray(data?.batches)
+    || data.summary === null || typeof data?.summary !== 'object' || Array.isArray(data.summary)) {
+    const message = data && data.error
+      ? String(data.error)
+      : !response.ok ? 'HTTP ' + response.status : 'invalid response'
+    throw Object.assign(new Error(message), { status: response.status })
+  }
+  return data
+}
+
 export const readJob = async (analysisId) => {
   const response = await fetch(API + '/analysis?id=' + encodeURIComponent(analysisId), { credentials: 'same-origin', cache: 'no-store' })
   const data = await response.json().catch(() => ({}))

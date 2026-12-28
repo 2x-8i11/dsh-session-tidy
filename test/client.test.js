@@ -718,7 +718,7 @@ test('the panel is skinned with host modal tokens, not the old overlay layer', (
   assert.ok(tabs, 'segmented tabs are rendered')
   assert.equal(tabs.props.role, 'tablist')
   assert.match(tabs.props.style.borderRadius, /--dsw-radius-lg/)
-  assert.equal(tabs.props.children.length, 2)
+  assert.equal(tabs.props.children.length, 3)
   const title = findElement(tree, (node) => node.props && node.props.children === '会话清扫' && node.props.style && node.props.style.fontSize === 16)
   assert.ok(title, 'the title uses the 16px dialog title scale')
 })
@@ -2276,7 +2276,7 @@ test('the panel names its tabs clearly and badges whether the analysed session i
     assert.equal(scope.props['data-cleanup-session-scope'], 'current')
     assert.equal(textOf(scope), '当前会话', 'the session the panel was opened from is the current one')
     const tabs = () => findElement(mounted.tree, (node) => node.props && node.props['data-cleanup-tabs'] === 'true')
-    assert.deepEqual(tabs().props.children.map((node) => textOf(node)), ['分析详情', '全部会话'])
+    assert.deepEqual(tabs().props.children.map((node) => textOf(node)), ['分析详情', '全部会话', '回收站'])
     // Switch to 全部会话, load the list, and pick the other session.
     const allTab = findElement(mounted.tree, (node) => node.type === 'button' && node.props.role === 'tab' && textOf(node) === '全部会话')
     allTab.props.onClick()
@@ -2289,7 +2289,7 @@ test('the panel names its tabs clearly and badges whether the analysed session i
     analyseOther.props.onClick()
     await new Promise((resolve) => setTimeout(resolve, 20))
     mounted = runtime.render(child.type, child.props, { keep: true })
-    assert.deepEqual(tabs().props.children.map((node) => textOf(node)), ['分析详情', '全部会话'], 'the detail tab keeps its name')
+    assert.deepEqual(tabs().props.children.map((node) => textOf(node)), ['分析详情', '全部会话', '回收站'], 'the detail tab keeps its name')
     scope = findElement(mounted.tree, (node) => node.props && node.props['data-cleanup-session-scope'] !== undefined)
     assert.equal(scope.props['data-cleanup-session-scope'], 'other')
     assert.equal(textOf(scope), '其他会话', 'analysing another session is labelled as such')
@@ -2571,6 +2571,7 @@ function makePanelServer(options = {}) {
       file: (options.retention && options.retention.file) || 'policy.json',
     },
     sessions: options.sessions || [],
+    trashBatches: options.trashBatches || { batches: [], summary: { batches: 0, files: 0, bytes: 0, abnormal: 0, pending: 0 } },
     titles: {
       ...Object.fromEntries((options.sessions || []).map((row) => [row.sessionId, row.title])),
       ...(options.titles || {}),
@@ -2591,6 +2592,7 @@ function makePanelServer(options = {}) {
     }
     if (target.endsWith('/preferences')) return jsonResponse({ preferences: state.preferences, file: 'policy.json' })
     if (target.endsWith('/retention?policyOnly=1')) return jsonResponse(state.retention)
+    if (target.endsWith('/trash-batches')) return jsonResponse(state.trashBatches)
     if (target.includes('/sessions?archive=') || target.endsWith('/sessions')) {
       const params = new URL(target, 'http://panel.test').searchParams
       const archive = params.get('archive') || 'unarchived'
@@ -7035,4 +7037,426 @@ test('P2-2: settings handle non-JSON errors, HTTP 500 preferences, stale sweep n
     mounted?.unmount()
     globalThis.fetch = originalFetch
   }
+})
+
+test.describe('D4 trash browse and selection', () => {
+  function makeTrashBatch(batchId, createdAt, root, files, sessionId = 'session-trash') {
+    const bytes = files.reduce((sum, file) => sum + file.size, 0)
+    return { batchId, createdAt, root, sessionId, bytes, files }
+  }
+
+  function makeTrashPayload(batches, extra = {}) {
+    const files = batches.reduce((sum, batch) => sum + batch.files.length, 0)
+    const bytes = batches.reduce((sum, batch) => sum + batch.bytes, 0)
+    return {
+      batches,
+      summary: {
+        batches: batches.length,
+        files,
+        bytes,
+        abnormal: extra.abnormal || 0,
+        pending: extra.pending || 0,
+      },
+    }
+  }
+
+  function collectStyleViolations(node, violations = []) {
+    if (node === null || node === undefined || typeof node !== 'object') return violations
+    if (Array.isArray(node)) {
+      for (const child of node) collectStyleViolations(child, violations)
+      return violations
+    }
+    const style = node.props && node.props.style
+    if (style && typeof style === 'object') {
+      for (const key of ['background', 'backgroundColor', 'color']) {
+        const value = style[key]
+        if (typeof value !== 'string' || value === '' || value === 'transparent' || value === 'inherit' || value === 'currentColor') continue
+        if (!value.includes('var(--dsw-') && !value.includes('color-mix(')) {
+          violations.push(key + ': ' + value)
+        }
+      }
+    }
+    return collectStyleViolations(node.props && node.props.children, violations)
+  }
+
+  function checkboxIn(node) {
+    return findElement(node, (child) => child.type === 'input' && child.props && child.props.type === 'checkbox')
+  }
+
+  test('D4-T01 three tabs and browsing trash without a current session', async () => {
+    const batchA = makeTrashBatch('batch-a', '2026-12-27T08:00:00.000Z', 'E:\\work\\demo', [
+      { path: 'out/report.txt', size: 1024 },
+      { path: 'out/trace.log', size: 512 },
+    ])
+    const server = makePanelServer({ trashBatches: makeTrashPayload([batchA]) })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      const tabs = byData(app.tree(), 'data-cleanup-tabs', 'true')
+      assert.ok(tabs)
+      assert.deepEqual(tabs.props.children.map((node) => textOf(node)), ['分析详情', '全部会话', '回收站'])
+
+      app.tab('回收站')
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-a'), 'trash batch rendered')
+      const listCalls = server.calls.filter((call) => call.url.endsWith('/trash-batches'))
+      assert.equal(listCalls.length, 1)
+      assert.equal(listCalls[0].method, 'GET')
+      assert.equal(listCalls[0].options.credentials, 'same-origin')
+      assert.equal(listCalls[0].options.cache, 'no-store')
+      assert.equal(server.calls.some((call) => call.url.endsWith('/analyze')), false)
+      assert.equal(server.calls.some((call) => call.url.endsWith('/restore')), false)
+
+      const viewText = textOf(byData(app.tree(), 'data-cleanup-trash-view', 'true'))
+      assert.match(viewText, /E:\\work\\demo/)
+      assert.match(viewText, /2/)
+      assert.match(viewText, /1\.5 KB/)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D4-T02 distinguishes loading, empty list, and read failure with retry', async () => {
+    const first = deferred()
+    let step = 0
+    const batch = makeTrashBatch('batch-retry', '2026-12-28T01:00:00.000Z', 'E:\\work\\retry', [{ path: 'a.log', size: 12 }])
+    const server = makePanelServer({
+      handle(call) {
+        if (!call.url.endsWith('/trash-batches')) return undefined
+        step += 1
+        if (step === 1) return first.promise
+        if (step === 2) return Promise.resolve({ ok: false, status: 500, json: async () => ({ error: 'permission denied' }) })
+        return jsonResponse(makeTrashPayload([batch]))
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      app.tab('回收站')
+      assert.ok(byData(app.tree(), 'data-cleanup-trash-loading', 'true'))
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-empty', 'true'), null)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-error', 'true'), null)
+
+      first.resolve(await jsonResponse(makeTrashPayload([])))
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-empty', 'true'), 'empty trash state')
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-loading', 'true'), null)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-error', 'true'), null)
+
+      byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-error', 'true'), 'trash error state')
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-error', 'true')), /没有权限/)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-empty', 'true'), null)
+
+      const retry = findElement(byData(app.tree(), 'data-cleanup-trash-error', 'true'), (node) => node.type === 'button' && textOf(node) === '重试')
+      assert.ok(retry, 'retry button exists on error state')
+      retry.props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-retry'), 'trash recovered after retry')
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-error', 'true'), null)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D4-T03 sorts batches newest-first, collapses by default, shows abnormal/pending counts, and uses host theme tokens only', async () => {
+    const older = makeTrashBatch('batch-old', '2025-01-01T00:00:00.000Z', 'E:\\work\\old', [{ path: 'old.log', size: 512 }])
+    const newer = makeTrashBatch('batch-new', '2026-12-28T02:00:00.000Z', 'E:\\work\\new', [
+      { path: 'out/report.txt', size: 512 },
+      { path: 'out/trace.log', size: 512 },
+    ])
+    let emptyAbnormal = false
+    const server = makePanelServer({
+      handle(call) {
+        if (!call.url.endsWith('/trash-batches')) return undefined
+        if (emptyAbnormal) return jsonResponse(makeTrashPayload([], { abnormal: 2, pending: 1 }))
+        return jsonResponse(makeTrashPayload([older, newer], { abnormal: 3, pending: 1 }))
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      app.tab('回收站')
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-new'), 'batches loaded')
+
+      const batchNodes = findAll(app.tree(), (node) => node.props && typeof node.props['data-cleanup-trash-batch'] === 'string')
+      assert.deepEqual(batchNodes.map((node) => node.props['data-cleanup-trash-batch']), ['batch-new', 'batch-old'])
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-new').props['aria-expanded'], false)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-old').props['aria-expanded'], false)
+      assert.equal(findAll(app.tree(), (node) => node.props && typeof node.props['data-cleanup-trash-file'] === 'string').length, 0)
+
+      const abnormal = textOf(byData(app.tree(), 'data-cleanup-trash-abnormal', 'true'))
+      assert.match(abnormal, /3/)
+      assert.match(abnormal, /1/)
+
+      byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-new').props.onClick()
+      app.mounted.flush()
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-new').props['aria-expanded'], true)
+      const fileNodes = findAll(app.tree(), (node) => node.props && typeof node.props['data-cleanup-trash-file'] === 'string')
+      assert.deepEqual(fileNodes.map((node) => node.props['data-cleanup-trash-file']), ['out/report.txt', 'out/trace.log'])
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-file', 'out/report.txt')), /512 B/)
+      assert.deepEqual(collectStyleViolations(byData(app.tree(), 'data-cleanup-trash-view', 'true')), [])
+
+      emptyAbnormal = true
+      byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-empty', 'true'), 'empty with abnormal counts')
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-abnormal', 'true')), /2/)
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-abnormal', 'true')), /1/)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D4-T04 defaults unchecked, supports single-batch file and select-all checkboxes, and disables other batches while one has selections', async () => {
+    const batchA = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [
+      { path: 'a1.log', size: 100 },
+      { path: 'a2.log', size: 200 },
+    ])
+    const batchB = makeTrashBatch('batch-b', '2026-12-27T02:00:00.000Z', 'E:\\work\\b', [
+      { path: 'b1.log', size: 300 },
+    ])
+    const server = makePanelServer({ trashBatches: makeTrashPayload([batchA, batchB]) })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      app.tab('回收站')
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-a'), 'batches ready')
+
+      byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-a').props.onClick()
+      byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-b').props.onClick()
+      app.mounted.flush()
+
+      const selectA = () => byData(app.tree(), 'data-cleanup-trash-select-batch', 'batch-a')
+      const selectB = () => byData(app.tree(), 'data-cleanup-trash-select-batch', 'batch-b')
+      const fileA1 = () => checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a1.log'))
+      const fileA2 = () => checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a2.log'))
+      const fileB1 = () => checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'b1.log'))
+
+      for (const box of [selectA(), selectB(), fileA1(), fileA2(), fileB1()]) {
+        assert.equal(box.props.checked, false)
+        assert.equal(box.props.disabled, false)
+      }
+
+      fileA1().props.onChange()
+      app.mounted.flush()
+      assert.equal(fileA1().props.checked, true)
+      assert.equal(fileA2().props.checked, false)
+      assert.equal(fileA2().props.disabled, false)
+      assert.equal(selectB().props.disabled, true)
+      assert.equal(fileB1().props.disabled, true)
+
+      selectB().props.onChange()
+      fileB1().props.onChange()
+      app.mounted.flush()
+      assert.equal(selectB().props.checked, false)
+      assert.equal(fileB1().props.checked, false)
+      assert.equal(fileA1().props.checked, true)
+
+      selectA().props.onChange()
+      app.mounted.flush()
+      assert.equal(selectA().props.checked, true)
+      assert.equal(fileA1().props.checked, true)
+      assert.equal(fileA2().props.checked, true)
+      assert.equal(selectB().props.disabled, true)
+
+      selectA().props.onChange()
+      app.mounted.flush()
+      assert.equal(selectA().props.checked, false)
+      assert.equal(fileA1().props.checked, false)
+      assert.equal(fileA2().props.checked, false)
+      assert.equal(selectB().props.disabled, false)
+      assert.equal(fileB1().props.disabled, false)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D4-T05 updates live selection count/bytes, clears via 取消选择, and keeps 恢复所选 disabled in D4 without posting /restore', async () => {
+    const batchA = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [
+      { path: 'a1.log', size: 1024 },
+      { path: 'a2.log', size: 512 },
+    ])
+    const batchB = makeTrashBatch('batch-b', '2026-12-27T02:00:00.000Z', 'E:\\work\\b', [
+      { path: 'b1.log', size: 64 },
+    ])
+    const server = makePanelServer({ trashBatches: makeTrashPayload([batchA, batchB]) })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      app.tab('回收站')
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-a'), 'batches ready')
+      byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-a').props.onClick()
+      byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-b').props.onClick()
+      app.mounted.flush()
+
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-clear', 'true').props.disabled, true)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, true)
+
+      checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a1.log')).props.onChange()
+      app.mounted.flush()
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 1 个 · 1\.0 KB/)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-clear', 'true').props.disabled, false)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, true)
+
+      checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a2.log')).props.onChange()
+      app.mounted.flush()
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 2 个 · 1\.5 KB/)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, true)
+      assert.equal(server.calls.some((call) => call.url.endsWith('/restore')), false)
+
+      byData(app.tree(), 'data-cleanup-trash-clear', 'true').props.onClick()
+      app.mounted.flush()
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-clear', 'true').props.disabled, true)
+      assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a1.log')).props.checked, false)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-select-batch', 'batch-b').props.disabled, false)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D4-T06 manual refresh clears selection, re-enables other batches, and displays updated batches', async () => {
+    const batchA = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [{ path: 'a1.log', size: 12 }])
+    const batchB = makeTrashBatch('batch-b', '2026-12-27T02:00:00.000Z', 'E:\\work\\b', [{ path: 'b1.log', size: 24 }])
+    const batchC = makeTrashBatch('batch-c', '2026-12-28T03:00:00.000Z', 'E:\\work\\c', [{ path: 'c1.log', size: 36 }])
+    let refreshed = false
+    const server = makePanelServer({
+      handle(call) {
+        if (!call.url.endsWith('/trash-batches')) return undefined
+        return jsonResponse(makeTrashPayload(refreshed ? [batchC, batchB] : [batchA, batchB]))
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      app.tab('回收站')
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-a'), 'initial batches')
+      byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-a').props.onClick()
+      app.mounted.flush()
+      checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a1.log')).props.onChange()
+      app.mounted.flush()
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-select-batch', 'batch-b').props.disabled, true)
+
+      refreshed = true
+      byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-c'), 'refreshed batches')
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-batch', 'batch-a'), null)
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-select-batch', 'batch-b').props.disabled, false)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D4-T07 closing and reopening the panel clears selection, resets expansion, and fetches fresh batches on next trash visit', async () => {
+    const batchA = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\a', [{ path: 'a1.log', size: 12 }])
+    const server = makePanelServer({ trashBatches: makeTrashPayload([batchA]) })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      app.tab('回收站')
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-a'), 'batch loaded')
+      byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-a').props.onClick()
+      app.mounted.flush()
+      checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'a1.log')).props.onChange()
+      app.mounted.flush()
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 1 个/)
+
+      app.emitWindow('keydown', { key: 'Escape' })
+      assert.equal(app.tree(), null)
+
+      app.openWithoutSession()
+      const currentTab = findElement(app.tree(), (node) => node.type === 'button' && node.props.role === 'tab' && node.props['aria-selected'] === true)
+      assert.equal(textOf(currentTab), '分析详情')
+
+      app.tab('回收站')
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-a'), 'batch reloaded')
+      const listCalls = server.calls.filter((call) => call.url.endsWith('/trash-batches'))
+      assert.equal(listCalls.length, 2)
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-toggle', 'batch-a').props['aria-expanded'], false)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('D4-T08 generation guard ignores stale refresh responses/errors and responses arriving after panel close', async () => {
+    const d = [deferred(), deferred(), deferred(), deferred(), deferred(), deferred()]
+    let callIndex = 0
+    const server = makePanelServer({
+      handle(call) {
+        if (!call.url.endsWith('/trash-batches')) return undefined
+        const current = d[callIndex++]
+        return current ? current.promise : jsonResponse(makeTrashPayload([makeTrashBatch('batch-final', '2026-12-28T09:00:00.000Z', 'E:\\work\\final', [{ path: 'f.log', size: 1 }])]))
+      },
+    })
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = server.fetch
+    const app = makeInteractivePanel()
+    try {
+      app.openWithoutSession()
+      app.tab('回收站')
+      byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+      app.mounted.flush()
+
+      d[1].resolve(await jsonResponse(makeTrashPayload([makeTrashBatch('batch-new', '2026-12-28T04:00:00.000Z', 'E:\\work\\new', [{ path: 'n.log', size: 2 }])])))
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-new'), 'newer response rendered')
+
+      d[0].resolve(await jsonResponse(makeTrashPayload([makeTrashBatch('batch-stale', '2026-12-28T01:00:00.000Z', 'E:\\work\\stale', [{ path: 's.log', size: 2 }])])))
+      await tick(20)
+      assert.ok(byData(app.tree(), 'data-cleanup-trash-batch', 'batch-new'))
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-batch', 'batch-stale'), null)
+
+      byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+      app.mounted.flush()
+      byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+      app.mounted.flush()
+      d[3].resolve(await jsonResponse(makeTrashPayload([makeTrashBatch('batch-ok', '2026-12-28T05:00:00.000Z', 'E:\\work\\ok', [{ path: 'o.log', size: 3 }])])))
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-ok'), 'latest ok rendered')
+      d[2].reject(new Error('late network error'))
+      await tick(20)
+      assert.ok(byData(app.tree(), 'data-cleanup-trash-batch', 'batch-ok'))
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-error', 'true'), null)
+
+      byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+      app.mounted.flush()
+      app.emitWindow('keydown', { key: 'Escape' })
+      assert.equal(app.tree(), null)
+      d[4].resolve(await jsonResponse(makeTrashPayload([makeTrashBatch('batch-closed', '2026-12-28T06:00:00.000Z', 'E:\\work\\closed', [{ path: 'c.log', size: 4 }])])))
+      await tick(20)
+      assert.equal(app.tree(), null)
+
+      app.openWithoutSession()
+      app.tab('回收站')
+      d[5].resolve(await jsonResponse(makeTrashPayload([makeTrashBatch('batch-fresh', '2026-12-28T07:00:00.000Z', 'E:\\work\\fresh', [{ path: 'r.log', size: 5 }])])))
+      await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', 'batch-fresh'), 'reopened fresh batch')
+      assert.equal(byData(app.tree(), 'data-cleanup-trash-batch', 'batch-closed'), null)
+    } finally {
+      app.mounted.unmount()
+      globalThis.fetch = originalFetch
+    }
+  })
 })

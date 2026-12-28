@@ -57,7 +57,7 @@ export function renderTabs(tab, setTab) {
     role: 'tablist',
     'data-cleanup-tabs': 'true',
     style: { display: 'inline-flex', alignItems: 'center', padding: 4, borderRadius: T.radiusLg, background: T.modulePlatform },
-  }, tabButton('current', '分析详情'), tabButton('sessions', '全部会话'))
+  }, tabButton('current', '分析详情'), tabButton('sessions', '全部会话'), tabButton('trash', '回收站'))
 }
 
 export function renderCurrentView({
