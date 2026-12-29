@@ -24,7 +24,7 @@ DSH 插件 **会话清扫**（**Session tidy**，包名 `@2x-8i11/dsh-session-ti
 - 默认保持零运行时依赖，避免为简单功能引入第三方库。
 - 当成熟第三方库能够显著降低实现复杂度、维护成本或安全风险时，可在评估兼容性、许可证、包体积及维护状态后，经用户确认引入。
 - 构建、测试等开发依赖按需引入，不增加宿主运行负担。
-- 客户端 TypeScript 模块使用独立严格类型检查（`tsconfig.typecheck.json`，`npm run typecheck`）；修改客户端 TypeScript 文件后运行 `npm run typecheck`。客户端构建产物仍由 esbuild 统一生成，类型检查只做静态检查，不生成 JavaScript、声明文件或 `tsbuildinfo`，也不替代业务测试及构建一致性检查。
+- `npm run typecheck` 使用 `tsconfig.typecheck.json` 独立执行严格静态检查，当前入口仅为 `src/client/**/*.ts`，不生成 JavaScript、声明文件或 `tsbuildinfo`。首次引入客户端 JSX（`.tsx`）或宿主 `.ts` 时，须同步补齐相应的类型检查、构建、测试、CI 与发布验证。
 - 禁止以弱化严格检查配置的方式绕过类型错误（如 `strict: false`、`noCheck`、`skipLibCheck: true`、`@ts-nocheck` 或无依据的 `@ts-ignore`）；现有 JavaScript 文件不强制迁移。
 - Node.js 支持范围跟随项目所兼容的 DSH 官方发布版本，以官方 `@deepseek-ai/dsh` 包的 `engines.node` 为依据。调整宿主兼容范围或发布新版本时，同步核对 `package.json`、锁文件、开发文档及 CI 测试矩阵。未经确认，不自动提高最低版本要求。
 
@@ -39,7 +39,8 @@ DSH 插件 **会话清扫**（**Session tidy**，包名 `@2x-8i11/dsh-session-ti
 
 ## 构建与测试
 
-- 宿主无需构建。客户端按面板、设置、图标、主题、API 等拆分 ES 模块，由[构建脚本](scripts/build-client.mjs)用开发依赖 `esbuild` 打包到 `dist/client.js`。修改 `src/client/*` 后运行 `npm run build` 更新产物，或用 `npm run build:check` 校验产物；修改客户端 TypeScript 文件后同时运行 `npm run typecheck`。`npm run check` 检查产物存在与宿主导出。
+- 当前宿主 JavaScript 入口 `src/index.js` 可直接加载。可按需引入宿主 TypeScript 类型检查以及编译或打包，确保发布产物可在受支持的 Windows、Linux 环境中由相应版本的 DSH 和 Node.js 加载。
+- 客户端按面板、设置、图标、主题、API 等拆分 ES 模块，由[构建脚本](scripts/build-client.mjs)用开发依赖 `esbuild` 打包到 `dist/client.js`。修改 `src/client/*` 后运行 `npm run build` 更新产物，或用 `npm run build:check` 校验产物。修改客户端 TypeScript 文件后同时运行 `npm run typecheck`。`npm run check` 检查产物存在与宿主导出。
 - 测试逐文件直跑（`node test/<file>.test.js`），按风险选最小充分范围。
   - 纯文案或样式：`node --test-name-pattern="..." test/client.test.js`。
   - 客户端交互：`node test/client.test.js`，以最小 React 运行时执行 bundle。
