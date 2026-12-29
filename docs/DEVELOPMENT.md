@@ -22,7 +22,7 @@
 | [src/client/api.js](../src/client/api.js)、[src/client/panel/format.js](../src/client/panel/format.js)、[src/client/panel/dialogs.js](../src/client/panel/dialogs.js) | 回收站列表与恢复请求封装、选择指纹与回执校验、统一时间格式，以及恢复确认对话框的直接渲染和焦点陷阱。 |
 | [src/preferences.js](../src/preferences.js) | `panel` / `analysis` 偏好默认值、校验与原子写入；`readModelCatalog`；`checkFixedRoute`。 |
 | [src/client/](../src/client/) → [dist/client.js](../dist/client.js) | 客户端拆分为多个 ES 模块（`index.js`、`constants.js`、`theme.js`、`icons.js`、`api.js`、`store.js`、`entries.js`、`panel/*`、`settings/*`），由 [scripts/build-client.mjs](../scripts/build-client.mjs)（`esbuild` devDependency）打包为 `window.__ModuleLoader__.load({ id: '@2x-8i11/dsh-session-tidy', factory })` 形式；末尾暴露 `__test` 供测试调用。 |
-| [test/](../test/) | 7 个 `node:test` 测试文件，详见[测试](#9-测试)。 |
+| [test/](../test/) | 8 个 `node:test` 测试文件，详见[测试](#9-测试)。 |
 | [locale/zh.json](../locale/zh.json)、[locale/en.json](../locale/en.json) | 插件详情页元数据标题/简介（不是界面 i18n）。 |
 | [cordis.patch.yml](../cordis.patch.yml)、[icon.svg](../icon.svg) | bundle 插入 `id: session-tidy` 的宿主行；插件图标。 |
 | [CHANGELOG.md](../CHANGELOG.md)、[package.json](../package.json) | 版本变更与包元数据（`type: module`，无运行时 npm 依赖）。 |
@@ -266,9 +266,9 @@
 
 ## 7. 依赖与宿主服务
 
-- 项目采用纯 ESM，零运行时 npm 依赖。宿主无需构建，客户端使用 `esbuild` 打包。`package.json` 的 `engines.dsh` 为 `>=0.4.0-rc.1 <0.5.0`。Node.js 支持范围依据官方 `@deepseek-ai/dsh` 包的 `engines.node`，为 `^24.22.3 || >=26.13.1`，即 24.x 从 24.22.3 起，或 26.13.1 及以上。
+- 项目采用纯 ESM，零运行时 npm 依赖。宿主无需构建，客户端使用 `esbuild` 打包，另以精确锁定的开发依赖 `typescript` 6.0.3 做独立严格类型检查（不参与运行时和打包）。`package.json` 的 `engines.dsh` 为 `>=0.4.0-rc.1 <0.5.0`。Node.js 支持范围依据官方 `@deepseek-ai/dsh` 包的 `engines.node`，为 `^24.22.3 || >=26.13.1`，即 24.x 从 24.22.3 起，或 26.13.1 及以上。
 - 定时工作流 `.github/workflows/check-dsh-node-engine.yml`（每周一 UTC 02:17 定时运行，并支持手动触发）调用零依赖脚本 `scripts/check-dsh-node-engine.mjs` 查询 npm Registry 中 `@deepseek-ai/dsh` 落在 `engines.dsh` 兼容范围内的最新官方版本（排除 `0.5.x` 等范围外预览版）。退出码：`0` 表示一致，`2` 表示检测到变化（写入 Job Summary 并输出警告注释，通过 Actions 失败通知提醒），`1` 表示检测执行失败（网络/HTTP/JSON 异常、配置缺失或无兼容版本）。该任务仅做只读检测与提醒，绝不自动修改文件或升级依赖；收到变化提醒后需人工评估，并同步核对 `package.json`、`package-lock.json`、`docs/DEVELOPMENT.md` 与 `.github/workflows/ci.yml`。
-- 发布工作流 `.github/workflows/publish.yml` 在 GitHub Release `published` 时触发，绑定受限的 GitHub Environment `npm-publish`（仅允许 `v*` 标签部署），通过 npm OIDC Trusted Publishing（`id-token: write`，不使用 `NPM_TOKEN` Secret，`setup-node` 不配置 `registry-url`）自动发布。执行前校验 Release tag 与 `v<package.json.version>` 一致，并依次运行 `npm ci`、`npm run check`、`npm run build:check`、`npm test` 和工作区洁净检查，随后执行 `npm publish --provenance --access public`（预发布 Release 或版本号含 `-` 时附加 `--tag next`）。npmjs.com 的 Trusted Publisher 须绑定仓库 `2x-8i11/dsh-session-tidy`、工作流 `publish.yml` 和环境 `npm-publish`。
+- 发布工作流 `.github/workflows/publish.yml` 在 GitHub Release `published` 时触发，绑定受限的 GitHub Environment `npm-publish`（仅允许 `v*` 标签部署），通过 npm OIDC Trusted Publishing（`id-token: write`，不使用 `NPM_TOKEN` Secret，`setup-node` 不配置 `registry-url`）自动发布。执行前校验 Release tag 与 `v<package.json.version>` 一致，并依次运行 `npm ci`、`npm run typecheck`、`npm run check`、`npm run build:check`、`npm test` 和工作区洁净检查，随后执行 `npm publish --provenance --access public`（预发布 Release 或版本号含 `-` 时附加 `--tag next`）。npmjs.com 的 Trusted Publisher 须绑定仓库 `2x-8i11/dsh-session-tidy`、工作流 `publish.yml` 和环境 `npm-publish`。
 - 客户端只 `require('react')`。标题栏和侧边栏会话菜单共用内联 SVG 的 SparkleIcon。归档筛选、排序方向和菜单对勾的内联 SVG 来自 DSH ui-primitives 的 Regular 图稿，名称分别为 `sliders-two-outline`、`chevrons-up-down-outline` 和 `check-outline`。参见[图标源码](../src/client/icons.js)。
 - 宿主通过 `ctx.get` / `ctx.inject` 按需使用：`tools`、`webServer`、`connection`、`llm`、`sessions`、`sessionQuery`、`agents`、`agentDefaultModel`、`workspaceRegistry`、`storageDomain`（`session_projcache`）与可选 `logger`。缺服务时大多有优雅降级：没有 `llm` → 「宿主没有可用的模型服务（llm 未挂载）」；没有 `webServer` → 路由不可用并记警告；没有 `sessionQuery` 且非 live → 深度退回基础；没有 `tools` → 工具不注册。
 - 浏览器端除同源 HTTP 路由外，只有底部兜底需要 `remote.session` 命名空间（`@deepseek-ai/dsh-api-session-controller`，Web 端默认装配）。没有该通道时，点击底部入口会显示不可发送的提示。
@@ -310,12 +310,13 @@ dsh plugin --profile desktop add "link:$PWD"
 
 ```sh
 npm ci
+npm run typecheck
 npm run check
 npm run build:check
 npm test
 ```
 
-`npm ci` 按锁文件安装开发依赖。`npm run check` 检查客户端产物存在，并验证宿主入口能加载且导出 `name` 与 `apply`。`npm run build:check` 比对重新构建的客户端与仓库里的 bundle。`npm test` 依次运行以下 7 个文件，也可用 `node test/<文件名>.test.js` 单独执行。
+`npm ci` 按锁文件安装开发依赖。`npm run typecheck` 使用本地 `typescript` 与 `tsconfig.typecheck.json` 对 `src/client/**/*.ts` 做严格静态类型检查，不生成任何文件。`npm run check` 检查客户端产物存在，并验证宿主入口能加载且导出 `name` 与 `apply`。`npm run build:check` 比对重新构建的客户端与仓库里的 bundle。`npm test` 依次运行以下 8 个文件，也可用 `node test/<文件名>.test.js` 单独执行。
 
 | 测试文件 | 覆盖范围 |
 |---|---|
@@ -326,8 +327,9 @@ npm test
 | [plugin.test.js](../test/plugin.test.js) | 宿主工具、HTTP 路由与清理校验、回收站列表与恢复路由、逐请求准入、精确路径零移动、脱敏诊断、64 KiB 正文上限与 413（含真实 localhost 超限请求） |
 | [client.test.js](../test/client.test.js) | 最小 React 运行时中的面板、设置与确认交互；三页签与回收站浏览、单批选择、恢复确认键盘/焦点、成功/部分/失败/待核实/拒绝/未知回执、提交刷新与失败重试、确认失效、单飞锁及迟到响应保护；v0.8.2 新增 A01–E04 共 32 项业务场景与 F01–F08 提示框视口定位、H01–H07 提示框自然高度/内部滚动/鼠标桥接/键盘滚动/相邻禁用行与迟到滚动回归、G01–G08 提交校验性能与安全回归共 23 项返工场景 |
 | [check-dsh-node-engine.test.js](../test/check-dsh-node-engine.test.js) | DSH 与 Node.js 兼容范围检查脚本 |
+| [typecheck.test.ts](../test/typecheck.test.ts) | 独立类型检查工程回归 TS01–TS22：本地编译器与锁定依赖一致、独立配置与命令、严格诊断（TS2322/TS2741/TS7006/TS18047/TS2345/TS2307）、TS 引用 JS 边界、无额外输出、bundle 哈希不变、CI/发布门禁与 npm test 接入 |
 
-涉及工作区和回收站的测试使用临时数据。当前验收基线（0.8.2 返工后）：`npm test` 共 527 项，525 pass、0 fail、2 skipped；测试数量变化时应重新核对本基线。
+涉及工作区和回收站的测试使用临时数据。当前验收基线（0.8.2）：`npm test` 共 551 项，549 pass、0 fail、2 skipped（Windows 下保留两项 POSIX 专属路径跳过）；测试数量变化时应重新核对本基线。
 
 ## 10. 排错
 
@@ -478,7 +480,7 @@ npm test
 - [src/client/panel/restoreSelection.ts](../src/client/panel/restoreSelection.ts) 承载恢复选择相关的纯逻辑：路径可显示性判断、文件禁用原因与全选资格、请求正文 UTF-8 字节计算及缓存、选择状态派生、选择状态转移和提交前校验。模块不直接操作 React 状态、DOM、HTTP 或文件系统，浏览器的请求大小计算使用 `TextEncoder`，不使用 Node.js `Buffer`。
 - [src/client/panel/restoreTooltip.ts](../src/client/panel/restoreTooltip.ts) 承载提示框定位纯函数：`positionRestoreTooltip` 接收触发元素矩形、提示框实际宽高、视口尺寸及可选的边距/间距，返回 `left`、`top`、`maxWidth`、`maxHeight`、`placement`（`top` / `bottom`）与 `scrollable`；类型包括 `RestoreTooltipRect`、`RestoreTooltipSize`、`RestoreTooltipViewport`、`RestoreTooltipPositionInput`、`RestoreTooltipPosition`。Hook 通过提示框 ref 的 `getBoundingClientRect` 在布局阶段测量实际宽高，不依赖固定行数或硬编码高度推断。
 - 类型以只读输入和明确联合类型为主：`TrashFile` / `TrashBatchInput`（回收站文件与批次描述）、`RestoreRequest`、`RestoreSelectionState`、`RestoreSizeCache`、`RestoreRequestMetrics`（请求容量计算结果）、`FileDisableReason`（`path-unavailable` / `other-batch` / `request-limit`）、`SelectAllDisableReason`（`empty` / `all-unavailable` / `other-batch` / `select-all-limit`）、`RestoreFileSelectionState` / `BatchSelectionState` / `TrashSelectionView`（选择状态派生结果）与 `RestoreSubmissionValidation`。不使用无意义 `any`、类型断言或 `ts-ignore`。
-- 新增 `.ts` 模块由现有 [scripts/build-client.mjs](../scripts/build-client.mjs) 的 esbuild 构建从原有 JavaScript 入口直接打包，`dist/client.js` 输出方式不变；不迁移现有 `.js` 模块，不新增运行时或开发依赖。项目当前没有独立的 TypeScript 类型检查脚本，构建通过只说明转译与打包成功。
+- 新增 `.ts` 模块由现有 [scripts/build-client.mjs](../scripts/build-client.mjs) 的 esbuild 构建从原有 JavaScript 入口直接打包，`dist/client.js` 输出方式不变；不迁移现有 `.js` 模块，不新增运行时依赖。项目提供独立严格类型检查：`npm run typecheck` 使用本地 `typescript` 6.0.3 与 `tsconfig.typecheck.json` 对 `src/client/**/*.ts` 做静态检查，不产出文件；esbuild 构建通过只说明转译与打包成功，两者都不能替代业务测试。
 
 ### 13.2 选择资格、禁用原因与全选
 
@@ -516,4 +518,37 @@ npm test
 ### 13.6 验收与测试覆盖
 
 - [test/client.test.js](../test/client.test.js) 保留原有测试并新增 55 项场景：A01–A08 不可安全显示路径保护与提示、B01–B07 请求正文 UTF-8 字节边界（使用独立 `Buffer.byteLength(JSON.stringify({ batchId, root, paths }), 'utf8')` 验证测试数据与实际请求）、C01–C09 动态选择与全选保护、D01–D04 交互提示、E01–E04 恢复提交与异常分类、F01–F08 提示框视口定位（下方充足、上下翻转、左右/窄窗口边界、实际高度、键盘交互、resize/scroll 与监听清理）、H01–H07 提示框自然高度跨缩放保持、内部滚动不关闭、鼠标跨越间隙与计时器、键盘滚动与 Escape、返回触发元素取消延迟关闭、连续禁用行不抢占可滚动提示与迟到内部滚动不取消关闭、G01–G08 提交校验性能与安全回归（大规模合法选择、集合不一致、重复路径、快照顺序、安全分类、字节边界、线性访问量与单次序列化）。选择边界用例由多条合理长度的路径构造，避免依赖超长文件名。
-- 本次仅完成自动化测试（最小 React 运行时中的 bundle 交互与模拟 HTTP），未在真实 DSH 界面验证悬停、键盘焦点、滚动容器裁切和主题效果；真实界面验收需另行进行。项目未提供独立 TypeScript 类型检查机制，未执行独立 `tsc` 类型检查；`npm run build` 仅验证 esbuild 转译与打包成功。
+- 本次仅完成自动化测试（最小 React 运行时中的 bundle 交互与模拟 HTTP），未在真实 DSH 界面验证悬停、键盘焦点、滚动容器裁切和主题效果；真实界面验收需另行进行。项目现已提供独立 TypeScript 类型检查（见 §14），`npm run typecheck` 覆盖现有客户端 TypeScript 模块；它仅做静态检查，不替代上述业务测试与 `npm run build:check` 的 esbuild 构建一致性验证。
+
+## 14. 独立类型检查（TypeScript）
+
+### 14.1 目的与依赖
+
+- 目的：在 esbuild 转译/打包之外，由 TypeScript 编译器独立执行严格静态类型检查，尽早发现类型错误，并让类型错误阻止 CI 与 npm 发布。构建仍由 [scripts/build-client.mjs](../scripts/build-client.mjs) 使用 esbuild 完成，TypeScript 编译器只做 `noEmit` 检查，不生成 JavaScript、声明文件或 `tsbuildinfo`，不改变宿主加载方式和客户端运行时。
+- 开发依赖：`typescript` 精确锁定 `6.0.3`（Apache-2.0，官方稳定版，Node.js >=14.17，兼容项目 `^24.22.3 || >=26.13.1`），记录在 `package.json` 的 `devDependencies`，仅本地开发与 CI 类型检查使用；不引入 `@types/node`、`@types/react`、`ts-node`、`tsx` 或额外类型检查/测试框架，也不增加运行时依赖。选择 6.0.3 而非最新稳定版 7.1.2：7.1.2 会引入 22 个平台二进制传递依赖；6.0.3 为稳定版且零传递依赖，支持所需编译参数，锁文件变更最小。升级前需重新评估兼容性、锁文件与 [test/typecheck.test.ts](../test/typecheck.test.ts)。
+- 项目当前仍为零运行时依赖。`test/typecheck.test.ts` 继续由 Node.js 原生 TypeScript 执行能力直接运行，不纳入浏览器端 `tsconfig.typecheck.json`。
+
+### 14.2 配置（tsconfig.typecheck.json）
+
+`tsconfig.typecheck.json` 只检查 `src/client/**/*.ts`，排除 `node_modules` 与 `dist`：
+
+- `target: ES2022` / `module: ESNext` / `moduleResolution: Bundler` / `lib: ["ES2022","DOM"]`：与现有 esbuild 的 es2022 浏览器构建目标和客户端纯逻辑环境一致；DOM 提供 `TextEncoder` 等浏览器类型。
+- `types: []`：不向客户端 TS 模块引入 Node.js 全局类型。
+- `strict: true`、`noCheck` 未启用、`skipLibCheck: false`：启用完整严格检查；`noEmit: true`、`incremental: false`：不生成 JavaScript、声明文件或 `tsbuildinfo`。
+- `allowJs: true` + `checkJs: false`：允许 TS 引用现有 JS 模块（如 `restoreSelection.ts` 引用 `../../diagnostics.js`），不对现有 JS 做全量严格检查。
+- `allowImportingTsExtensions: true`：允许显式导入 `.ts` 模块；`isolatedModules: true`、`verbatimModuleSyntax: true`、`forceConsistentCasingInFileNames: true`、`noFallthroughCasesInSwitch: true`：与 esbuild 单文件转译和跨平台文件名大小写约束兼容。
+- 不新增根 `tsconfig.json`，避免影响 esbuild；首期不启用 `noUncheckedIndexedAccess` / `exactOptionalPropertyTypes`。
+
+### 14.3 使用与开发流程
+
+- 修改客户端 TypeScript 文件后运行 `npm run typecheck`；该命令调用项目本地 `tsc --project tsconfig.typecheck.json`，新增的 `src/client/**/*.ts` 会自动纳入检查。
+- 新增客户端 TypeScript 模块可使用 `.ts` 扩展名显式导入，继续通过现有客户端入口与 esbuild 构建脚本打包。修改客户端源码后仍需运行 `npm run build` 更新 `dist/client.js`，并用 `npm run build:check` 验证产物一致。
+- 类型检查通过不代表业务测试通过；仍需运行对应业务测试或 `npm test`，以及 `npm run check` 与 `npm run build:check`。原有 JavaScript 模块继续使用 JavaScript，不强制迁移；不为通过类型检查而改动业务逻辑、弱化配置或添加无依据忽略指令。
+
+### 14.4 CI、发布与验收测试
+
+- `.github/workflows/ci.yml` 在 `npm ci` 之后、`npm run check` 之前新增独立步骤 `Type check TypeScript modules`（`npm run typecheck`），适用于现有 Ubuntu/Windows 与 Node.js `24.22.3`/`24.x`/`26.13.1`/`26.x` 全矩阵。
+- `.github/workflows/publish.yml` 同样在 `npm ci` 后、`npm run check` 前执行 `npm run typecheck`，类型错误会阻止后续构建一致性检查、测试、工作区干净检查与 npm 发布；OIDC Trusted Publishing、权限、环境、action 固定版本和发布逻辑保持不变。
+- 本地验证顺序与 CI 一致：`npm ci` → `npm run typecheck` → `npm run check` → `npm run build:check` → `npm test`。
+- 新增 [test/typecheck.test.ts](../test/typecheck.test.ts) 共 22 项工程回归测试 TS01–TS22：本地编译器与锁文件一致、独立命令、严格配置解析、既有 TS 模块纳入、新增嵌套 TS 自动纳入、DOM/严格类型检查、TS2322/TS2741/TS7006/TS18047/TS2345/TS2307 诊断、TS 引用 JS 且不严格检查 JS、不生成 JS/声明/tsbuildinfo、`dist/client.js` 哈希不变、仅开发依赖、CI/发布门禁与 `npm test` 接入。该文件由 Node.js 直接执行，不纳入 `tsconfig.typecheck.json`。
+- 当前验收基线（0.8.2）：`npm test` 共 551 项，549 pass、0 fail、2 skipped（Windows 下保留两项 POSIX 专属路径跳过）。

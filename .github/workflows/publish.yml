@@ -50,6 +50,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Type check TypeScript modules
+        run: npm run typecheck
+
       - name: Check host exports and client bundle presence
         run: npm run check
 

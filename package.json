@@ -54,8 +54,9 @@
     "build": "node scripts/build-client.mjs",
     "build:watch": "node scripts/build-client.mjs --watch",
     "build:check": "node scripts/build-client.mjs --check",
+    "typecheck": "tsc --project tsconfig.typecheck.json",
     "check": "node --input-type=module -e \"import fs from 'node:fs'; if (!fs.existsSync('./dist/client.js')) throw new Error('missing dist/client.js; run npm run build'); import('./src/index.js').then(m => { if (!m.name || typeof m.apply !== 'function') throw new Error('host half must export name and apply'); console.log('ok: ' + m.name) })\"",
-    "test": "node test/ledger.test.js && node test/trash.test.js && node test/preferences.test.js && node test/analyze.test.js && node test/plugin.test.js && node test/client.test.js && node test/check-dsh-node-engine.test.js"
+    "test": "node test/ledger.test.js && node test/trash.test.js && node test/preferences.test.js && node test/analyze.test.js && node test/plugin.test.js && node test/client.test.js && node test/check-dsh-node-engine.test.js && node test/typecheck.test.ts"
   },
   "dsh": {
     "manifestVersion": 1,
@@ -70,6 +71,7 @@
     }
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "typescript": "6.0.3"
   }
 }
