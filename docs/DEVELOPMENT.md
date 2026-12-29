@@ -553,3 +553,47 @@ npm test
 - 本地验证顺序与 CI 一致：`npm ci` → `npm run typecheck` → `npm run check` → `npm run build:check` → `npm test`。
 - 新增 [test/typecheck.test.ts](../test/typecheck.test.ts) 共 22 项工程回归测试 TS01–TS22：本地编译器与锁文件一致、独立命令、严格配置解析、既有 TS 模块纳入、新增嵌套 TS 自动纳入、DOM/严格类型检查、TS2322/TS2741/TS7006/TS18047/TS2345/TS2307 诊断、TS 引用 JS 且不严格检查 JS、不生成 JS/声明/tsbuildinfo、`dist/client.js` 哈希不变、仅开发依赖、CI/发布门禁与 `npm test` 接入。该文件由 Node.js 直接执行，不纳入 `tsconfig.typecheck.json`。
 - 当前验收基线（0.8.2）：`npm test` 共 551 项，549 pass、0 fail、2 skipped（Windows 下保留两项 POSIX 专属路径跳过）。
+
+## 15. 真实 DSH 双平台集成测试
+
+### 15.1 目的与边界
+
+- [test/integration/](../test/integration/) 是独立于根目录开发依赖的长期集成测试工具链：在 GitHub Actions 的 Windows 与 Linux 托管运行器上，从指定插件源码提交生成唯一候选包，再分别安装到完全隔离的临时 DSH 实例，验证真实宿主加载、工具注册、只读 HTTP 路由、真实 Chromium 客户端、冷启动以及运行时独立性。它不开发业务功能，不改插件运行时依赖，不进入正式 npm 包的发布文件清单。
+- 工作流 [.github/workflows/dsh-integration.yml](../.github/workflows/dsh-integration.yml) 仅支持 `workflow_dispatch`，参数 `plugin_sha` 是必填的 40 位小写 Git 提交 SHA，首次默认 `fd1ae5b7bde9d097130ae1a7d29f056e167319d1`。权限只有 `contents: read`，所有 Actions 固定完整 commit SHA，checkout 禁用持久凭据，矩阵 `fail-fast: false`；不包含 npm publish、Release、推送或 `continue-on-error`。
+- 执行链：`infrastructure-test`（校验输入、安装工具、通过 `environment-record.ts` 生成规范环境记录、类型检查、T01–T37 / S01–S34 回归、生成并校验原始证据清单，再经白名单 staging 上传）→ `package`（在独立检出中验证版本与提交、`npm ci`、类型检查、构建/入口检查、实际 `npm pack --json`，仅生成一次候选包并上传）→ `integration`（Windows/Linux 各下载同一候选包、重算 SHA-256、真实安装与验证）→ `summary`（即使上游失败也执行，检查所有必需 Job、用例、哈希、JSON 结构与证据完整性，未全部通过则以失败退出）。全部证据 Artifact 保留 30 天。
+- Artifact 只按当前 `github.run_id` 与 `github.run_attempt` 的精确名称下载/上传，summary 只读取固定目录，不按目录前缀自动挑选；因此只支持完整重跑。只重跑失败 Job 的部分重跑无法为本 Attempt 提供全部精确名称 Artifact，会安全失败并给出缺失/绑定诊断，不会跨 Attempt 混用旧证据。`workflowSha`、候选 `sourceSha` 与候选包 `candidateSha256` 分开绑定；package Job 输出缺失时 summary 必须失败，不能回退为 Artifact 自报哈希。
+
+### 15.2 工具依赖与配置
+
+- [test/integration/package.json](../test/integration/package.json) 与独立 [package-lock.json](../test/integration/package-lock.json) 精确锁定：`@deepseek-ai/dsh@0.4.0-rc.1`（npm registry 当前 `latest` 且满足 `engines.dsh` 与 `engines.node`；同一版本用于两平台）、`playwright@1.66.1`、`pnpm@11.29.1`（DSH `plugin` 命令转发所需，不全局安装）、`typescript@6.0.3`、`yaml@2.9.1`、`@types/node@24.19.5`。运行时仍为零 npm 依赖。
+- [test/integration/tsconfig.json](../test/integration/tsconfig.json) 独立设置 `strict: true`、`noEmit: true`、`types: ["node"]`、`lib: ["ES2023", "DOM"]`（Playwright 类型需要 DOM）、`skipLibCheck: false`、`incremental: false`，只检查 `test/integration/*.ts`，不生成 JS、声明或 `tsbuildinfo`。现有浏览器端 `tsconfig.typecheck.json` 不纳入这些 Node.js 测试脚本。
+- 本地独立工具命令：
+
+```sh
+cd test/integration
+npm ci
+npm run typecheck
+npm test
+npm run validate:workflow
+```
+
+- `infra-cases.ts` 是基础设施用例的单一事实来源：T01–T37 与 S01–S34 的编号、名称、分组只在此定义，测试执行计划、fixture 和 `summarize.ts` 必需用例清单均从它派生；`integration.test.ts` 的 `infraTest(id, run)` 不再携带重复名称参数；运行时校验重复、缺失实现、未声明注册和缺失执行结果。该模块无依赖、无副作用，不加载 `node:test`、Playwright 或 DSH，保证 package/summary Job 不安装集成工具依赖也能导入。
+- `integration.test.ts` 覆盖 T01–T26 既有回归、T27–T37 及 S01–S34 异常场景：跨平台/跨 Run/跨 Attempt/跨提交证据绑定、PNG 结构、基础设施原始日志、可信 Job 输出缺失、JSON Authorization 与多 Cookie 脱敏、白名单 staging 与链接越界、冷启动进程/端口/浏览器前置条件、自定义 `DSH_HOME` 重叠、`resolve` 后目标变化与 F02 可观测事实、完整 `GET /retention` sweep 状态与延迟宿主日志、跨平台单行 Node 环境入口（含 Windows PowerShell 真实解析与执行）、规范 `process.arch`/`process.platform` 环境记录、结构化 JSON 脱敏与幂等性、嵌套 Cookie/Authorization 脱敏、安全布尔/计数字段（`credentialKeysPassed`/`credentialKeyCount`）保真、非法 JSON/超深结构安全拒绝、完整 raw→staging→summary→staging 链路与重算清单仍拒绝的语义破坏反例，以及单一用例名称来源校验。基础设施测试可用临时 fixture、伪 HTTP 响应和测试子进程；它们不替代真实 DSH 验证。
+- 基础设施测试的 CLI 子进程仅继承运行所需的系统环境和显式 fixture 输入。工作流元数据由测试进程保留，用于生成基础设施结果。Actions 文件命令仅在测试显式指定独立临时文件时可用。Windows 证据结构和旧版脱敏反例始终使用可移植 fixture 本地验证。
+
+### 15.3 候选包与真实 DSH 隔离机制
+
+- `prepare-package.ts` 必须从包含 `.git` 的干净独立源码目录运行：校验 `HEAD` 完全等于 `--expected-sha`、版本 `0.8.2`、`git status` 前后干净，依次执行 `npm ci`、`npm run typecheck`、`npm run build:check`、`npm run check`，实际执行一次 `npm pack --json`（不得用 `--dry-run` 代替），把 `.tgz` 输出到源码外并计算 SHA-256。候选包会被解压检查必要文件、导出、宿主运行时依赖、locale、图标及禁止进入发布包的开发/凭据文件。包 Job 通过 Job Output 向下游传递可信的 SHA-256 与源码 SHA；下游必须重新计算 `.tgz` 哈希并严格比较。
+- `run-integration.ts` 只在 OS 临时目录下创建本次运行根，所有 `DSH_HOME`、profile、`HOME`/`USERPROFILE`、`APPDATA`/`LOCALAPPDATA`、工作区、文档目录、临时目录、浏览器数据与进程配置都在该根下；用官方 `workspace-controller.documentsDirectory` 配置 `--patch` 覆盖默认文档目录，避免读写真实用户目录。隔离检查同时保护当前显式 `DSH_HOME`、默认 `~/.dsh` 与捕获的原始 HOME，拒绝相同、包含、被包含或经链接解析重叠的目录；对合成会话、缓存、patch、浏览器临时目录等实际写入/清理路径在操作前复核，拒绝路径穿越与符号链接/目录联接。DSH 与 Chromium 只继承最小环境变量白名单，不传入 GitHub/npm/模型令牌或完整环境变量。PID 登记在本次实例的注册表中，只有确认进程退出后才释放登记；按注册 PID 及进程树清理，单个清理步骤失败不阻止后续独立清理，禁止按进程名全局结束。
+- 首次实例关闭必须同时确认宿主退出、原监听端口释放、Chromium 退出、临时 profile 清理且首个 PID 注册表为空，才能修改合成会话 fixture 或启动冷启动实例；任一条件失败即阻断冷启动并保留失败证据。C07 在 10 秒稳定窗口后除 `retention?policyOnly=1` 外，还同源请求完整 `GET /retention`，校验 policy/defaults/trash/file/sweep 协议，拒绝 failed、incomplete、policy-unavailable、busy、缺失、类型错误及 trash 不可用。`sweep: null` 仅表示未记录异常，不宣称清退函数必然执行成功。`startup.log` 与 `restart.log` 保留 initial、stability/post-verify、pre-stop、post-stop 各阶段带时间戳/PID/端口/清理信息的完整脱敏宿主输出；延迟阶段的插件初始化、清退和真实宿主错误会阻断通过，无关宿主警告不被误判为插件失败。
+- DSH 固定 `0.4.0-rc.1`，通过 `dsh plugin --profile web add <候选.tgz>` 安装并自动启用候选 bundle，另安装仅用于读取真实宿主状态的测试观察插件（不模拟插件、不伪造响应）。Web 用 `--no-open --host 127.0.0.1 --port 0` 启动，一次性 token 只存在于内存并用于浏览器正常换取 Cookie；所有日志、URL 与诊断在写入证据前脱敏。HTTP 验证在已认证 Chromium 同源上下文中发起，检查状态码、JSON 类型、协议形状、无重定向登录页；未认证请求必须被 401/403 拒绝。
+- 真实 DSH `0.4.0-rc.1` 的空白新会话不渲染会话头部操作区，侧边栏空白行也没有会话菜单，因而插件的分析入口不可见。测试先通过真实界面点击“新会话”创建空白会话，停止实例后在隔离的 `DSH_HOME` 中为该会话追加最小合成的 `turn/start(turn=1)` / `turn/end(interrupted)` 标记并清理投影缓存，再于冷启动中从该合成非空白会话的真实头部入口打开分析面板。该 fixture 不发送会话消息、不调用模型，创建方式与原因写入 `synthetic-session.json`；不复制任何真实会话或回收站数据。
+
+### 15.4 正式用例、证据与报告
+
+- 包 Job 覆盖 A01、B01–B07；Windows 覆盖 A02、A04–A05、C01–C08、D01–D05、E01–E03、F01–F03，Linux 覆盖 A03、A04–A05 及相同 C/D/E/F 用例；B08 由汇总 Job 核对 Windows 与 Linux 下载的是同一 SHA-256 候选包。每个平台用例必须实际执行并 PASS；缺项、重复、未知编号、平台归属错误、FAIL、BLOCKED、SKIP 或 NOT_APPLICABLE 都不会被视为整体成功，`summary` 必须以失败退出。
+- 每个平台证据白名单包含 `environment.json`、`isolation-check.log`、`isolation-facts.json`、`install.log`、`startup.log`、`cold-startup.log`、`plugin-registration.log`、`http-results.json`、`browser-console.log`、`restart.log`、`cleanup.log`、`candidate-verification.log`、`results.json`、`screenshots/{settings,analysis,trash}.png`、`synthetic-session.json` 与重新生成的 `evidence-sha256.csv`；汇总包含 `summary.json`、`summary.md` 与 `evidence-sha256.csv`。不直接上传整个 `DSH_HOME`、用户目录、环境变量、浏览器存储或认证材料。
+- `upload-staging.ts` / `prepare-upload.ts` 只按显式白名单复制允许的文件到全新 staging 目录，工作流四个 Job 均通过单行 `node test/integration/prepare-upload.ts` 与环境变量（`ARTIFACT_KIND`、`EVIDENCE_DIR`、`UPLOAD_STAGING_DIR`，继承顶层 `EXPECTED_VERSION`）调用，且拒绝缺失、非法或与 CLI 冲突的输入，避免 Windows/Linux shell 语法差异。JSON 文件按 parse → 递归结构化脱敏 → stringify → re-parse → `evidence-json.ts` 结构校验 → 残留扫描 → 写入 → 回读解析/校验处理；仅对合法类型的 `credentialKeysPassed`（布尔）、`credentialKeyCount`（非负整数）和 `credentialKeys`（安全环境变量名数组）保留原值，非法类型或超深/超限结构明确阻断并写入 `upload-report.json`。文本自动脱敏后再次扫描残留认证模式，嵌套序列化 JSON 与转义 Cookie/Authorization 均做结构化脱敏且保持幂等；候选包 `.tgz` 与 PNG 只做结构与字节完整性校验，绝不按文本改写。符号链接/目录联接不跟随，非白名单调试文件不进入上传目录；测试失败时仍可保留经过脱敏的白名单诊断。`browser-console.log` 区分插件相关异常与宿主无关信息；所有文本证据在 staging 前重新脱敏并重新生成最终清单。
+- `environment-record.ts` 仅依赖 Node.js 运行时生成规范 `environment.txt`（`arch`、`node_platform`、`platform`、`runner_os`），拒绝 `x86_64` 等非规范值或错误平台，并通过 Node 执行 `npm-cli.js`（或校验 `NPM_VERSION` 语义版本）获取 npm 版本；`workflow.ts` 静态校验顶层 `env`、四类单行 staging 步骤、`environment-record.ts` 步骤以及矩阵共享步骤的无换行/无 Bash 续行/无 shell 特定语法约束。
+- `summarize.ts` 输出的 `summary.json` 固定包含 `schema: 1` 与 `kind: 'integration-summary'`，并必须同时验证：固定目录与当前 Run/Attempt 绑定、`results.json`/`environment.json`/实际 `process.platform`/观察器平台/runner OS/A02 或 A03 一致性、Workflow/候选源码/候选包哈希绑定、可信 package Job 输出、候选包内容与文件清单、PNG 签名/IHDR/CRC/IDAT/IEND/尺寸、基础设施 `environment.txt`（含规范架构与平台）/`typecheck.log`/`infrastructure-test.log`/`infrastructure-results.json` 及清单、package 与平台关键日志（含 `isolation-facts.json` 与 `cold-startup.log`）、全部 JSON 结构校验与残留扫描、F02 布尔/计数与事实校验、Manifest 覆盖与符号链接拒绝。失败时仍写出 `summary.json`、`summary.md`（overallStatus=FAIL、明确失败原因、B08 结果）但进程退出码非零。
+- 本地第一阶段证据与本机可行性探测统一放在 `%TEMP%\dsh-session-tidy-issue4-integration-<时间戳>\` 的独立目录中（`00-baseline`、`01-red`、`02-green`、`03-refactor`、`04-local-regression`、`05-github-actions`、`06-protected-hashes`、`07-summary`），不覆盖旧证据。复审返工证据分别放在独立的 `%TEMP%\dsh-session-tidy-issue4-phase1-rework-<时间戳>\` 和 `%TEMP%\dsh-session-tidy-issue4-phase1-rework2-<时间戳>\`（含基线、Red、各问题域 Green、Refactor、证据链路验证、Windows 真实回归、根目录回归与完整性）。真实 GitHub Actions 运行不由本地脚本触发；必须在主控获得推送授权并明确通知第二阶段后，由主控受控触发并归档 Run ID、Attempt、Job/Step 结果、Artifact 与下载证据；模拟双平台汇总 fixture 不能冒充真实 Linux/双平台加载证据。

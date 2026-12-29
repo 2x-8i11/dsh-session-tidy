@@ -1,0 +1,4 @@
+# Test-only observer for the isolated DSH integration profile.
+- insert:
+    - id: session-tidy-integration-observer
+      name: '@2x-8i11/dsh-session-tidy-integration-observer'

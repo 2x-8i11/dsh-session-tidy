@@ -45,6 +45,8 @@ DSH 插件 **会话清扫**（**Session tidy**，包名 `@2x-8i11/dsh-session-ti
   - 纯文案或样式：`node --test-name-pattern="..." test/client.test.js`。
   - 客户端交互：`node test/client.test.js`，以最小 React 运行时执行 bundle。
   - 单后端模块：直跑对应文件。跨模块、清理逻辑或安全机制：`npm test`。
+- 真实 DSH 集成测试位于独立目录 `test/integration/`，使用独立锁文件与严格类型检查；不接入根目录 `npm test`。基础设施回归用 `cd test/integration && npm ci && npm run typecheck && npm test`，工作流结构用 `npm run validate:workflow`。T01–T37 / S01–S34 用例目录由 `test/integration/infra-cases.ts` 单一维护，不得在测试、fixture、注册参数或汇总中另写固定数量或第二份用例名称。跨平台共享 staging 步骤通过单行 `node test/integration/prepare-upload.ts` 与环境变量驱动（`ARTIFACT_KIND`、`EVIDENCE_DIR`、`UPLOAD_STAGING_DIR`，继承顶层 `EXPECTED_VERSION`），规范环境元数据由 `environment-record.ts` 生成，全部暂存及汇总 JSON 由 `evidence-json.ts` 校验结构与安全字段类型。详见[开发文档](docs/DEVELOPMENT.md) §15。
+- `.github/workflows/dsh-integration.yml` 仅手动触发，必须用指定提交生成的候选包在完全隔离的临时 `DSH_HOME`、profile、HOME、文档目录与浏览器数据中验证真实 DSH；禁止接触正式 DSH、真实会话或模型凭据，禁止通过模拟宿主、跳过断言或发布行为取得绿灯。Artifact 仅按当前 Run ID/Attempt 精确下载并只上传经白名单脱敏的 staging 目录；仅支持完整重跑，部分重跑必须安全失败。空白会话入口限制、最小合成会话 fixture、冷启动前置、完整 retention sweep 校验、延迟日志、证据脱敏与清单要求均见§15。
 
 ## 文档与交付
 
