@@ -268,7 +268,12 @@
 
 - 项目采用纯 ESM，零运行时 npm 依赖。当前宿主 JavaScript 入口 `src/index.js` 可直接加载。可按需引入宿主 TypeScript 类型检查以及编译或打包，确保发布产物可在受支持的 Windows、Linux 环境中由相应版本的 DSH 和 Node.js 加载。客户端使用 `esbuild` 打包，独立严格类型检查见 §14。`package.json` 的 `engines.dsh` 为 `>=0.4.0-rc.1 <0.5.0`。Node.js 支持范围依据官方 `@deepseek-ai/dsh` 包的 `engines.node`，为 `^24.22.3 || >=26.13.1`，即 24.x 从 24.22.3 起，或 26.13.1 及以上。
 - 定时工作流 `.github/workflows/check-dsh-node-engine.yml`（每周一 UTC 02:17 定时运行，并支持手动触发）调用零依赖脚本 `scripts/check-dsh-node-engine.mjs` 查询 npm Registry 中 `@deepseek-ai/dsh` 落在 `engines.dsh` 兼容范围内的最新官方版本（排除 `0.5.x` 等范围外预览版）。退出码：`0` 表示一致，`2` 表示检测到变化（写入 Job Summary 并输出警告注释，通过 Actions 失败通知提醒），`1` 表示检测执行失败（网络/HTTP/JSON 异常、配置缺失或无兼容版本）。该任务仅做只读检测与提醒，绝不自动修改文件或升级依赖；收到变化提醒后需人工评估，并同步核对 `package.json`、`package-lock.json`、`docs/DEVELOPMENT.md` 与 `.github/workflows/ci.yml`。
-- 发布工作流 `.github/workflows/publish.yml` 在 GitHub Release `published` 时触发，绑定受限的 GitHub Environment `npm-publish`（仅允许 `v*` 标签部署），通过 npm OIDC Trusted Publishing（`id-token: write`，不使用 `NPM_TOKEN` Secret，`setup-node` 不配置 `registry-url`）自动发布。执行前校验 Release tag 与 `v<package.json.version>` 一致，并依次运行 `npm ci`、`npm run typecheck`、`npm run check`、`npm run build:check`、`npm test` 和工作区洁净检查，随后执行 `npm publish --provenance --access public`（预发布 Release 或版本号含 `-` 时附加 `--tag next`）。npmjs.com 的 Trusted Publisher 须绑定仓库 `2x-8i11/dsh-session-tidy`、工作流 `publish.yml` 和环境 `npm-publish`。
+- 发布工作流 `.github/workflows/publish.yml` 在 GitHub Release `published` 时触发，绑定受限的 GitHub Environment `npm-publish`（仅允许 `v*` 标签部署），通过 npm OIDC Trusted Publishing（`id-token: write`，不使用 `NPM_TOKEN` Secret，`setup-node` 不配置 `registry-url`）执行**分阶段发布（Staged Publishing）**。执行前校验 Release tag 与 `v<package.json.version>` 一致，并依次运行 `npm ci`、`npm run typecheck`、`npm run check`、`npm run build:check`、`npm test` 和工作区洁净检查，随后仅执行 `npm stage publish --provenance --access public`（默认 `latest`，预发布 Release 或版本号含 `-` 时附加 `--tag next`）；工作流不得调用 `npm stage approve`，也不得在失败后回退到 `npm publish`。npmjs.com 的 Trusted Publisher 须绑定仓库 `2x-8i11/dsh-session-tidy`、工作流 `publish.yml` 和环境 `npm-publish`，并开启 `Allow staged publishing`、关闭 `Allow direct publishing`。发布状态区分如下：
+  - **已提交待审批**：工作流成功仅表示包已进入 npm 暂存队列，尚未公开；维护者须在 npmjs.com 或通过 `npm stage list` / `npm stage view` / `npm stage approve` 完成 2FA 审批。
+  - **已正式发布**：维护者完成 2FA 批准后才会公开可安装。
+  - **已拒绝**：通过 `npm stage reject <stage-id>` 移除待审批版本。
+  - **配置已过期**：新建的 Trusted Publisher 若在 48 小时内未完成首次成功暂存/发布，会失效并须删除重建。
+  - **同版本重复提交**：待审批版本与已发布版本共用 SemVer 唯一索引，重复提交会返回 `409 Conflict`；且暂存后的 `dist-tag` 不可修改，如需重提或更换标签须先 `npm stage reject`。
 - 客户端只 `require('react')`。标题栏和侧边栏会话菜单共用内联 SVG 的 SparkleIcon。归档筛选、排序方向和菜单对勾的内联 SVG 来自 DSH ui-primitives 的 Regular 图稿，名称分别为 `sliders-two-outline`、`chevrons-up-down-outline` 和 `check-outline`。参见[图标源码](../src/client/icons.js)。
 - 宿主通过 `ctx.get` / `ctx.inject` 按需使用：`tools`、`webServer`、`connection`、`llm`、`sessions`、`sessionQuery`、`agents`、`agentDefaultModel`、`workspaceRegistry`、`storageDomain`（`session_projcache`）与可选 `logger`。缺服务时大多有优雅降级：没有 `llm` → 「宿主没有可用的模型服务（llm 未挂载）」；没有 `webServer` → 路由不可用并记警告；没有 `sessionQuery` 且非 live → 深度退回基础；没有 `tools` → 工具不注册。
 - 浏览器端除同源 HTTP 路由外，只有底部兜底需要 `remote.session` 命名空间（`@deepseek-ai/dsh-api-session-controller`，Web 端默认装配）。没有该通道时，点击底部入口会显示不可发送的提示。
@@ -549,7 +554,7 @@ npm test
 ### 14.4 CI、发布与验收测试
 
 - `.github/workflows/ci.yml` 在 `npm ci` 之后、`npm run check` 之前新增独立步骤 `Type check TypeScript modules`（`npm run typecheck`），适用于现有 Ubuntu/Windows 与 Node.js `24.22.3`/`24.x`/`26.13.1`/`26.x` 全矩阵。
-- `.github/workflows/publish.yml` 同样在 `npm ci` 后、`npm run check` 前执行 `npm run typecheck`，类型错误会阻止后续构建一致性检查、测试、工作区干净检查与 npm 发布；OIDC Trusted Publishing、权限、环境、action 固定版本和发布逻辑保持不变。
+- `.github/workflows/publish.yml` 同样在 `npm ci` 后、`npm run check` 前执行 `npm run typecheck`，类型错误会阻止后续构建一致性检查、测试、工作区干净检查与 `npm stage publish` 待审批提交；OIDC Trusted Publishing、权限、环境与 action 固定版本保持不变。
 - 本地验证顺序与 CI 一致：`npm ci` → `npm run typecheck` → `npm run check` → `npm run build:check` → `npm test`。
 - 新增 [test/typecheck.test.ts](../test/typecheck.test.ts) 共 22 项工程回归测试 TS01–TS22：本地编译器与锁文件一致、独立命令、严格配置解析、既有 TS 模块纳入、新增嵌套 TS 自动纳入、DOM/严格类型检查、TS2322/TS2741/TS7006/TS18047/TS2345/TS2307 诊断、TS 引用 JS 且不严格检查 JS、不生成 JS/声明/tsbuildinfo、`dist/client.js` 哈希不变、仅开发依赖、CI/发布门禁与 `npm test` 接入。该文件由 Node.js 直接执行，不纳入 `tsconfig.typecheck.json`。
 - 当前验收基线（0.8.2）：`npm test` 共 551 项，549 pass、0 fail、2 skipped（Windows 下保留两项 POSIX 专属路径跳过）。

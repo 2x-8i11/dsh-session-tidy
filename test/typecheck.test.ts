@@ -172,7 +172,65 @@ for (const [id, name] of [['TS20', 'ci'], ['TS21', 'publish']]) {
     for (const cmd of ['npm run check', 'npm run build:check', 'npm test']) {
       assert.ok(index(cmd) > gate, 'typecheck must precede ' + cmd)
     }
-    if (name === 'publish') assert.ok(steps.findIndex(step => step.includes("['publish',")) > gate)
+    if (name === 'publish') assert.ok(steps.findIndex(step => step.includes("['stage', 'publish',")) > gate)
+  })
+}
+
+const publishChecks: ReadonlyArray<{ name: string; check: (raw: string, code: string, steps: string[]) => void }> = [
+  {
+    name: 'staged-publish-command',
+    check: (_raw, _code, steps) => {
+      const stageIdx = steps.findIndex(step => step.includes("['stage', 'publish', '--provenance', '--access', 'public']"))
+      assert.equal(stageIdx, steps.length - 1, 'stage publish must be the final step')
+      for (const cmd of ['npm ci', 'npm run typecheck', 'npm run check', 'npm run build:check', 'npm test']) {
+        const idx = steps.findIndex(step => step.split(/\r?\n/).some(line => line.trim() === 'run: ' + cmd))
+        assert.ok(idx >= 0 && stageIdx > idx, 'stage publish must follow ' + cmd)
+      }
+      const cleanIdx = steps.findIndex(step => step.includes('Ensure working tree is clean'))
+      assert.ok(cleanIdx >= 0 && stageIdx > cleanIdx, 'stage publish must follow clean working tree check')
+    },
+  },
+  {
+    name: 'no-direct-publish-or-auto-approve',
+    check: (_raw, code) => {
+      assert.doesNotMatch(code, /\['publish',/)
+      assert.doesNotMatch(code, /\bnpm\s+publish\b/)
+      assert.doesNotMatch(code, /\bnpm\s+stage\s+approve\b/)
+      assert.doesNotMatch(code, /'approve'/)
+      assert.doesNotMatch(code, /stage approve/)
+    },
+  },
+  {
+    name: 'oidc-trusted-publishing-only',
+    check: (_raw, code) => {
+      assert.match(code, /^\s+id-token:\s*write$/m)
+      assert.match(code, /^\s+name:\s*npm-publish$/m)
+      assert.doesNotMatch(code, /\bNPM_TOKEN\b/)
+      assert.doesNotMatch(code, /\bNODE_AUTH_TOKEN\b/)
+      assert.doesNotMatch(code, /\bregistry-url:/)
+    },
+  },
+  {
+    name: 'prerelease-tag-and-staged-wording',
+    check: (raw, _code, steps) => {
+      const stageStep = steps[steps.length - 1]
+      assert.match(stageStep, /IS_PRERELEASE.*includes\('-'\)/)
+      assert.match(stageStep, /args\.push\('--tag',\s*'next'\)/)
+      assert.doesNotMatch(raw, /^name:\s*Publish to npm$/m)
+      assert.doesNotMatch(raw, /^\s+name:\s*Verify and publish$/m)
+      assert.doesNotMatch(raw, /^\s+- name:\s*Publish to npm$/m)
+      assert.match(stageStep, /NOT publicly published yet/)
+      assert.match(stageStep, /manual npm approval/)
+    },
+  },
+]
+
+for (const { name, check } of publishChecks) {
+  test('publish.yml ' + name, () => {
+    const raw = read('.github/workflows/publish.yml')
+    const code = raw.split(/\r?\n/).filter(line => !line.trim().startsWith('#')).join('\n')
+    const steps = raw.split(/^      - /m).slice(1)
+    check(raw, code, steps)
   })
 }
 

@@ -1,4 +1,4 @@
-name: Publish to npm
+name: Stage publish to npm
 
 on:
   release:
@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   publish:
-    name: Verify and publish
+    name: Verify and stage for npm
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -66,8 +66,8 @@ jobs:
         run: |
           node --input-type=module -e "import { execFileSync } from 'node:child_process'; const out = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' }); if (out.trim()) { console.error(out); process.exit(1); }"
 
-      - name: Publish to npm
+      - name: Stage package for npm approval
         env:
           IS_PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
-          node --input-type=module -e "import fs from 'node:fs'; import { execFileSync } from 'node:child_process'; const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); const prerelease = process.env.IS_PRERELEASE === 'true' || String(pkg.version || '').includes('-'); const args = ['publish', '--provenance', '--access', 'public']; if (prerelease) args.push('--tag', 'next'); execFileSync('npm', args, { stdio: 'inherit' });"
+          node --input-type=module -e "import fs from 'node:fs'; import { execFileSync } from 'node:child_process'; const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); const prerelease = process.env.IS_PRERELEASE === 'true' || String(pkg.version || '').includes('-'); const tag = prerelease ? 'next' : 'latest'; const args = ['stage', 'publish', '--provenance', '--access', 'public']; if (prerelease) args.push('--tag', 'next'); execFileSync('npm', args, { stdio: 'inherit' }); console.log('Staged ' + pkg.name + '@' + pkg.version + ' (dist-tag: ' + tag + ') for manual npm approval. Package is NOT publicly published yet; review and approve with 2FA on npmjs.com or via npm stage list/view/approve.');"
