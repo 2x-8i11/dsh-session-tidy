@@ -51,6 +51,8 @@ import {
   tightensLimit,
 } from './settings/model.js'
 import { SettingsPage } from './settings/SettingsPage.js'
+import { validateRestoreSubmission } from './panel/restoreSelection.ts'
+import { positionRestoreTooltip } from './panel/restoreTooltip.ts'
 
 function apply(ctx) {
   try {
@@ -136,5 +138,7 @@ export default {
     resetRetentionMemory,
     formatMegabytes,
     megabytesText,
+    validateRestoreSubmission,
+    positionRestoreTooltip,
   },
 }

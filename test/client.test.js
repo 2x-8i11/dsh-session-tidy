@@ -8237,3 +8237,2295 @@ test.describe('D5 trash restore confirm, receipt and refresh', () => {
     }
   })
 })
+
+// ---------------------------------------------------------------------------
+// v0.8.2 restore selection protection (A01-E04)
+
+const RESTORE_LIMIT_BYTES = 65536
+const PATH_UNAVAILABLE_HINT = '文件路径包含无法安全显示的特殊字符，暂不支持面板恢复。\n请前往「设置 → 会话清扫 → 回收站」，\n点击「打开回收站文件夹」，\n找到对应批次，核对后手动复制文件进行恢复。'
+const ITEM_LIMIT_HINT = '加入此文件将超过单次恢复请求的大小限制（64 KiB）。\n请分次选择恢复。'
+const SELECT_ALL_LIMIT_HINT = '本批次文件的路径信息总量超过单次恢复请求的大小限制\n（64 KiB），请分次选择恢复。'
+const SUMMARY_LIMIT_HINT = '部分文件已达到单次恢复请求限制，请分次恢复。'
+const TOO_LARGE_HINT = '恢复请求内容过大，未移动或恢复任何文件。\n请减少勾选数量，分次恢复。'
+
+function restoreBody(batchId, root, paths) {
+  return { batchId, root, paths }
+}
+
+function restoreBodyBytes(batchId, root, paths) {
+  return Buffer.byteLength(JSON.stringify({ batchId, root, paths }), 'utf8')
+}
+
+function asciiPathOfLength(index, length) {
+  const name = 'f' + index + '.log'
+  const dirLen = length - name.length - 1
+  assert.ok(dirLen >= 1, 'path length leaves room for directories: ' + length)
+  const segments = Math.ceil((dirLen + 1) / 41)
+  const totalChars = dirLen - (segments - 1)
+  const base = Math.floor(totalChars / segments)
+  const extra = totalChars % segments
+  const dirs = Array.from({ length: segments }, (_, i) => 'd'.repeat(base + (i < extra ? 1 : 0)))
+  const result = dirs.join('/') + '/' + name
+  assert.equal(result.length, length, 'constructed ASCII path has the requested length')
+  assert.equal(result.split('/').every((part) => part && part !== '.' && part !== '..'), true)
+  return result
+}
+
+function makePathsForBodyBytes({ batchId, root, targetBytes, count = 16 }) {
+  const emptyBytes = restoreBodyBytes(batchId, root, [])
+  let n = count
+  let sumLengths = 0
+  for (;;) {
+    sumLengths = targetBytes - emptyBytes - 2 * n - (n - 1)
+    if (sumLengths >= n * 24) break
+    n -= 1
+    assert.ok(n > 0, 'enough room to construct boundary paths')
+  }
+  const baseLength = Math.floor(sumLengths / n)
+  const extra = sumLengths % n
+  const paths = Array.from({ length: n }, (_, i) => asciiPathOfLength(i + 1, baseLength + (i < extra ? 1 : 0)))
+  assert.equal(restoreBodyBytes(batchId, root, paths), targetBytes, 'boundary fixture reaches the exact request byte count')
+  return paths
+}
+
+function addAsciiFillerBytes(prefix, filename, extraBytes) {
+  if (extraBytes === 0) return prefix + filename
+  if (extraBytes === 1) return prefix + 'a' + filename
+  const k = Math.ceil(extraBytes / 41)
+  const n = extraBytes - k
+  assert.ok(k >= 1 && n >= k && n <= 40 * k, 'ASCII filler composition for ' + extraBytes)
+  const base = Math.floor(n / k)
+  const rem = n % k
+  const segments = Array.from({ length: k }, (_, i) => 'a'.repeat(base + (i < rem ? 1 : 0)))
+  return prefix + segments.join('/') + '/' + filename
+}
+
+function makeUtf8PathsForBodyBytes({ batchId, root, targetBytes, count = 10 }) {
+  const prefixFor = (index) => '数据/😀/p' + index + '/'
+  const basePaths = Array.from({ length: count }, (_, i) => prefixFor(i + 1) + 'f.log')
+  const baseBytes = restoreBodyBytes(batchId, root, basePaths)
+  const remaining = targetBytes - baseBytes
+  assert.ok(remaining >= count * 2, 'UTF-8 boundary filler room')
+  const per = Math.floor(remaining / count)
+  const rem = remaining % count
+  const paths = basePaths.map((_, i) => addAsciiFillerBytes(prefixFor(i + 1), 'f.log', per + (i < rem ? 1 : 0)))
+  assert.equal(restoreBodyBytes(batchId, root, paths), targetBytes, 'UTF-8 boundary fixture reaches the requested bytes')
+  return paths
+}
+
+function makeEscapedPathsForBodyBytes({ batchId, root, targetBytes, count = 10 }) {
+  const prefixFor = (index) => 'q"' + index + '/'
+  const basePaths = Array.from({ length: count }, (_, i) => prefixFor(i + 1) + 'f.log')
+  const baseBytes = restoreBodyBytes(batchId, root, basePaths)
+  const remaining = targetBytes - baseBytes
+  assert.ok(remaining >= count * 2, 'escaped boundary filler room')
+  const per = Math.floor(remaining / count)
+  const rem = remaining % count
+  const paths = basePaths.map((_, i) => addAsciiFillerBytes(prefixFor(i + 1), 'f.log', per + (i < rem ? 1 : 0)))
+  assert.equal(restoreBodyBytes(batchId, root, paths), targetBytes, 'escaped boundary fixture reaches the requested bytes')
+  return paths
+}
+
+function makeBoundaryBatch(batchId, root, paths) {
+  return makeTrashBatch(batchId, '2026-12-29T03:00:00.000Z', root, paths.map((path, index) => ({ path, size: 1 + (index % 7) })))
+}
+
+function restoreEcho(call) {
+  return jsonResponse({
+    batchId: call.body.batchId,
+    restored: call.body.paths.map((path) => ({ path, to: path })),
+    failed: [],
+    pending: false,
+  })
+}
+
+const getRestoreCalls = (server) => server.calls.filter((call) => call.method === 'POST' && call.url.endsWith('/restore'))
+const getTrashListCalls = (server) => server.calls.filter((call) => call.method === 'GET' && call.url.endsWith('/trash-batches'))
+
+function findRestoreReceipt(tree) {
+  return findElement(tree, (node) => node.props && typeof node.props['data-cleanup-trash-receipt'] === 'string')
+}
+
+function findHint(tree) {
+  return findElement(tree, (node) => node.props && node.props.role === 'tooltip')
+}
+
+function hintEvent() {
+  return {
+    currentTarget: {
+      getBoundingClientRect: () => ({ left: 12, top: 24, right: 132, bottom: 48, width: 120, height: 24 }),
+    },
+  }
+}
+
+function triggerHint(node, prop, extra = {}) {
+  assert.ok(node, 'hint trigger node exists')
+  assert.equal(typeof node.props[prop], 'function', 'hint handler ' + prop + ' exists')
+  const event = { ...hintEvent(), ...extra }
+  node.props[prop](event)
+  return event
+}
+
+function keyEvent(key) {
+  const event = {
+    key,
+    prevented: 0,
+    stopped: 0,
+    preventDefault() { event.prevented += 1 },
+    stopPropagation() { event.stopped += 1 },
+  }
+  return event
+}
+
+async function openBatch(app, batchId) {
+  const current = findElement(app.tree(), (node) => node.type === 'button' && node.props && node.props.role === 'tab' && node.props['aria-selected'] === true)
+  if (!current || textOf(current) !== '回收站') app.tab('回收站')
+  await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', batchId), 'batch ' + batchId + ' loaded')
+  const toggle = byData(app.tree(), 'data-cleanup-trash-toggle', batchId)
+  if (toggle && toggle.props['aria-expanded'] !== true) {
+    toggle.props.onClick()
+    app.mounted.flush()
+  }
+}
+
+function toggleFileBox(app, filePath) {
+  const row = byData(app.tree(), 'data-cleanup-trash-file', filePath)
+  assert.ok(row, 'file row rendered')
+  const box = checkboxIn(row)
+  assert.ok(box, 'file checkbox rendered')
+  assert.equal(box.props.disabled, false, 'file checkbox is selectable')
+  box.props.onChange()
+  app.mounted.flush()
+}
+
+function checkedTrashPaths(tree) {
+  return findAll(tree, (node) => node.props && typeof node.props['data-cleanup-trash-file'] === 'string')
+    .filter((row) => {
+      const box = checkboxIn(row)
+      return box && box.props.checked === true
+    })
+    .map((row) => row.props['data-cleanup-trash-file'])
+}
+
+function attachFocusLog(app, key, focusLog) {
+  const button = byData(app.tree(), key, 'true')
+  assert.ok(button, 'focus target rendered: ' + key)
+  const ref = button.props.ref
+  assert.ok(ref, 'focus target has a ref: ' + key)
+  const node = {
+    get disabled() { return byData(app.tree(), key, 'true')?.props.disabled === true },
+    focus() { if (!this.disabled) focusLog.push(key) },
+  }
+  if (typeof ref === 'function') ref(node)
+  else ref.current = node
+}
+
+test('A01 normal English and Chinese paths can be selected', async () => {
+  const paths = ['out/report.txt', '中文/说明.md', 'emoji😀/图.png']
+  const batch = makeTrashBatch('batch-a01', '2026-12-29T02:00:00.000Z', 'E:\\work\\a01', paths.map((path) => ({ path, size: 16 })))
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    for (const filePath of paths) {
+      const row = byData(app.tree(), 'data-cleanup-trash-file', filePath)
+      assert.ok(row, 'row rendered for ' + filePath)
+      assert.equal(checkboxIn(row).props.disabled, false)
+      toggleFileBox(app, filePath)
+    }
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 3 个/)
+    const entry = byData(app.tree(), 'data-cleanup-trash-restore', 'true')
+    assert.equal(entry.props.disabled, false)
+    entry.props.onClick()
+    app.mounted.flush()
+    assert.ok(restoreDialog(app.tree()), 'confirmation opens for normal paths')
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('A02 paths with control characters cannot be selected', async () => {
+  const unsafe = 'bad\u0001/evil.txt'
+  const batch = makeTrashBatch('batch-a02', '2026-12-29T02:00:00.000Z', 'E:\\work\\a02', [{ path: unsafe, size: 10 }, { path: 'ok.txt', size: 10 }])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    const row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    assert.ok(row, 'unsafe row is kept in the list')
+    assert.match(textOf(row), /路径无法安全显示/)
+    assert.equal(textOf(row).includes('evil.txt'), false)
+    const box = checkboxIn(row)
+    assert.equal(box.props.disabled, true)
+    assert.equal(box.props.checked, false)
+    box.props.onChange()
+    app.mounted.flush()
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', unsafe)).props.checked, false)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个/)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, true)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('A03 paths with bidirectional control characters cannot be selected', async () => {
+  const unsafe = 'dir\u202E/txt.exe'
+  const batch = makeTrashBatch('batch-a03', '2026-12-29T02:00:00.000Z', 'E:\\work\\a03', [{ path: unsafe, size: 10 }])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    const row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    assert.ok(row)
+    assert.match(textOf(row), /路径无法安全显示/)
+    const box = checkboxIn(row)
+    assert.equal(box.props.disabled, true)
+    assert.equal(box.props.checked, false)
+    box.props.onChange()
+    app.mounted.flush()
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', unsafe)).props.checked, false)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个/)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('A04 hovering an unavailable file explains why and shows the manual copy guidance', async () => {
+  const unsafe = 'bad\u0007/evil.txt'
+  const batch = makeTrashBatch('batch-a04', '2026-12-29T02:00:00.000Z', 'E:\\work\\a04', [{ path: unsafe, size: 10 }, { path: 'ok.txt', size: 10 }])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    let row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    assert.equal(row.props.style.cursor, 'not-allowed')
+    triggerHint(row, 'onMouseEnter')
+    app.mounted.flush()
+    const tip = findHint(app.tree())
+    assert.ok(tip, 'tooltip appears on hover')
+    assert.equal(textOf(tip), PATH_UNAVAILABLE_HINT)
+    assert.match(textOf(tip), /设置 → 会话清扫 → 回收站/)
+    assert.match(textOf(tip), /打开回收站文件夹/)
+    assert.match(textOf(tip), /手动复制文件进行恢复/)
+    assert.equal(textOf(tip).includes('bad'), false)
+    assert.equal(textOf(tip).includes('\u0007'), false)
+    assert.equal(tip.props.title, undefined)
+    assert.equal(tip.props['aria-label'], undefined)
+    assert.equal(row.props.title, undefined)
+    assert.equal(row.props['aria-label'], undefined)
+    assert.equal(tip.props.style.position, 'fixed')
+    assert.ok(Number(tip.props.style.zIndex) >= 1000)
+    assert.match(tip.props.style.background, /var\(--dsw-/)
+    assert.deepEqual(collectStyleViolations(tip), [])
+    triggerHint(row, 'onMouseLeave')
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('A05 keyboard focus opens the same hint and blur or Escape closes it without stealing the restore dialog', async () => {
+  const unsafe = 'bad\u0002/evil.txt'
+  const batch = makeTrashBatch('batch-a05', '2026-12-29T02:00:00.000Z', 'E:\\work\\a05', [{ path: unsafe, size: 10 }, { path: 'safe.txt', size: 10 }])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    const row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    triggerHint(row, 'onFocus')
+    app.mounted.flush()
+    let tip = findHint(app.tree())
+    assert.ok(tip, 'tooltip appears on keyboard focus')
+    assert.equal(textOf(tip), PATH_UNAVAILABLE_HINT)
+    triggerHint(row, 'onBlur')
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    triggerHint(row, 'onFocus')
+    app.mounted.flush()
+    assert.ok(findHint(app.tree()))
+    const esc = keyEvent('Escape')
+    row.props.onKeyDown(esc)
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    assert.equal(esc.prevented, 1)
+    assert.equal(esc.stopped, 1)
+
+    triggerHint(row, 'onFocus')
+    app.mounted.flush()
+    assert.ok(findHint(app.tree()))
+    toggleFileBox(app, 'safe.txt')
+    byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+    app.mounted.flush()
+    assert.ok(restoreDialog(app.tree()))
+    assert.equal(findHint(app.tree()), null, 'opening the confirmation dismisses the hint')
+    const dialogEsc = keyEvent('Escape')
+    restoreDialog(app.tree()).props.onKeyDown(dialogEsc)
+    app.mounted.flush()
+    assert.equal(restoreDialog(app.tree()), null)
+    assert.ok(byData(app.tree(), 'data-cleanup-trash-view', 'true'), 'panel remains open after closing the confirmation')
+    assert.equal(getRestoreCalls(server).length, 0)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('A06 select-all in a mixed batch only selects displayable files and reports the excluded count', async () => {
+  const files = [
+    { path: 'out/a.txt', size: 10 },
+    { path: 'bad\u0003/b.txt', size: 20 },
+    { path: 'out/c.txt', size: 30 },
+    { path: 'bad\u202D/d.txt', size: 40 },
+  ]
+  const batch = makeTrashBatch('batch-a06', '2026-12-29T02:00:00.000Z', 'E:\\work\\a06', files)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    byData(app.tree(), 'data-cleanup-trash-select-batch', batch.batchId).props.onChange()
+    app.mounted.flush()
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'out/a.txt')).props.checked, true)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'out/c.txt')).props.checked, true)
+    for (const unsafePath of ['bad\u0003/b.txt', 'bad\u202D/d.txt']) {
+      const box = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', unsafePath))
+      assert.equal(box.props.checked, false)
+      assert.equal(box.props.disabled, true)
+    }
+    const selectAll = byData(app.tree(), 'data-cleanup-trash-select-batch', batch.batchId)
+    assert.equal(selectAll.props.checked, true)
+    assert.equal(selectAll.props.disabled, false)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 2 个/)
+    const excluded = byData(app.tree(), 'data-cleanup-trash-excluded', batch.batchId)
+    assert.ok(excluded)
+    assert.equal(textOf(excluded), '已排除 2 个路径无法安全显示的文件。')
+
+    selectAll.props.onChange()
+    app.mounted.flush()
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'out/a.txt')).props.checked, false)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', 'out/c.txt')).props.checked, false)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-select-batch', batch.batchId).props.checked, false)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-excluded', batch.batchId), null)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('A07 a batch with no displayable files disables select-all and cannot open a restore', async () => {
+  const files = [{ path: 'bad\u0004/a.txt', size: 10 }, { path: 'bad\u202E/b.txt', size: 20 }]
+  const batch = makeTrashBatch('batch-a07', '2026-12-29T02:00:00.000Z', 'E:\\work\\a07', files)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    const selectAll = byData(app.tree(), 'data-cleanup-trash-select-batch', batch.batchId)
+    assert.equal(selectAll.props.disabled, true)
+    assert.equal(selectAll.props.checked, false)
+    for (const file of files) {
+      const box = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', file.path))
+      assert.equal(box.props.disabled, true)
+      assert.equal(box.props.checked, false)
+      box.props.onChange()
+    }
+    selectAll.props.onChange()
+    app.mounted.flush()
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个/)
+    const restore = byData(app.tree(), 'data-cleanup-trash-restore', 'true')
+    assert.equal(restore.props.disabled, true)
+    if (typeof restore.props.onClick === 'function') restore.props.onClick()
+    app.mounted.flush()
+    assert.equal(restoreDialog(app.tree()), null)
+    assert.equal(getRestoreCalls(server).length, 0)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('A08 calling disabled item callbacks directly never selects or submits an unsafe path', async () => {
+  const unsafe = 'bad\u0005/evil.txt'
+  const batch = makeTrashBatch('batch-a08', '2026-12-29T02:00:00.000Z', 'E:\\work\\a08', [{ path: unsafe, size: 10 }, { path: 'safe.txt', size: 10 }])
+  const server = makePanelServer({
+    trashBatches: makeTrashPayload([batch]),
+    handle(call) {
+      if (call.method === 'POST' && call.url.endsWith('/restore')) return restoreEcho(call)
+      return undefined
+    },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    const unsafeBox = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', unsafe))
+    assert.equal(unsafeBox.props.disabled, true)
+    unsafeBox.props.onChange()
+    app.mounted.flush()
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', unsafe)).props.checked, false)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个/)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, true)
+
+    toggleFileBox(app, 'safe.txt')
+    byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+    app.mounted.flush()
+    assert.match(textOf(restoreControl(app.tree(), 'summary')), /1 个文件/)
+    restoreControl(app.tree(), 'confirm').props.onClick()
+    app.mounted.flush()
+    await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'success'), 'safe restore receipt')
+    const calls = getRestoreCalls(server)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].body.paths, ['safe.txt'])
+    assert.equal(calls[0].body.paths.includes(unsafe), false)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+async function exerciseAllowedBoundary({ batchId, root, targetBytes, count }) {
+  const paths = makePathsForBodyBytes({ batchId, root, targetBytes, count })
+  const expectedBody = restoreBody(batchId, root, paths)
+  assert.equal(Buffer.byteLength(JSON.stringify(expectedBody), 'utf8'), targetBytes)
+  const batch = makeBoundaryBatch(batchId, root, paths)
+  const server = makePanelServer({
+    trashBatches: makeTrashPayload([batch]),
+    handle(call) {
+      if (call.method === 'POST' && call.url.endsWith('/restore')) return restoreEcho(call)
+      return undefined
+    },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    byData(app.tree(), 'data-cleanup-trash-select-batch', batchId).props.onChange()
+    app.mounted.flush()
+    const selectAll = byData(app.tree(), 'data-cleanup-trash-select-batch', batchId)
+    assert.equal(selectAll.props.checked, true)
+    for (const filePath of paths) {
+      const box = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', filePath))
+      assert.equal(box.props.checked, true)
+      assert.equal(box.props.disabled, false)
+    }
+    const entry = byData(app.tree(), 'data-cleanup-trash-restore', 'true')
+    assert.equal(entry.props.disabled, false)
+    entry.props.onClick()
+    app.mounted.flush()
+    assert.ok(restoreDialog(app.tree()))
+    restoreControl(app.tree(), 'confirm').props.onClick()
+    app.mounted.flush()
+    await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'success'), 'boundary restore success')
+    const calls = getRestoreCalls(server)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].body, expectedBody)
+    assert.equal(Buffer.byteLength(calls[0].options.body, 'utf8'), targetBytes)
+    assert.equal(calls[0].options.body, JSON.stringify(expectedBody))
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+}
+
+async function exerciseOverLimitBatch({ batchId, root, paths, label }) {
+  const batch = makeBoundaryBatch(batchId, root, paths)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const selectAll = byData(app.tree(), 'data-cleanup-trash-select-batch', batchId)
+    assert.equal(selectAll.props.disabled, true, label + ': select-all is disabled over the limit')
+    assert.equal(selectAll.props.checked, false)
+    for (let i = 0; i < paths.length - 1; i += 1) toggleFileBox(app, paths[i])
+    const lastPath = paths[paths.length - 1]
+    const row = byData(app.tree(), 'data-cleanup-trash-file', lastPath)
+    const lastBox = checkboxIn(row)
+    assert.equal(lastBox.props.disabled, true, label + ': the remaining file is disabled')
+    assert.equal(lastBox.props.checked, false)
+    lastBox.props.onChange()
+    app.mounted.flush()
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', lastPath)).props.checked, false)
+    assert.equal(checkedTrashPaths(app.tree()).length, paths.length - 1)
+    const selected = checkedTrashPaths(app.tree())
+    assert.ok(restoreBodyBytes(batchId, root, selected) <= RESTORE_LIMIT_BYTES)
+    byData(app.tree(), 'data-cleanup-trash-select-batch', batchId).props.onChange()
+    app.mounted.flush()
+    assert.equal(checkedTrashPaths(app.tree()).length, paths.length - 1, label + ': direct select-all keeps the valid selection')
+    assert.equal(getRestoreCalls(server).length, 0)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+}
+
+test('B01 a 65535-byte request body is allowed', async () => {
+  await exerciseAllowedBoundary({ batchId: 'batch-b01', root: 'E:\\work\\b01', targetBytes: 65535, count: 16 })
+})
+
+test('B02 a 65536-byte request body is allowed to be selected and submitted', async () => {
+  await exerciseAllowedBoundary({ batchId: 'batch-b02', root: 'E:\\work\\b02', targetBytes: 65536, count: 16 })
+})
+
+test('B03 a 65537-byte request body is rejected when adding the last file', async () => {
+  const batchId = 'batch-b03'
+  const root = 'E:\\work\\b03'
+  const paths = makePathsForBodyBytes({ batchId, root, targetBytes: 65537, count: 16 })
+  assert.equal(restoreBodyBytes(batchId, root, paths), 65537)
+  await exerciseOverLimitBatch({ batchId, root, paths, label: 'B03' })
+})
+
+test('B04 Chinese and Emoji are counted by actual UTF-8 bytes', async () => {
+  const batchId = 'batch-b04'
+  const root = 'E:\\work\\b04'
+  const paths = makeUtf8PathsForBodyBytes({ batchId, root, targetBytes: 65537, count: 10 })
+  const bodyText = JSON.stringify(restoreBody(batchId, root, paths))
+  assert.equal(Buffer.byteLength(bodyText, 'utf8'), 65537)
+  assert.ok(bodyText.length < RESTORE_LIMIT_BYTES, 'JS string length alone would wrongly allow this selection')
+  await exerciseOverLimitBatch({ batchId, root, paths, label: 'B04' })
+})
+
+test('B05 legal JSON escapes count their extra overhead', async () => {
+  const batchId = 'batch-b05'
+  const root = 'E:\\work\\b05'
+  const paths = makeEscapedPathsForBodyBytes({ batchId, root, targetBytes: 65537, count: 10 })
+  assert.equal(restoreBodyBytes(batchId, root, paths), 65537)
+  assert.ok(paths.every((filePath) => filePath.includes('"')))
+  assert.ok(65537 - paths.length < RESTORE_LIMIT_BYTES, 'ignoring escape overhead would wrongly look under the limit')
+  await exerciseOverLimitBatch({ batchId, root, paths, label: 'B05' })
+})
+
+test('B06 workspace path and batch id length changes are counted in the request bytes', async () => {
+  const batchId = 'batch-b06-' + 'b'.repeat(260)
+  const root = 'E:\\work\\' + 'r'.repeat(520)
+  const paths = makePathsForBodyBytes({ batchId, root, targetBytes: 65537, count: 20 })
+  assert.equal(restoreBodyBytes(batchId, root, paths), 65537)
+  assert.ok(restoreBodyBytes('b06', 'E:\\w', paths) < RESTORE_LIMIT_BYTES, 'short metadata would fit the same paths')
+  await exerciseOverLimitBatch({ batchId, root, paths, label: 'B06' })
+})
+
+test('B07 comma separators between paths are counted accurately', async () => {
+  const batchId = 'batch-b07'
+  const root = 'E:\\work\\b07'
+  const paths = makePathsForBodyBytes({ batchId, root, targetBytes: 65537, count: 16 })
+  assert.equal(restoreBodyBytes(batchId, root, paths), 65537)
+  assert.ok(65537 - (paths.length - 1) < RESTORE_LIMIT_BYTES, 'omitting comma overhead would wrongly look under the limit')
+  await exerciseOverLimitBatch({ batchId, root, paths, label: 'B07' })
+})
+
+test('C01 a long path is disabled once it would exceed the limit while a short path still fits', async () => {
+  const batchId = 'batch-c01'
+  const root = 'E:\\work\\c01'
+  const fillers = makePathsForBodyBytes({ batchId, root, targetBytes: 65000, count: 12 })
+  const longPath = asciiPathOfLength(13, 600)
+  const shortPath = asciiPathOfLength(14, 20)
+  assert.ok(restoreBodyBytes(batchId, root, [...fillers, longPath]) > RESTORE_LIMIT_BYTES)
+  assert.ok(restoreBodyBytes(batchId, root, [...fillers, shortPath]) <= RESTORE_LIMIT_BYTES)
+  const batch = makeBoundaryBatch(batchId, root, [...fillers, longPath, shortPath])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    for (const filler of fillers) toggleFileBox(app, filler)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), new RegExp('已选 ' + fillers.length + ' 个'))
+    const longBox = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', longPath))
+    const shortBox = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', shortPath))
+    assert.equal(longBox.props.disabled, true)
+    assert.equal(shortBox.props.disabled, false)
+    toggleFileBox(app, shortPath)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', shortPath)).props.checked, true)
+    const selected = checkedTrashPaths(app.tree())
+    assert.ok(restoreBodyBytes(batchId, root, selected) <= RESTORE_LIMIT_BYTES)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('C02 when no capacity remains every remaining unselected file is disabled', async () => {
+  const batchId = 'batch-c02'
+  const root = 'E:\\work\\c02'
+  const fillers = makePathsForBodyBytes({ batchId, root, targetBytes: RESTORE_LIMIT_BYTES, count: 12 })
+  const extra1 = asciiPathOfLength(13, 20)
+  const extra2 = asciiPathOfLength(14, 24)
+  const batch = makeBoundaryBatch(batchId, root, [...fillers, extra1, extra2])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    for (const filler of fillers) toggleFileBox(app, filler)
+    assert.equal(restoreBodyBytes(batchId, root, checkedTrashPaths(app.tree())), RESTORE_LIMIT_BYTES)
+    for (const extra of [extra1, extra2]) {
+      const box = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', extra))
+      assert.equal(box.props.disabled, true)
+      assert.equal(box.props.checked, false)
+      box.props.onChange()
+      app.mounted.flush()
+      assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', extra)).props.checked, false)
+    }
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), new RegExp('已选 ' + fillers.length + ' 个'))
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('C03 selected files always remain removable even at the size limit', async () => {
+  const batchId = 'batch-c03'
+  const root = 'E:\\work\\c03'
+  const fillers = makePathsForBodyBytes({ batchId, root, targetBytes: RESTORE_LIMIT_BYTES, count: 12 })
+  const extra = asciiPathOfLength(13, 20)
+  const batch = makeBoundaryBatch(batchId, root, [...fillers, extra])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    for (const filler of fillers) toggleFileBox(app, filler)
+    const selectedBefore = checkedTrashPaths(app.tree())
+    assert.equal(selectedBefore.length, fillers.length)
+    for (const filler of fillers) {
+      const box = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', filler))
+      assert.equal(box.props.checked, true)
+      assert.equal(box.props.disabled, false)
+    }
+    toggleFileBox(app, fillers[0])
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', fillers[0])).props.checked, false)
+    assert.equal(checkedTrashPaths(app.tree()).length, fillers.length - 1)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('C04 deselecting a file immediately recalculates and re-enables files that fit again', async () => {
+  const batchId = 'batch-c04'
+  const root = 'E:\\work\\c04'
+  const a = asciiPathOfLength(1, 15000)
+  const b = asciiPathOfLength(2, 40000)
+  const c = asciiPathOfLength(3, 15000)
+  assert.ok(restoreBodyBytes(batchId, root, [a, b]) <= RESTORE_LIMIT_BYTES)
+  assert.ok(restoreBodyBytes(batchId, root, [a, b, c]) > RESTORE_LIMIT_BYTES)
+  assert.ok(restoreBodyBytes(batchId, root, [a, c]) <= RESTORE_LIMIT_BYTES)
+  const batch = makeBoundaryBatch(batchId, root, [a, b, c])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    toggleFileBox(app, a)
+    toggleFileBox(app, b)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', c)).props.disabled, true)
+    toggleFileBox(app, b)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', c)).props.disabled, false)
+    toggleFileBox(app, c)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', c)).props.checked, true)
+    assert.ok(restoreBodyBytes(batchId, root, checkedTrashPaths(app.tree())) <= RESTORE_LIMIT_BYTES)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('C05 over-limit select-all is disabled while individual files remain selectable', async () => {
+  const batchId = 'batch-c05'
+  const root = 'E:\\work\\c05'
+  const paths = makePathsForBodyBytes({ batchId, root, targetBytes: 65537, count: 12 })
+  const batch = makeBoundaryBatch(batchId, root, paths)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const selectAll = byData(app.tree(), 'data-cleanup-trash-select-batch', batchId)
+    assert.equal(selectAll.props.disabled, true)
+    toggleFileBox(app, paths[0])
+    toggleFileBox(app, paths[1])
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', paths[0])).props.checked, true)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', paths[1])).props.checked, true)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 2 个/)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('C06 select-all excludes unsafe paths before checking the size limit', async () => {
+  const batchId = 'batch-c06'
+  const root = 'E:\\work\\c06'
+  const safePaths = makePathsForBodyBytes({ batchId, root, targetBytes: RESTORE_LIMIT_BYTES, count: 12 })
+  const unsafePath = 'bad/\u0001/' + 'x'.repeat(200)
+  assert.ok(restoreBodyBytes(batchId, root, [...safePaths, unsafePath]) > RESTORE_LIMIT_BYTES)
+  const batch = makeBoundaryBatch(batchId, root, [...safePaths, unsafePath])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const selectAll = byData(app.tree(), 'data-cleanup-trash-select-batch', batchId)
+    assert.equal(selectAll.props.disabled, false)
+    selectAll.props.onChange()
+    app.mounted.flush()
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', unsafePath)).props.checked, false)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', unsafePath)).props.disabled, true)
+    for (const filePath of safePaths) {
+      assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', filePath)).props.checked, true)
+    }
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-select-batch', batchId).props.checked, true)
+    assert.equal(textOf(byData(app.tree(), 'data-cleanup-trash-excluded', batchId)), '已排除 1 个路径无法安全显示的文件。')
+    assert.equal(restoreBodyBytes(batchId, root, checkedTrashPaths(app.tree())), RESTORE_LIMIT_BYTES)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('C07 rapid consecutive actions and stale callbacks can never push the selection over the limit', async () => {
+  const batchId = 'batch-c07'
+  const root = 'E:\\work\\c07'
+  const a = asciiPathOfLength(1, 22000)
+  const b = asciiPathOfLength(2, 22000)
+  const c = asciiPathOfLength(3, 22000)
+  assert.ok(restoreBodyBytes(batchId, root, [a, b]) <= RESTORE_LIMIT_BYTES)
+  assert.ok(restoreBodyBytes(batchId, root, [a, b, c]) > RESTORE_LIMIT_BYTES)
+  const batch = makeBoundaryBatch(batchId, root, [a, b, c])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const handlerA = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', a)).props.onChange
+    const handlerB = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', b)).props.onChange
+    const handlerC = checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', c)).props.onChange
+    handlerA()
+    handlerB()
+    handlerC()
+    handlerC()
+    app.mounted.flush()
+    const selected = checkedTrashPaths(app.tree())
+    assert.deepEqual(selected, [a, b])
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', c)).props.checked, false)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', c)).props.disabled, true)
+    assert.ok(restoreBodyBytes(batchId, root, selected) <= RESTORE_LIMIT_BYTES)
+    handlerC()
+    app.mounted.flush()
+    assert.deepEqual(checkedTrashPaths(app.tree()), [a, b])
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('C08 cross-batch disabling is reported as cross-batch rather than a capacity limit', async () => {
+  const batchA = makeTrashBatch('batch-c08-a', '2026-12-29T03:00:00.000Z', 'E:\\work\\c08a', [{ path: 'a.txt', size: 10 }])
+  const long1 = asciiPathOfLength(1, 40000)
+  const long2 = asciiPathOfLength(2, 40000)
+  const batchB = makeTrashBatch('batch-c08-b', '2026-12-29T02:00:00.000Z', 'E:\\work\\c08b', [{ path: long1, size: 10 }, { path: long2, size: 10 }])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batchA, batchB]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchA.batchId)
+    byData(app.tree(), 'data-cleanup-trash-toggle', batchB.batchId).props.onClick()
+    app.mounted.flush()
+    toggleFileBox(app, 'a.txt')
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'), null)
+    const rowB = byData(app.tree(), 'data-cleanup-trash-file', long1)
+    assert.ok(rowB)
+    const boxB = checkboxIn(rowB)
+    assert.equal(boxB.props.disabled, true)
+    triggerHint(rowB, 'onMouseEnter')
+    app.mounted.flush()
+    let tip = findHint(app.tree())
+    assert.ok(tip, 'cross-batch disabled row has a distinct hint')
+    assert.match(textOf(tip), /其他批次|先取消/)
+    assert.doesNotMatch(textOf(tip), /64 KiB|大小限制|分次选择恢复|分次恢复/)
+    triggerHint(rowB, 'onMouseLeave')
+    app.mounted.flush()
+    const wrapB = byData(app.tree(), 'data-cleanup-trash-select-wrap', batchB.batchId)
+    assert.ok(wrapB, 'select-all wrapper exists for other batches')
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-select-batch', batchB.batchId).props.disabled, true)
+    triggerHint(wrapB, 'onMouseEnter')
+    app.mounted.flush()
+    tip = findHint(app.tree())
+    assert.ok(tip)
+    assert.match(textOf(tip), /其他批次|先取消/)
+    assert.doesNotMatch(textOf(tip), /64 KiB|大小限制|分次选择恢复|分次恢复/)
+    assert.equal(findAll(app.tree(), (node) => node.props && node.props['data-cleanup-trash-limit-hint'] === 'true').length, 0)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('C09 clearing, refreshing and reopening the panel leave no residual limits or hints', async () => {
+  const batchId = 'batch-c09'
+  const root = 'E:\\work\\c09'
+  const empty = restoreBodyBytes(batchId, root, [])
+  const longPath = asciiPathOfLength(1, 65530 - empty - 2)
+  const shortPath = asciiPathOfLength(2, 20)
+  assert.equal(restoreBodyBytes(batchId, root, [longPath]), 65530)
+  assert.ok(restoreBodyBytes(batchId, root, [longPath, shortPath]) > RESTORE_LIMIT_BYTES)
+  const batch = makeBoundaryBatch(batchId, root, [longPath, shortPath])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    toggleFileBox(app, longPath)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', shortPath)).props.disabled, true)
+    assert.equal(textOf(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true')), SUMMARY_LIMIT_HINT)
+    triggerHint(byData(app.tree(), 'data-cleanup-trash-file', shortPath), 'onMouseEnter')
+    app.mounted.flush()
+    assert.ok(findHint(app.tree()))
+    byData(app.tree(), 'data-cleanup-trash-clear', 'true').props.onClick()
+    app.mounted.flush()
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个/)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', shortPath)).props.disabled, false)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'), null)
+    assert.equal(findHint(app.tree()), null)
+
+    toggleFileBox(app, longPath)
+    assert.ok(findHint(app.tree()) === null)
+    triggerHint(byData(app.tree(), 'data-cleanup-trash-file', shortPath), 'onMouseEnter')
+    app.mounted.flush()
+    assert.ok(findHint(app.tree()))
+    byData(app.tree(), 'data-cleanup-trash-refresh', 'true').props.onClick()
+    app.mounted.flush()
+    await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-batch', batchId) && getTrashListCalls(server).length === 2, 'refreshed batch')
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个/)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', shortPath)).props.disabled, false)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'), null)
+    assert.equal(findHint(app.tree()), null)
+
+    toggleFileBox(app, longPath)
+    assert.ok(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'))
+    app.emitWindow('keydown', { key: 'Escape' })
+    assert.equal(app.tree(), null)
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个/)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', shortPath)).props.disabled, false)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'), null)
+    assert.equal(findHint(app.tree()), null)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+function nearLimitFixture(batchId) {
+  const root = 'E:\\work\\' + batchId
+  const empty = restoreBodyBytes(batchId, root, [])
+  const longPath = asciiPathOfLength(1, 65530 - empty - 2)
+  const shortPath = asciiPathOfLength(2, 20)
+  assert.equal(restoreBodyBytes(batchId, root, [longPath]), 65530)
+  assert.ok(restoreBodyBytes(batchId, root, [longPath, shortPath]) > RESTORE_LIMIT_BYTES)
+  return { root, longPath, shortPath }
+}
+
+test('D01 hovering or focusing a capacity-blocked file shows the single-item limit hint', async () => {
+  const batchId = 'batch-d01'
+  const { root, longPath, shortPath } = nearLimitFixture(batchId)
+  const batch = makeBoundaryBatch(batchId, root, [longPath, shortPath])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    toggleFileBox(app, longPath)
+    let row = byData(app.tree(), 'data-cleanup-trash-file', shortPath)
+    assert.equal(checkboxIn(row).props.disabled, true)
+    assert.equal(row.props.style.cursor, 'not-allowed')
+    triggerHint(row, 'onMouseEnter')
+    app.mounted.flush()
+    let tip = findHint(app.tree())
+    assert.ok(tip)
+    assert.equal(textOf(tip), ITEM_LIMIT_HINT)
+    assert.equal(tip.props.style.position, 'fixed')
+    assert.deepEqual(collectStyleViolations(tip), [])
+    triggerHint(row, 'onMouseLeave')
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    triggerHint(row, 'onFocus')
+    app.mounted.flush()
+    tip = findHint(app.tree())
+    assert.ok(tip)
+    assert.equal(textOf(tip), ITEM_LIMIT_HINT)
+    triggerHint(row, 'onBlur')
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    triggerHint(row, 'onFocus')
+    app.mounted.flush()
+    assert.ok(findHint(app.tree()))
+    const esc = keyEvent('Escape')
+    row.props.onKeyDown(esc)
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    assert.equal(esc.prevented, 1)
+    assert.equal(esc.stopped, 1)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('D02 hovering or focusing an over-limit select-all shows the full-batch limit hint', async () => {
+  const batchId = 'batch-d02'
+  const root = 'E:\\work\\d02'
+  const paths = makePathsForBodyBytes({ batchId, root, targetBytes: 65537, count: 12 })
+  const batch = makeBoundaryBatch(batchId, root, paths)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const box = byData(app.tree(), 'data-cleanup-trash-select-batch', batchId)
+    assert.equal(box.props.disabled, true)
+    assert.equal(box.props.checked, false)
+    const wrap = byData(app.tree(), 'data-cleanup-trash-select-wrap', batchId)
+    assert.ok(wrap, 'disabled select-all is wrapped by an interactive hint container')
+    assert.equal(wrap.props.style.cursor, 'not-allowed')
+    triggerHint(wrap, 'onMouseEnter')
+    app.mounted.flush()
+    let tip = findHint(app.tree())
+    assert.ok(tip)
+    assert.equal(textOf(tip), SELECT_ALL_LIMIT_HINT)
+    assert.equal(tip.props.style.position, 'fixed')
+    assert.deepEqual(collectStyleViolations(tip), [])
+    triggerHint(wrap, 'onMouseLeave')
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    triggerHint(wrap, 'onFocus')
+    app.mounted.flush()
+    tip = findHint(app.tree())
+    assert.ok(tip)
+    assert.equal(textOf(tip), SELECT_ALL_LIMIT_HINT)
+    triggerHint(wrap, 'onBlur')
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    triggerHint(wrap, 'onFocus')
+    app.mounted.flush()
+    assert.ok(findHint(app.tree()))
+    const esc = keyEvent('Escape')
+    wrap.props.onKeyDown(esc)
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    assert.equal(esc.prevented, 1)
+    assert.equal(esc.stopped, 1)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('D03 the summary shows a limit hint only when the current selection blocks a displayable file', async () => {
+  const batchId = 'batch-d03'
+  const root = 'E:\\work\\d03'
+  const a = asciiPathOfLength(1, 38000)
+  const b = asciiPathOfLength(2, 38000)
+  const c = asciiPathOfLength(3, 10)
+  const unsafe = 'bad/\u0006/u.txt'
+  assert.ok(restoreBodyBytes(batchId, root, [a, c]) <= RESTORE_LIMIT_BYTES)
+  assert.ok(restoreBodyBytes(batchId, root, [b, c]) <= RESTORE_LIMIT_BYTES)
+  assert.ok(restoreBodyBytes(batchId, root, [a, b, c]) > RESTORE_LIMIT_BYTES)
+  const batch = makeBoundaryBatch(batchId, root, [a, b, c, unsafe])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'), null, 'no hint before selection')
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', unsafe)).props.disabled, true)
+    toggleFileBox(app, c)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 1 个/)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', a)).props.disabled, false)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', b)).props.disabled, false)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-select-batch', batchId).props.disabled, true)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'), null, 'unsafe path or select-all-only limit must not show the hint')
+    toggleFileBox(app, a)
+    const hint = byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true')
+    assert.ok(hint, 'blocking a displayable file shows the summary hint')
+    assert.equal(textOf(hint), SUMMARY_LIMIT_HINT)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 2 个/)
+    assert.ok(byData(app.tree(), 'data-cleanup-trash-restore', 'true'))
+    assert.ok(byData(app.tree(), 'data-cleanup-trash-clear', 'true'))
+    const unsafeRow = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    triggerHint(unsafeRow, 'onMouseEnter')
+    app.mounted.flush()
+    const tip = findHint(app.tree())
+    assert.ok(tip)
+    assert.equal(textOf(tip), PATH_UNAVAILABLE_HINT)
+    assert.doesNotMatch(textOf(tip), /64 KiB|大小限制|分次恢复/)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('D04 the summary hint disappears as soon as deselecting frees enough capacity', async () => {
+  const batchId = 'batch-d04'
+  const root = 'E:\\work\\d04'
+  const a = asciiPathOfLength(1, 38000)
+  const b = asciiPathOfLength(2, 38000)
+  const c = asciiPathOfLength(3, 10)
+  const batch = makeBoundaryBatch(batchId, root, [a, b, c])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    toggleFileBox(app, a)
+    assert.ok(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'))
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', b)).props.disabled, true)
+    toggleFileBox(app, a)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', b)).props.disabled, false)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'), null)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个/)
+    toggleFileBox(app, c)
+    assert.equal(byData(app.tree(), 'data-cleanup-trash-limit-hint', 'true'), null)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', a)).props.disabled, false)
+    assert.equal(checkboxIn(byData(app.tree(), 'data-cleanup-trash-file', b)).props.disabled, false)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('E01 a normal submit sends exactly the confirmed paths and stays within 65536 bytes', async () => {
+  const paths = ['out/a.txt', '中文/文件.log', 'emoji😀/x.txt']
+  const batch = makeTrashBatch('batch-e01', '2026-12-29T03:00:00.000Z', 'E:\\work\\e01', paths.map((path) => ({ path, size: 12 })))
+  const server = makePanelServer({
+    trashBatches: makeTrashPayload([batch]),
+    handle(call) {
+      if (call.method === 'POST' && call.url.endsWith('/restore')) return restoreEcho(call)
+      return undefined
+    },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    for (const filePath of paths) toggleFileBox(app, filePath)
+    byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+    app.mounted.flush()
+    const dialog = restoreDialog(app.tree())
+    assert.ok(dialog)
+    assert.match(textOf(restoreControl(app.tree(), 'summary')), /3 个文件/)
+    restoreControl(app.tree(), 'confirm').props.onClick()
+    app.mounted.flush()
+    await app.mounted.waitFor((tree) => byData(tree, 'data-cleanup-trash-receipt', 'success'), 'normal restore success')
+    const calls = getRestoreCalls(server)
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].body, { batchId: batch.batchId, root: batch.root, paths })
+    const sentBytes = Buffer.byteLength(calls[0].options.body, 'utf8')
+    assert.equal(sentBytes, restoreBodyBytes(batch.batchId, batch.root, paths))
+    assert.ok(sentBytes <= RESTORE_LIMIT_BYTES)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('E02 an expired or over-limit confirmation snapshot cannot send a restore request', async () => {
+  const batch = makeTrashBatch('batch-e02', '2026-12-29T03:00:00.000Z', 'E:\\work\\e02', [{ path: 'a.txt', size: 10 }, { path: 'b.txt', size: 10 }])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    toggleFileBox(app, 'a.txt')
+    byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+    app.mounted.flush()
+    const staleConfirm = restoreControl(app.tree(), 'confirm').props.onClick
+    toggleFileBox(app, 'b.txt')
+    assert.equal(restoreDialog(app.tree()), null)
+    assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-notice', 'true')), /已变化|已失效/)
+    staleConfirm()
+    await tick(25)
+    assert.equal(getRestoreCalls(server).length, 0, 'stale confirmation never sends')
+
+    const validate = app.factory.__test.validateRestoreSubmission
+    assert.equal(typeof validate, 'function', 'restore submission validation is exported for snapshot checks')
+    const batchId = 'batch-e02-limit'
+    const root = 'E:\\work\\e02-limit'
+    const overPaths = makePathsForBodyBytes({ batchId, root, targetBytes: 65537, count: 8 })
+    const overFiles = overPaths.map((path) => ({ path, size: 1 }))
+    const overRequest = { batchId, root, paths: overPaths }
+    const overResult = validate({
+      selectionBatchId: batchId,
+      selectionPaths: overPaths,
+      batchId,
+      root,
+      batchFiles: overFiles,
+      request: overRequest,
+      snapshot: overRequest,
+    })
+    assert.equal(overResult.ok, false)
+    assert.equal(overResult.reason, 'too-large')
+    assert.equal(overResult.bytes, 65537)
+
+    const allowedPaths = makePathsForBodyBytes({ batchId, root, targetBytes: 65536, count: 8 })
+    const allowedFiles = allowedPaths.map((path) => ({ path, size: 1 }))
+    const allowedRequest = { batchId, root, paths: allowedPaths }
+    const allowedResult = validate({
+      selectionBatchId: batchId,
+      selectionPaths: allowedPaths,
+      batchId,
+      root,
+      batchFiles: allowedFiles,
+      request: allowedRequest,
+      snapshot: allowedRequest,
+    })
+    assert.equal(allowedResult.ok, true)
+    assert.equal(allowedResult.bytes, 65536)
+
+    const unsafePath = 'bad\u0001/x.txt'
+    const unsafeResult = validate({
+      selectionBatchId: batchId,
+      selectionPaths: [unsafePath],
+      batchId,
+      root,
+      batchFiles: [{ path: unsafePath, size: 1 }],
+      request: { batchId, root, paths: [unsafePath] },
+      snapshot: { batchId, root, paths: [unsafePath] },
+    })
+    assert.equal(unsafeResult.ok, false)
+    assert.equal(unsafeResult.reason, 'path-unavailable')
+
+    const mismatchResult = validate({
+      selectionBatchId: batchId,
+      selectionPaths: allowedPaths,
+      batchId,
+      root,
+      batchFiles: allowedFiles,
+      request: allowedRequest,
+      snapshot: { batchId, root, paths: allowedPaths.slice(0, -1) },
+    })
+    assert.equal(mismatchResult.ok, false)
+    assert.equal(mismatchResult.reason, 'snapshot-mismatch')
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('E03 HTTP 413 is an explicit rejection that clears selection, refreshes once, never retries and releases the lock', async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    for (const refreshFails of [false, true]) {
+      const batch = makeTrashBatch('batch-e03', '2026-12-29T03:00:00.000Z', 'E:\\work\\e03', [{ path: 'a.log', size: 10 }])
+      let listAttempt = 0
+      const server = makePanelServer({
+        trashBatches: makeTrashPayload([batch]),
+        handle(call) {
+          if (call.method === 'POST' && call.url.endsWith('/restore')) {
+            return Promise.resolve({ ok: false, status: 413, json: async () => ({ error: 'body too large' }) })
+          }
+          if (call.method === 'GET' && call.url.endsWith('/trash-batches')) {
+            listAttempt += 1
+            if (refreshFails && listAttempt >= 2) {
+              return Promise.resolve({ ok: false, status: 500, json: async () => ({ error: 'permission denied' }) })
+            }
+          }
+          return undefined
+        },
+      })
+      globalThis.fetch = server.fetch
+      const app = makeInteractivePanel()
+      const focusLog = []
+      try {
+        app.openWithoutSession()
+        await openBatch(app, batch.batchId)
+        attachFocusLog(app, 'data-cleanup-trash-refresh', focusLog)
+        toggleFileBox(app, 'a.log')
+        byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+        app.mounted.flush()
+        restoreControl(app.tree(), 'confirm').props.onClick()
+        app.mounted.flush()
+        await app.mounted.waitFor((tree) => findRestoreReceipt(tree) && getTrashListCalls(server).length === 2, '413 receipt and one refresh')
+        await tick(30)
+        const receipt = findRestoreReceipt(app.tree())
+        assert.ok(receipt)
+        assert.equal(receipt.props['data-cleanup-trash-receipt'], 'rejected')
+        assert.equal(textOf(receipt), TOO_LARGE_HINT)
+        assert.match(textOf(receipt), /恢复请求内容过大/)
+        assert.match(textOf(receipt), /未移动或恢复任何文件/)
+        assert.match(textOf(receipt), /请减少勾选数量，分次恢复/)
+        assert.doesNotMatch(textOf(receipt), /结果未知|未收到有效恢复回执|待核实|核对工作区和回收站|请先核对/)
+        assert.equal(getRestoreCalls(server).length, 1)
+        assert.equal(getTrashListCalls(server).length, 2)
+        assert.equal(restoreDialog(app.tree()), null)
+        assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+        if (refreshFails) {
+          assert.ok(byData(app.tree(), 'data-cleanup-trash-refresh-warning', 'true'), 'refresh failure keeps the receipt and shows the warning')
+          assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-refresh-warning', 'true')), /刷新回收站列表失败/)
+        } else {
+          assert.equal(byData(app.tree(), 'data-cleanup-trash-refresh-warning', 'true'), null)
+        }
+        assert.equal(focusLog.at(-1), 'data-cleanup-trash-refresh')
+        assert.notEqual(byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.disabled, false)
+        await tick(40)
+        assert.equal(getRestoreCalls(server).length, 1, 'HTTP 413 never auto-retries')
+      } finally {
+        app.mounted.unmount()
+      }
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('E04 HTTP 400 and 409 stay preflight rejections while 500, network and invalid 200 stay unknown', async () => {
+  const batch = makeTrashBatch('batch-e04', '2026-12-29T03:00:00.000Z', 'E:\\work\\e04', [{ path: 'e.log', size: 10 }])
+  const cases = [
+    {
+      label: '400',
+      state: 'rejected',
+      patterns: [/不在该回收站批次中/, /未移动或恢复任何文件/],
+      reply: () => Promise.resolve({ ok: false, status: 400, json: async () => ({ error: 'selected path is not in this trash batch' }) }),
+    },
+    {
+      label: '409',
+      state: 'rejected',
+      patterns: [/回收站批次内容已发生变化/, /未移动或恢复任何文件/],
+      reply: () => Promise.resolve({ ok: false, status: 409, json: async () => ({ error: 'trash batch changed' }) }),
+    },
+    {
+      label: '500',
+      state: 'unknown',
+      patterns: [/结果未知|未收到有效恢复回执/, /不会自动重试|未自动重试/],
+      reply: () => Promise.resolve({ ok: false, status: 500, json: async () => ({ error: 'operation failed' }) }),
+    },
+    {
+      label: 'network',
+      state: 'unknown',
+      patterns: [/结果未知|未收到有效恢复回执/, /不会自动重试|未自动重试/],
+      reply: () => Promise.reject(new Error('network down')),
+    },
+    {
+      label: 'invalid-200',
+      state: 'unknown',
+      patterns: [/结果未知|未收到有效恢复回执/, /不会自动重试|未自动重试/],
+      reply: () => jsonResponse({ batchId: 'batch-e04', restored: [], failed: [], pending: false }),
+    },
+  ]
+  let step = 0
+  const server = makePanelServer({
+    trashBatches: makeTrashPayload([batch]),
+    handle(call) {
+      if (call.method === 'POST' && call.url.endsWith('/restore')) return cases[step++].reply()
+      return undefined
+    },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    for (let i = 0; i < cases.length; i += 1) {
+      const current = cases[i]
+      await openBatch(app, batch.batchId)
+      toggleFileBox(app, 'e.log')
+      const beforeLists = getTrashListCalls(server).length
+      byData(app.tree(), 'data-cleanup-trash-restore', 'true').props.onClick()
+      app.mounted.flush()
+      restoreControl(app.tree(), 'confirm').props.onClick()
+      app.mounted.flush()
+      await app.mounted.waitFor((tree) => {
+        const receipt = findRestoreReceipt(tree)
+        return receipt && receipt.props['data-cleanup-trash-receipt'] === current.state && getTrashListCalls(server).length === beforeLists + 1
+      }, 'classification ' + current.label)
+      const receipt = findRestoreReceipt(app.tree())
+      assert.equal(receipt.props['data-cleanup-trash-receipt'], current.state, current.label + ' state')
+      for (const pattern of current.patterns) assert.match(textOf(receipt), pattern, current.label + ' message')
+      assert.match(textOf(byData(app.tree(), 'data-cleanup-trash-selection', 'true')), /已选 0 个 · 0 B/)
+      assert.equal(getRestoreCalls(server).length, i + 1, current.label + ' no retry')
+    }
+    assert.equal(getRestoreCalls(server).length, cases.length)
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+// ---------------------------------------------------------------------------
+// v0.8.2 rework: restore tooltip viewport positioning (F01-F08, H01-H07)
+
+const TOOLTIP_MARGIN = 8
+const TOOLTIP_GAP = 6
+
+function fRect(left, top, width = 100, height = 30) {
+  return { left, top, right: left + width, bottom: top + height, width, height }
+}
+
+function fTriggerEvent(rect) {
+  return { currentTarget: { getBoundingClientRect: () => rect } }
+}
+
+function fSetViewport(app, width, height) {
+  app.window.innerWidth = width
+  app.window.innerHeight = height
+}
+
+function fAttachTooltipBox(app, { width, height, scrollHeight }) {
+  const tip = findHint(app.tree())
+  assert.ok(tip, 'restore hint is rendered')
+  const ref = tip.props.ref
+  if (!ref || typeof ref !== 'object') return null
+  // The tooltip uses border-box with a 1px border. Re-read layout after
+  // each render: a clipped DOMRect cannot reveal the full content height.
+  const style = () => findHint(app.tree())?.props.style ?? {}
+  const cap = (size, limit) => Number.isFinite(limit) ? Math.min(size, limit) : size
+  const node = {
+    getBoundingClientRect() {
+      const { left, top, maxWidth, maxHeight } = style()
+      return fRect(left, top, cap(width, maxWidth), cap(height, maxHeight))
+    },
+    get offsetHeight() { return this.getBoundingClientRect().height },
+    get clientHeight() { return Math.max(0, this.offsetHeight - 2) },
+    get scrollHeight() { return Math.max(this.clientHeight, scrollHeight ?? height - 2) },
+    contains(target) { return target === this || target?.parentNode === this },
+    scrollTop: 0,
+    scrolled: 0,
+    scrollBy(_x, y) { node.scrolled += y; node.scrollTop += y },
+  }
+  ref.current = node
+  app.mounted.flush()
+  return node
+}
+
+function assertPureTooltipPosition(app, input, expected) {
+  const position = app.factory.__test.positionRestoreTooltip
+  assert.equal(typeof position, 'function', 'pure tooltip positioning helper is exported for layout tests')
+  assert.deepEqual(position(input), expected)
+}
+
+// Exercise the bundled panel with an actual overflow condition. The runtime
+// doesn't dispatch DOM events from scrollBy, so deliver the capture phase too.
+async function withOverflowHint(openEvent, check, adjacentPath = null) {
+  const unsafe = 'bad\u0004/tooltip.txt'
+  const batch = makeUnsafeHintBatch('batch-h', unsafe)
+  if (adjacentPath) {
+    batch.files.unshift({ path: adjacentPath, size: 10 })
+    batch.bytes += 10
+  }
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batch.batchId)
+    fSetViewport(app, 800, 200)
+    const row = () => byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    const anchor = fTriggerEvent(fRect(200, 90, 100, 30)).currentTarget
+    const hint = () => findHint(app.tree())
+    const fire = (name, relatedTarget) => {
+      triggerHint(row(), name, { type: name.slice(2).toLowerCase(), currentTarget: anchor, relatedTarget })
+      app.mounted.flush()
+    }
+    fire(openEvent)
+    const box = fAttachTooltipBox(app, { width: 360, height: 400 })
+    assert.ok(box.scrollHeight > box.clientHeight, 'fixture must overflow')
+    await check({ app, row, hint, box, fire, anchor })
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+}
+
+test('H01 clipped height never replaces natural height across repeated resizes', async () => {
+  await withOverflowHint('onFocus', ({ app, hint, box }) => {
+    for (const height of [200, 600, 200]) {
+      fSetViewport(app, 800, height)
+      app.emitWindow('resize', {})
+      const small = height === 200
+      const tip = hint()
+      assert.equal(tip.props['data-cleanup-trash-placement'], small ? 'top' : 'bottom')
+      assert.equal(box.offsetHeight, small ? 76 : 400)
+      assert.equal(tip.props.style.overflowY, small ? 'auto' : 'visible')
+      assert.equal(box.scrollHeight, 398)
+      assert.ok(box.getBoundingClientRect().bottom <= height - TOOLTIP_MARGIN)
+    }
+  })
+})
+
+test('H02 capture ignores tooltip and descendant scroll but closes on list scroll', async () => {
+  await withOverflowHint('onMouseEnter', ({ app, hint, box }) => {
+    for (const target of [box, { parentNode: box }]) {
+      app.emitWindow('scroll', { target })
+      assert.ok(hint(), 'internal scroll must keep the hint open')
+    }
+    app.emitWindow('scroll', { target: { id: 'trash-list' } })
+    assert.equal(hint(), null)
+  })
+})
+
+test('H03 pointer can cross the gap, stay to scroll, then leave the tooltip', async (t) => {
+  await withOverflowHint('onMouseEnter', ({ app, hint, box, fire }) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const gap = { id: 'gap' }
+    fire('onMouseLeave', gap)
+    t.mock.timers.tick(40)
+    app.mounted.flush()
+    assert.ok(hint(), 'do not dismiss while crossing the 6px gap')
+    assert.equal(hint().props.style.pointerEvents, 'auto')
+    triggerHint(hint(), 'onMouseEnter', { currentTarget: box, relatedTarget: gap })
+    t.mock.timers.tick(1000)
+    app.mounted.flush()
+    assert.ok(hint(), 'entering the hint cancels the pending close')
+    app.emitWindow('scroll', { target: box })
+    assert.ok(hint())
+    triggerHint(hint(), 'onMouseLeave', { currentTarget: box, relatedTarget: gap })
+    t.mock.timers.tick(1000)
+    app.mounted.flush()
+    assert.equal(hint(), null, 'leaving both surfaces closes the hint')
+  })
+})
+
+test('H04 PageDown scrolls the clipped text without dismissing it, Escape closes only the hint', async () => {
+  await withOverflowHint('onFocus', ({ app, row, hint, box }) => {
+    const page = keyEvent('PageDown')
+    row().props.onKeyDown(page)
+    assert.ok(box.scrollTop > 0, 'PageDown must move inside the hint')
+    assert.equal(page.prevented, 1)
+    app.emitWindow('scroll', { target: box })
+    assert.ok(hint(), 'keyboard scrolling must not close the hint')
+    row().props.onKeyDown(keyEvent('Escape'))
+    app.mounted.flush()
+    assert.equal(hint(), null)
+    assert.ok(row(), 'panel stays open')
+  })
+})
+
+test('H05 returning to the anchor cancels dismissal, leaving for good closes the hint', async (t) => {
+  await withOverflowHint('onMouseEnter', ({ app, hint, fire }) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const gap = { id: 'gap' }
+    fire('onMouseLeave', gap)
+    fire('onMouseEnter', gap)
+    t.mock.timers.tick(1000)
+    app.mounted.flush()
+    assert.ok(hint(), 'stale timer must not close a reopened hint')
+    fire('onMouseLeave', gap)
+    t.mock.timers.tick(1000)
+    app.mounted.flush()
+    assert.equal(hint(), null)
+  })
+})
+
+test('H06 crossing a disabled neighbour keeps the original hint reachable, deliberate hover switches it', async (t) => {
+  const neighbourPath = 'bad\u0001/neighbour.txt'
+  await withOverflowHint('onMouseEnter', ({ app, row, hint, box, fire, anchor }) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const neighbour = () => byData(app.tree(), 'data-cleanup-trash-file', neighbourPath)
+    const other = fTriggerEvent(fRect(200, 60, 100, 30)).currentTarget
+    const enterNeighbour = () => {
+      fire('onMouseLeave', other)
+      triggerHint(neighbour(), 'onMouseEnter', {
+        type: 'mouseenter', currentTarget: other, relatedTarget: anchor, clientX: 220, clientY: 89,
+      })
+      app.mounted.flush()
+    }
+    // The upper row occupies the gap between the lower row and its tooltip.
+    const targetY = box.getBoundingClientRect().bottom - 1
+    assert.equal(targetY, 83)
+    assert.equal(row().props['aria-describedby'], hint().props.id)
+    enterNeighbour()
+    t.mock.timers.tick(40)
+    app.mounted.flush()
+    assert.ok(hint(), 'hint stays visible while crossing the neighbour')
+    const rect = box.getBoundingClientRect()
+    assert.ok(rect.top <= targetY && targetY < rect.bottom,
+      'original target y=' + targetY + ' missed by tooltip at ' + rect.top + '..' + rect.bottom)
+    triggerHint(neighbour(), 'onMouseLeave', { type: 'mouseleave', currentTarget: other, relatedTarget: box })
+    triggerHint(hint(), 'onMouseEnter', { type: 'mouseenter', currentTarget: box, relatedTarget: other })
+    t.mock.timers.tick(1000)
+    app.mounted.flush()
+    assert.ok(hint(), 'entering the original hint cancels the pending switch')
+    assert.equal(row().props['aria-describedby'], hint().props.id)
+    assert.equal(neighbour().props['aria-describedby'], undefined)
+
+    // Returning to the original row, then staying on its neighbour must still switch.
+    triggerHint(hint(), 'onMouseLeave', { type: 'mouseleave', currentTarget: box, relatedTarget: anchor })
+    fire('onMouseEnter', box)
+    enterNeighbour()
+    t.mock.timers.tick(1000)
+    app.mounted.flush()
+    assert.ok(hint(), 'deliberate hover opens the neighbouring hint')
+    assert.equal(neighbour().props['aria-describedby'], hint().props.id)
+    assert.equal(row().props['aria-describedby'], undefined)
+  }, neighbourPath)
+})
+
+test('H07 delayed internal scroll after final pointer leave cannot cancel dismissal', async (t) => {
+  await withOverflowHint('onMouseEnter', ({ app, hint, box, fire, anchor }) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    fire('onMouseLeave', box)
+    triggerHint(hint(), 'onMouseEnter', { type: 'mouseenter', currentTarget: box, relatedTarget: anchor })
+    box.scrollBy(0, 24)
+    app.emitWindow('scroll', { target: box })
+    assert.ok(hint(), 'normal internal scrolling keeps the hint open')
+    triggerHint(hint(), 'onMouseLeave', { type: 'mouseleave', currentTarget: box, relatedTarget: {} })
+    t.mock.timers.tick(20)
+    app.mounted.flush()
+    assert.ok(hint(), 'the pointer can still return during the grace period')
+    box.scrollBy(0, 8)
+    app.emitWindow('scroll', { target: box })
+    t.mock.timers.tick(1000)
+    app.mounted.flush()
+    assert.ok(!hint(), 'late scroll without re-entry left the tooltip visible after 1s')
+  })
+})
+
+function makeUnsafeHintBatch(batchId, unsafePath = 'bad\u0001/evil.txt') {
+  return makeTrashBatch(batchId, '2026-12-29T04:00:00.000Z', 'E:\\work\\' + batchId, [
+    { path: unsafePath, size: 10 },
+    { path: 'ok.txt', size: 10 },
+  ])
+}
+
+test('F01 tooltip stays below the trigger when there is enough space', async () => {
+  const batchId = 'batch-f01'
+  const unsafe = 'bad\u0001/evil.txt'
+  const batch = makeUnsafeHintBatch(batchId, unsafe)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    const trigger = fRect(200, 200, 100, 30)
+    fSetViewport(app, 800, 600)
+    triggerHint(row, 'onMouseEnter', fTriggerEvent(trigger))
+    app.mounted.flush()
+    fAttachTooltipBox(app, { width: 360, height: 80 })
+    const tip = findHint(app.tree())
+    assert.ok(tip)
+    assert.equal(tip.props.style.left, 200)
+    assert.equal(tip.props.style.top, 236)
+    assert.equal(tip.props.style.maxHeight, 356)
+    assert.equal(tip.props.style.maxWidth, 784)
+    assert.equal(tip.props['data-cleanup-trash-placement'], 'bottom')
+    assert.equal(tip.props.style.overflowY, 'visible')
+    assert.equal(tip.props.style.pointerEvents, 'none')
+    assert.ok(tip.props.style.top + 80 <= 600 - TOOLTIP_MARGIN)
+    assertPureTooltipPosition(app, {
+      trigger,
+      tooltip: { width: 360, height: 80 },
+      viewport: { width: 800, height: 600 },
+    }, {
+      left: 200,
+      top: 236,
+      maxWidth: 784,
+      maxHeight: 356,
+      placement: 'bottom',
+      scrollable: false,
+    })
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('F02 tooltip flips above the trigger when there is not enough space below', async () => {
+  const batchId = 'batch-f02'
+  const unsafe = 'bad\u0002/evil.txt'
+  const batch = makeUnsafeHintBatch(batchId, unsafe)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    const trigger = fRect(200, 560, 100, 30)
+    fSetViewport(app, 800, 600)
+    triggerHint(row, 'onMouseEnter', fTriggerEvent(trigger))
+    app.mounted.flush()
+    let tip = findHint(app.tree())
+    assert.ok(tip)
+    assert.ok(tip.props.style.top <= 600 - TOOLTIP_MARGIN, 'initial top stays inside the viewport bottom margin')
+    fAttachTooltipBox(app, { width: 360, height: 100 })
+    tip = findHint(app.tree())
+    assert.equal(tip.props.style.left, 200)
+    assert.equal(tip.props.style.top, 454)
+    assert.equal(tip.props.style.maxHeight, 546)
+    assert.equal(tip.props.style.maxWidth, 784)
+    assert.equal(tip.props['data-cleanup-trash-placement'], 'top')
+    assert.equal(tip.props.style.overflowY, 'visible')
+    assert.ok(tip.props.style.top >= TOOLTIP_MARGIN)
+    assert.ok(tip.props.style.top + 100 <= 600 - TOOLTIP_MARGIN)
+    assertPureTooltipPosition(app, {
+      trigger,
+      tooltip: { width: 360, height: 100 },
+      viewport: { width: 800, height: 600 },
+    }, {
+      left: 200,
+      top: 454,
+      maxWidth: 784,
+      maxHeight: 546,
+      placement: 'top',
+      scrollable: false,
+    })
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('F03 tooltip displays below the trigger when space above is insufficient but below is enough', async () => {
+  const batchId = 'batch-f03'
+  const unsafe = 'bad\u0003/evil.txt'
+  const batch = makeUnsafeHintBatch(batchId, unsafe)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    const trigger = fRect(200, 20, 100, 30)
+    fSetViewport(app, 800, 600)
+    triggerHint(row, 'onMouseEnter', fTriggerEvent(trigger))
+    app.mounted.flush()
+    fAttachTooltipBox(app, { width: 360, height: 100 })
+    const tip = findHint(app.tree())
+    assert.equal(tip.props.style.left, 200)
+    assert.equal(tip.props.style.top, 56)
+    assert.equal(tip.props.style.maxHeight, 536)
+    assert.equal(tip.props.style.maxWidth, 784)
+    assert.equal(tip.props['data-cleanup-trash-placement'], 'bottom')
+    assert.equal(tip.props.style.overflowY, 'visible')
+    assert.ok(tip.props.style.top >= TOOLTIP_MARGIN)
+    assert.ok(tip.props.style.top + 100 <= 600 - TOOLTIP_MARGIN)
+    assertPureTooltipPosition(app, {
+      trigger,
+      tooltip: { width: 360, height: 100 },
+      viewport: { width: 800, height: 600 },
+    }, {
+      left: 200,
+      top: 56,
+      maxWidth: 784,
+      maxHeight: 536,
+      placement: 'bottom',
+      scrollable: false,
+    })
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('F04 tooltip is constrained with a scrollable max height when neither side has enough space', async () => {
+  const batchId = 'batch-f04'
+  const unsafe = 'bad\u0004/evil.txt'
+  const batch = makeUnsafeHintBatch(batchId, unsafe)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    const trigger = fRect(200, 90, 100, 30)
+    fSetViewport(app, 800, 200)
+    triggerHint(row, 'onMouseEnter', fTriggerEvent(trigger))
+    app.mounted.flush()
+    const box = fAttachTooltipBox(app, { width: 360, height: 400 })
+    const tip = findHint(app.tree())
+    assert.equal(tip.props.style.left, 200)
+    assert.equal(tip.props.style.top, 8)
+    assert.equal(tip.props.style.maxHeight, 76)
+    assert.equal(tip.props.style.maxWidth, 784)
+    assert.equal(tip.props['data-cleanup-trash-placement'], 'top')
+    assert.equal(tip.props.style.overflowY, 'auto')
+    assert.notEqual(tip.props.style.pointerEvents, 'none')
+    assert.equal(textOf(tip), PATH_UNAVAILABLE_HINT)
+    assert.ok(tip.props.style.top + tip.props.style.maxHeight <= 200 - TOOLTIP_MARGIN)
+    assert.ok(box, 'scrollable tooltip exposes a measurable scrolling node')
+    assert.equal(typeof row.props.onKeyDown, 'function')
+    const pageDown = keyEvent('PageDown')
+    row.props.onKeyDown(pageDown)
+    assert.ok(box.scrolled > 0, 'keyboard users can scroll the overflowed tooltip content')
+    assert.equal(pageDown.prevented, 1)
+    assertPureTooltipPosition(app, {
+      trigger,
+      tooltip: { width: 360, height: 400 },
+      viewport: { width: 800, height: 200 },
+    }, {
+      left: 200,
+      top: 8,
+      maxWidth: 784,
+      maxHeight: 76,
+      placement: 'top',
+      scrollable: true,
+    })
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('F05 tooltip stays inside the left, right and narrow viewport bounds', async () => {
+  const batchId = 'batch-f05'
+  const unsafe = 'bad\u0005/evil.txt'
+  const batch = makeUnsafeHintBatch(batchId, unsafe)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const cases = [
+      {
+        viewport: { width: 800, height: 600 },
+        trigger: fRect(-30, 200, 80, 30),
+        expectedLeft: 8,
+        expectedWidth: 360,
+        expectedMaxWidth: 784,
+      },
+      {
+        viewport: { width: 800, height: 600 },
+        trigger: fRect(760, 200, 80, 30),
+        expectedLeft: 432,
+        expectedWidth: 360,
+        expectedMaxWidth: 784,
+      },
+      {
+        viewport: { width: 220, height: 600 },
+        trigger: fRect(150, 200, 60, 30),
+        expectedLeft: 8,
+        expectedWidth: 204,
+        expectedMaxWidth: 204,
+      },
+    ]
+    for (const item of cases) {
+      let row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+      fSetViewport(app, item.viewport.width, item.viewport.height)
+      triggerHint(row, 'onMouseEnter', fTriggerEvent(item.trigger))
+      app.mounted.flush()
+      fAttachTooltipBox(app, { width: item.expectedWidth, height: 80 })
+      const tip = findHint(app.tree())
+      assert.equal(tip.props.style.left, item.expectedLeft)
+      assert.equal(tip.props.style.width, item.expectedWidth)
+      assert.equal(tip.props.style.maxWidth, item.expectedMaxWidth)
+      assert.ok(tip.props.style.left >= TOOLTIP_MARGIN)
+      assert.ok(tip.props.style.left + item.expectedWidth <= item.viewport.width - TOOLTIP_MARGIN)
+      assert.equal(tip.props.style.top, 236)
+      assert.equal(tip.props.style.maxHeight, 356)
+      assert.equal(tip.props['data-cleanup-trash-placement'], 'bottom')
+      assertPureTooltipPosition(app, {
+        trigger: item.trigger,
+        tooltip: { width: item.expectedWidth, height: 80 },
+        viewport: item.viewport,
+      }, {
+        left: item.expectedLeft,
+        top: 236,
+        maxWidth: item.expectedMaxWidth,
+        maxHeight: 356,
+        placement: 'bottom',
+        scrollable: false,
+      })
+      row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+      triggerHint(row, 'onMouseLeave')
+      app.mounted.flush()
+      assert.equal(findHint(app.tree()), null)
+    }
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('F06 tooltip placement follows the actual height of short and multi-line hint content', async () => {
+  const batchId = 'batch-f06'
+  const { root, longPath, shortPath } = nearLimitFixture(batchId)
+  const unsafe = 'bad\u0006/evil.txt'
+  const batch = makeBoundaryBatch(batchId, root, [longPath, shortPath, unsafe])
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    toggleFileBox(app, longPath)
+    const trigger = fRect(200, 500, 100, 30)
+    fSetViewport(app, 800, 600)
+    const shortRow = byData(app.tree(), 'data-cleanup-trash-file', shortPath)
+    triggerHint(shortRow, 'onMouseEnter', fTriggerEvent(trigger))
+    app.mounted.flush()
+    fAttachTooltipBox(app, { width: 360, height: 40 })
+    let tip = findHint(app.tree())
+    assert.equal(textOf(tip), ITEM_LIMIT_HINT)
+    assert.equal(tip.props['data-cleanup-trash-placement'], 'bottom')
+    assert.equal(tip.props.style.top, 536)
+    assert.equal(tip.props.style.maxHeight, 56)
+    triggerHint(shortRow, 'onMouseLeave')
+    app.mounted.flush()
+
+    const unsafeRow = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    triggerHint(unsafeRow, 'onMouseEnter', fTriggerEvent(trigger))
+    app.mounted.flush()
+    fAttachTooltipBox(app, { width: 360, height: 200 })
+    tip = findHint(app.tree())
+    assert.equal(textOf(tip), PATH_UNAVAILABLE_HINT)
+    assert.equal(tip.props['data-cleanup-trash-placement'], 'top')
+    assert.equal(tip.props.style.top, 294)
+    assert.equal(tip.props.style.maxHeight, 486)
+    assertPureTooltipPosition(app, {
+      trigger,
+      tooltip: { width: 360, height: 40 },
+      viewport: { width: 800, height: 600 },
+    }, {
+      left: 200,
+      top: 536,
+      maxWidth: 784,
+      maxHeight: 56,
+      placement: 'bottom',
+      scrollable: false,
+    })
+    assertPureTooltipPosition(app, {
+      trigger,
+      tooltip: { width: 360, height: 200 },
+      viewport: { width: 800, height: 600 },
+    }, {
+      left: 200,
+      top: 294,
+      maxWidth: 784,
+      maxHeight: 486,
+      placement: 'top',
+      scrollable: false,
+    })
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('F07 mouse hover and keyboard focus use the same positioning and all close paths still work', async () => {
+  const batchId = 'batch-f07'
+  const unsafe = 'bad\u0007/evil.txt'
+  const batch = makeUnsafeHintBatch(batchId, unsafe)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    const trigger = fRect(200, 560, 100, 30)
+    fSetViewport(app, 800, 600)
+    let row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    triggerHint(row, 'onMouseEnter', fTriggerEvent(trigger))
+    app.mounted.flush()
+    fAttachTooltipBox(app, { width: 360, height: 100 })
+    let tip = findHint(app.tree())
+    const hoverPlacement = {
+      left: tip.props.style.left,
+      top: tip.props.style.top,
+      maxHeight: tip.props.style.maxHeight,
+      placement: tip.props['data-cleanup-trash-placement'],
+    }
+    assert.equal(hoverPlacement.placement, 'top')
+    assert.equal(hoverPlacement.left, 200)
+    assert.equal(hoverPlacement.top, 454)
+    assert.equal(hoverPlacement.maxHeight, 546)
+    triggerHint(row, 'onMouseLeave')
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+
+    row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    triggerHint(row, 'onFocus', fTriggerEvent(trigger))
+    app.mounted.flush()
+    fAttachTooltipBox(app, { width: 360, height: 100 })
+    tip = findHint(app.tree())
+    assert.deepEqual({
+      left: tip.props.style.left,
+      top: tip.props.style.top,
+      maxHeight: tip.props.style.maxHeight,
+      placement: tip.props['data-cleanup-trash-placement'],
+    }, hoverPlacement)
+    triggerHint(row, 'onBlur')
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+
+    row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    triggerHint(row, 'onFocus', fTriggerEvent(trigger))
+    app.mounted.flush()
+    assert.ok(findHint(app.tree()))
+    const escape = keyEvent('Escape')
+    row.props.onKeyDown(escape)
+    app.mounted.flush()
+    assert.equal(findHint(app.tree()), null)
+    assert.equal(escape.prevented, 1)
+    assert.equal(escape.stopped, 1)
+    assert.ok(byData(app.tree(), 'data-cleanup-trash-view', 'true'))
+
+    row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    triggerHint(row, 'onFocus', fTriggerEvent(trigger))
+    app.mounted.flush()
+    assert.ok(findHint(app.tree()))
+    app.emitWindow('keydown', keyEvent('Escape'))
+    assert.equal(findHint(app.tree()), null)
+    assert.ok(byData(app.tree(), 'data-cleanup-trash-view', 'true'), 'Escape closes the hint without closing the panel')
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('F08 resize repositions the open hint, scroll closes it safely and listeners are cleaned up', async () => {
+  const batchId = 'batch-f08'
+  const unsafe = 'bad\u0008/evil.txt'
+  const batch = makeUnsafeHintBatch(batchId, unsafe)
+  const server = makePanelServer({ trashBatches: makeTrashPayload([batch]) })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = server.fetch
+  const app = makeInteractivePanel()
+  const active = new Map()
+  const originalAdd = app.window.addEventListener.bind(app.window)
+  const originalRemove = app.window.removeEventListener.bind(app.window)
+  app.window.addEventListener = (type, listener, options) => {
+    if (!active.has(type)) active.set(type, new Set())
+    active.get(type).add(listener)
+    return originalAdd(type, listener, options)
+  }
+  app.window.removeEventListener = (type, listener, options) => {
+    if (active.has(type)) active.get(type).delete(listener)
+    return originalRemove(type, listener, options)
+  }
+  const activeCount = (type) => (active.has(type) ? active.get(type).size : 0)
+  try {
+    app.openWithoutSession()
+    await openBatch(app, batchId)
+    let trigger = fRect(200, 540, 100, 30)
+    const anchor = { getBoundingClientRect: () => trigger }
+    fSetViewport(app, 800, 600)
+    let row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+    triggerHint(row, 'onFocus', { currentTarget: anchor })
+    app.mounted.flush()
+    fAttachTooltipBox(app, { width: 360, height: 100 })
+    let tip = findHint(app.tree())
+    assert.equal(tip.props['data-cleanup-trash-placement'], 'top')
+    assert.equal(activeCount('resize'), 1)
+    assert.equal(activeCount('scroll'), 1)
+
+    trigger = fRect(80, 240, 100, 30)
+    fSetViewport(app, 400, 300)
+    app.emitWindow('resize', {})
+    tip = findHint(app.tree())
+    assert.ok(tip, 'resize repositions rather than leaving a stale hint')
+    assert.equal(tip.props['data-cleanup-trash-placement'], 'top')
+    assert.equal(tip.props.style.left, 32)
+    assert.equal(tip.props.style.top, 134)
+    assert.equal(tip.props.style.maxHeight, 226)
+    assert.equal(tip.props.style.maxWidth, 384)
+    assert.ok(tip.props.style.left + 360 <= 400 - TOOLTIP_MARGIN)
+    assert.ok(tip.props.style.top >= TOOLTIP_MARGIN)
+    assert.ok(tip.props.style.top + 100 <= 300 - TOOLTIP_MARGIN)
+    assert.ok(tip.props.style.maxHeight <= 300 - TOOLTIP_MARGIN * 2)
+
+    app.emitWindow('scroll', {})
+    assert.equal(findHint(app.tree()), null)
+    assert.equal(activeCount('resize'), 0)
+    assert.equal(activeCount('scroll'), 0)
+    app.emitWindow('resize', {})
+    app.emitWindow('scroll', {})
+    assert.equal(findHint(app.tree()), null)
+
+    for (let round = 0; round < 2; round += 1) {
+      row = byData(app.tree(), 'data-cleanup-trash-file', unsafe)
+      triggerHint(row, 'onFocus', { currentTarget: anchor })
+      app.mounted.flush()
+      assert.equal(activeCount('resize'), 1)
+      assert.equal(activeCount('scroll'), 1)
+      triggerHint(row, 'onBlur')
+      app.mounted.flush()
+      assert.equal(findHint(app.tree()), null)
+    assert.equal(activeCount('resize'), 0)
+      assert.equal(activeCount('scroll'), 0)
+    }
+  } finally {
+    app.mounted.unmount()
+    globalThis.fetch = originalFetch
+  }
+})
+
+// ---------------------------------------------------------------------------
+// v0.8.2 rework: restore submission validation performance (G01-G08)
+
+function validateRestoreViaTest(input) {
+  const validate = factory.__test.validateRestoreSubmission
+  assert.equal(typeof validate, 'function')
+  return validate(input)
+}
+
+function restoreValidationInput(paths, overrides = {}) {
+  const batchId = overrides.batchId === undefined ? 'b' : overrides.batchId
+  const root = overrides.root === undefined ? 'C:/w' : overrides.root
+  const request = overrides.request || { batchId, root, paths }
+  return {
+    selectionBatchId: overrides.selectionBatchId === undefined ? batchId : overrides.selectionBatchId,
+    selectionPaths: overrides.selectionPaths || paths,
+    batchId,
+    root,
+    batchFiles: overrides.batchFiles || paths.map((path) => ({ path })),
+    request,
+    snapshot: overrides.snapshot === undefined ? request : overrides.snapshot,
+  }
+}
+
+function bodyBytesOf(batchId, root, paths) {
+  return Buffer.byteLength(JSON.stringify({ batchId, root, paths }), 'utf8')
+}
+
+test('G01 large valid selection validates and reports the exact request bytes', () => {
+  const paths = Array.from({ length: 9000 }, (_, i) => String(i).padStart(4, '0'))
+  const expected = bodyBytesOf('b', 'C:/w', paths)
+  assert.equal(expected, 63039)
+  const result = validateRestoreViaTest(restoreValidationInput(paths))
+  assert.deepEqual(result, { ok: true, reason: null, bytes: 63039 })
+})
+
+test('G02 large selection with the same size but one different path returns selection-mismatch', () => {
+  const selectionPaths = ['0000', '0001', '0002', '0003']
+  const requestPaths = ['0000', '0001', '0002', '0004']
+  const batchFiles = ['0000', '0001', '0002', '0003', '0004'].map((path) => ({ path }))
+  const expected = bodyBytesOf('b', 'C:/w', requestPaths)
+  const result = validateRestoreViaTest(restoreValidationInput(selectionPaths, {
+    selectionPaths,
+    request: { batchId: 'b', root: 'C:/w', paths: requestPaths },
+    batchFiles,
+  }))
+  assert.deepEqual(result, { ok: false, reason: 'selection-mismatch', bytes: expected })
+})
+
+test('G03 duplicate paths are rejected on either or both sides and never hidden by Set deduplication', () => {
+  const cases = [
+    { label: 'selection duplicates', selectionPaths: ['a', 'a', 'b'], requestPaths: ['a', 'b'] },
+    { label: 'request duplicates', selectionPaths: ['a', 'b'], requestPaths: ['a', 'a', 'b'] },
+    { label: 'both duplicate', selectionPaths: ['a', 'a', 'b'], requestPaths: ['a', 'a', 'b'] },
+  ]
+  for (const item of cases) {
+    const batchFiles = ['a', 'b'].map((path) => ({ path }))
+    const expected = bodyBytesOf('b', 'C:/w', item.requestPaths)
+    const result = validateRestoreViaTest(restoreValidationInput(item.selectionPaths, {
+      selectionPaths: item.selectionPaths,
+      request: { batchId: 'b', root: 'C:/w', paths: item.requestPaths },
+      batchFiles,
+    }))
+    assert.deepEqual(result, { ok: false, reason: 'duplicate-path', bytes: expected }, item.label)
+  }
+})
+
+test('G04 confirmation snapshot still requires order while selection membership is order-insensitive', () => {
+  const batchFiles = ['a', 'b'].map((path) => ({ path }))
+  const request = { batchId: 'b', root: 'C:/w', paths: ['a', 'b'] }
+  const reversedSnapshot = { batchId: 'b', root: 'C:/w', paths: ['b', 'a'] }
+  const expected = bodyBytesOf('b', 'C:/w', request.paths)
+  const mismatch = validateRestoreViaTest({
+    selectionBatchId: 'b',
+    selectionPaths: ['a', 'b'],
+    batchId: 'b',
+    root: 'C:/w',
+    batchFiles,
+    request,
+    snapshot: reversedSnapshot,
+  })
+  assert.deepEqual(mismatch, { ok: false, reason: 'snapshot-mismatch', bytes: expected })
+  const reorderedSelection = validateRestoreViaTest({
+    selectionBatchId: 'b',
+    selectionPaths: ['b', 'a'],
+    batchId: 'b',
+    root: 'C:/w',
+    batchFiles,
+    request,
+    snapshot: request,
+  })
+  assert.deepEqual(reorderedSelection, { ok: true, reason: null, bytes: expected })
+})
+
+test('G05 path, batch, workspace and empty-selection security checks keep their error classes', () => {
+  const requestBody = (root, paths) => bodyBytesOf('b', root, paths)
+  const notInBatch = validateRestoreViaTest(restoreValidationInput(['a', 'missing'], {
+    batchFiles: [{ path: 'a' }],
+  }))
+  assert.deepEqual(notInBatch, { ok: false, reason: 'path-not-in-batch', bytes: requestBody('C:/w', ['a', 'missing']) })
+
+  const unsafePath = 'bad\u0001/x.txt'
+  const unavailable = validateRestoreViaTest(restoreValidationInput([unsafePath]))
+  assert.deepEqual(unavailable, { ok: false, reason: 'path-unavailable', bytes: requestBody('C:/w', [unsafePath]) })
+
+  const emptyRequest = { batchId: 'b', root: 'C:/w', paths: [] }
+  const empty = validateRestoreViaTest({
+    selectionBatchId: 'b',
+    selectionPaths: [],
+    batchId: 'b',
+    root: 'C:/w',
+    batchFiles: [],
+    request: emptyRequest,
+    snapshot: emptyRequest,
+  })
+  assert.deepEqual(empty, { ok: false, reason: 'empty', bytes: requestBody('C:/w', []) })
+
+  const batchMismatch = validateRestoreViaTest(restoreValidationInput(['a'], { selectionBatchId: 'other' }))
+  assert.deepEqual(batchMismatch, { ok: false, reason: 'batch-mismatch', bytes: requestBody('C:/w', ['a']) })
+
+  const workspaceMismatch = validateRestoreViaTest(restoreValidationInput(['a'], {
+    request: { batchId: 'b', root: 'D:/x', paths: ['a'] },
+  }))
+  assert.deepEqual(workspaceMismatch, { ok: false, reason: 'batch-mismatch', bytes: requestBody('D:/x', ['a']) })
+})
+
+test('G06 the 65535, 65536 and 65537 request-byte boundaries keep their exact behavior', () => {
+  for (const target of [65535, 65536]) {
+    const paths = makePathsForBodyBytes({ batchId: 'b', root: 'C:/w', targetBytes: target, count: 16 })
+    assert.equal(bodyBytesOf('b', 'C:/w', paths), target)
+    const result = validateRestoreViaTest(restoreValidationInput(paths))
+    assert.deepEqual(result, { ok: true, reason: null, bytes: target })
+  }
+  const overPaths = makePathsForBodyBytes({ batchId: 'b', root: 'C:/w', targetBytes: 65537, count: 16 })
+  assert.equal(bodyBytesOf('b', 'C:/w', overPaths), 65537)
+  const over = validateRestoreViaTest(restoreValidationInput(overPaths))
+  assert.deepEqual(over, { ok: false, reason: 'too-large', bytes: 65537 })
+})
+
+test('G07 selection membership checks grow linearly instead of rescanning the selected array', () => {
+  const counted = (n) => {
+    let reads = 0
+    const rawSelection = Array.from({ length: n }, (_, i) => String(i).padStart(4, '0'))
+    const rawRequest = rawSelection.slice()
+    const selectionPaths = new Proxy(rawSelection, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) reads += 1
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const requestPaths = new Proxy(rawRequest, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) reads += 1
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const request = { batchId: 'b', root: 'C:/w', paths: requestPaths }
+    const result = validateRestoreViaTest({
+      selectionBatchId: 'b',
+      selectionPaths,
+      batchId: 'b',
+      root: 'C:/w',
+      batchFiles: rawSelection.map((path) => ({ path })),
+      request,
+      snapshot: request,
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.bytes, bodyBytesOf('b', 'C:/w', rawSelection))
+    return reads
+  }
+  const small = counted(120)
+  const large = counted(240)
+  assert.ok(large <= small * 2.5, 'element reads should grow roughly linearly: small=' + small + ' large=' + large)
+})
+
+test('G08 a single valid submission does not serialize and encode the same request body twice', () => {
+  const paths = Array.from({ length: 1000 }, (_, i) => String(i).padStart(4, '0'))
+  const request = { batchId: 'b', root: 'C:/w', paths }
+  const input = restoreValidationInput(paths, { request })
+  const expectedJson = JSON.stringify({ batchId: request.batchId, root: request.root, paths: request.paths })
+  const expectedBytes = Buffer.byteLength(expectedJson, 'utf8')
+  const originalStringify = JSON.stringify
+  const originalEncode = TextEncoder.prototype.encode
+  let stringifyCalls = 0
+  let encodeCalls = 0
+  let result
+  try {
+    JSON.stringify = function patchedStringify(value, ...args) {
+      if (value && typeof value === 'object' && !Array.isArray(value)
+        && value.batchId === 'b' && value.root === 'C:/w' && Array.isArray(value.paths)) {
+        stringifyCalls += 1
+      }
+      return originalStringify.call(this, value, ...args)
+    }
+    TextEncoder.prototype.encode = function patchedEncode(value, ...args) {
+      if (value === expectedJson) encodeCalls += 1
+      return originalEncode.call(this, value, ...args)
+    }
+    result = validateRestoreViaTest(input)
+  } finally {
+    JSON.stringify = originalStringify
+    TextEncoder.prototype.encode = originalEncode
+  }
+  assert.deepEqual(result, { ok: true, reason: null, bytes: expectedBytes })
+  assert.ok(stringifyCalls <= 1, 'request body serialized at most once, got ' + stringifyCalls)
+  assert.equal(encodeCalls, 1, 'request body UTF-8 encoded once')
+})

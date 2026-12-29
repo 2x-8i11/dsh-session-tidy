@@ -17,6 +17,8 @@
 | [src/trash.js](../src/trash.js) | `DSH_HOME` / 数据目录、`readRetention` / `writeRetention`、`sweepTrash`、`moveToTrash`、旧工具入口 `restoreFromTrash`、只读批次列表 `listRestorableBatches`、指定批次精确恢复 `restoreTrashBatch`、`trashSummary`、操作记录与清单发布、恢复/清理文件发布和对账。 |
 | [src/client/panel/useTrash.js](../src/client/panel/useTrash.js) | 回收站页签的自定义 hook：批次读取与代次保护、加载/错误/空列表、展开与单批互斥选择、恢复确认快照与失效复核、跨关闭重开的单飞锁、四态及拒绝/未知回执、提交后独立刷新与焦点归还目标。 |
 | [src/client/panel/trashView.js](../src/client/panel/trashView.js) | 回收站页签的直接渲染函数：批次折叠、全选与文件选择、选择摘要、异常/待核实提示、加载/错误/空态、恢复回执与刷新失败重试。 |
+| [src/client/panel/restoreSelection.ts](../src/client/panel/restoreSelection.ts) | 回收站恢复选择保护的纯逻辑（TypeScript）：路径可显示性判断、文件禁用原因与全选资格、恢复请求正文 UTF-8 字节计算及缓存、选择状态派生、选择状态转移与恢复提交校验；不操作 React 状态、DOM、HTTP 或文件系统。 |
+| [src/client/panel/restoreTooltip.ts](../src/client/panel/restoreTooltip.ts) | 恢复提示框定位纯逻辑（TypeScript）：接收触发元素矩形、提示框实际宽高与视口尺寸，计算左右边界、上下翻转、最大宽高、可滚动状态与最终位置；默认 8px 视口安全边距与 6px 触发元素间距。 |
 | [src/client/api.js](../src/client/api.js)、[src/client/panel/format.js](../src/client/panel/format.js)、[src/client/panel/dialogs.js](../src/client/panel/dialogs.js) | 回收站列表与恢复请求封装、选择指纹与回执校验、统一时间格式，以及恢复确认对话框的直接渲染和焦点陷阱。 |
 | [src/preferences.js](../src/preferences.js) | `panel` / `analysis` 偏好默认值、校验与原子写入；`readModelCatalog`；`checkFixedRoute`。 |
 | [src/client/](../src/client/) → [dist/client.js](../dist/client.js) | 客户端拆分为多个 ES 模块（`index.js`、`constants.js`、`theme.js`、`icons.js`、`api.js`、`store.js`、`entries.js`、`panel/*`、`settings/*`），由 [scripts/build-client.mjs](../scripts/build-client.mjs)（`esbuild` devDependency）打包为 `window.__ModuleLoader__.load({ id: '@2x-8i11/dsh-session-tidy', factory })` 形式；末尾暴露 `__test` 供测试调用。 |
@@ -243,7 +245,7 @@
 | POST | `/analysis/cancel` | 请求体 `{ analysisId }` → `{ cancelled, reason? }` |
 | POST | `/purge` | 请求体 `{ analysisId, paths, digest }` → `{ manifest, moved, refused, failed, digest }`。未确认清单时 `pending: true`，零移动或待核实时 `manifest: null` |
 | GET | `/trash-batches` | 只读批次列表：200 `{ batches, summary }`；非 GET 或不可读时分别返回 405 / 脱敏 500 |
-| POST | `/restore` | 请求体 `{ batchId, root, paths }` → 200 `{ batchId, restored: [{path,to}], failed: [{path,error}], pending }`；400 校验失败、409 预检拒绝、500 脱敏异常 |
+| POST | `/restore` | 请求体 `{ batchId, root, paths }` → 200 `{ batchId, restored: [{path,to}], failed: [{path,error}], pending }`；400 校验失败、409 预检拒绝、413 请求正文超过 64 KiB、500 脱敏异常 |
 | GET/HEAD | `/retention` | `{ policy, defaults, trash, file, sweep }`。面板用 `?policyOnly=1` 只取 `{ policy }`，跳过回收站统计 |
 | POST | `/retention` | 请求体 `{ maxDays, maxBytes }` → `{ saved: true, ...同上 }` |
 | GET/HEAD | `/preferences` | `{ preferences, defaults, file }` |
@@ -256,7 +258,7 @@
 - `/purge` 的验证详情见 §3.4。未知、过期、未完成、digest 不符或选中文件身份已变化时返回 409，空路径或清单外路径返回 400。
 - `GET /trash-batches` 严格只读：不触发清退、不对账写入、不创建缺失回收站目录；复用 `listRestorableBatches()` 的 v1 清单与目录树校验。非 GET 返回 405 `{ error: "GET required" }`；`available === false` 返回脱敏 500；可用时只返回 `{ batches: [{ batchId, createdAt, root, sessionId, bytes, files: [{path,size}] }], summary: { batches, files, bytes, abnormal, pending } }`。根目录不存在或为空返回空列表；`abnormal` 包含待核实 `pending`。
 - `POST /restore` 先经统一正文校验与逐请求准入，只提取 `batchId`、`root`、`paths` 传入 `restoreTrashBatch()`（日志来自宿主 `logger`）；不触发 `runSweep()`，不回退到旧工具或其他批次。成功进入执行后的 200 回执只暴露 `batchId`、`restored`（`[{ path, to }]`）、`failed`（`[{ path, error }]`）和 `pending` 布尔值；所有相对路径均为正斜杠工作区相对路径，`to` 是实际恢复目标名。请求体中的额外字段被忽略，合法请求即使携带额外字段仍可成功；必填字段缺失、非法参数、非法路径及清单外路径等按现有规则返回 400。批次失效、根不符、清单或目录树变化、待核实冲突、目标父目录/目标占用变化等预检失败返回 409 且整批零移动；底层 I/O 与意外异常返回脱敏的 500 `{ error: "operation failed" }`。诊断只使用 `diagnostics.js` 白名单，未知错误不暴露路径或堆栈。
-- 恢复回执分类与核对：客户端先校验合法 200 回执须与请求 `batchId` 一致、`pending` 为布尔值、`restored`/`failed` 无重复且恰好覆盖全部 `requestedPaths`，`restored[].path/to` 经 `displayRelativePath` 校验，`failed[].path` 合法且 `error` 非空；否则按结果未知处理且不写入回执。合法回执按 `pending`（`pending === true` 最高优先）→ `success`（`restored > 0 && failed === 0`）→ `partial`（`restored > 0 && failed > 0`）→ `failed`（`restored === 0 && failed > 0`）分类。预检 400/409 显示中文诊断白名单与未移动提示；500、网络中断或非法 200 回执记为 `unknown`，提示未收到有效恢复回执、结果未知、不会自动重试，并刷新一次列表供核对。刷新失败保留恢复回执并单独显示刷新失败提示与重试。
+- 恢复回执分类与核对：客户端先校验合法 200 回执须与请求 `batchId` 一致、`pending` 为布尔值、`restored`/`failed` 无重复且恰好覆盖全部 `requestedPaths`，`restored[].path/to` 经 `displayRelativePath` 校验，`failed[].path` 合法且 `error` 非空；否则按结果未知处理且不写入回执。合法回执按 `pending`（`pending === true` 最高优先）→ `success`（`restored > 0 && failed === 0`）→ `partial`（`restored > 0 && failed > 0`）→ `failed`（`restored === 0 && failed > 0`）分类。预检 400/409 显示中文诊断白名单与未移动提示；HTTP 413 通过可靠的 `error.status === 413` 归入 `rejected` 并标记 `tooLarge`，显示「恢复请求内容过大，未移动或恢复任何文件。请减少勾选数量，分次恢复。」，清空选择并刷新一次，不显示结果未知或待核实也不自动重试（刷新失败仍保留回执与重试刷新提示）；500、网络中断或非法 200 回执记为 `unknown`，提示未收到有效恢复回执、结果未知、不会自动重试，并刷新一次列表供核对。刷新失败保留恢复回执并单独显示刷新失败提示与重试。
 - 回收站统计只读，复用清退的批次校验。异常项包含待核实项，容量只计有效批次且包括受保护的最新有效批次。根目录读取失败返回 `trash.available: false`。`sweep` 记录本进程最近一次受阻状态。自动清退在启动约 3 秒后及有已确认清单的工具 purge 后触发。HTTP purge、读取回收站列表/统计、恢复、保存设置均不触发清退。
 - 回执中的异常原因来自诊断白名单，工具保留动作和逐项回执标签。工具与打开回收站响应不返回绝对目录。同源面板的会话列表和分析详情保留完整工作区路径，用于搜索、排序和区分同名目录。
 - `/reveal-trash` 仅 POST；目标永远是 `trashRoot()`，不从请求取路径；Windows 用 `explorer.exe`（即使退出码非 0 也算成功，只有 spawn 失败才报错），macOS 用 `open`，其他用 `xdg-open`。
@@ -322,10 +324,10 @@ npm test
 | [preferences.test.js](../test/preferences.test.js) | 偏好配置与模型目录 |
 | [analyze.test.js](../test/analyze.test.js) | 文件判定、分析任务、模型调用与深度策略 |
 | [plugin.test.js](../test/plugin.test.js) | 宿主工具、HTTP 路由与清理校验、回收站列表与恢复路由、逐请求准入、精确路径零移动、脱敏诊断、64 KiB 正文上限与 413（含真实 localhost 超限请求） |
-| [client.test.js](../test/client.test.js) | 最小 React 运行时中的面板、设置与确认交互；三页签与回收站浏览、单批选择、恢复确认键盘/焦点、成功/部分/失败/待核实/拒绝/未知回执、提交刷新与失败重试、确认失效、单飞锁及迟到响应保护 |
+| [client.test.js](../test/client.test.js) | 最小 React 运行时中的面板、设置与确认交互；三页签与回收站浏览、单批选择、恢复确认键盘/焦点、成功/部分/失败/待核实/拒绝/未知回执、提交刷新与失败重试、确认失效、单飞锁及迟到响应保护；v0.8.2 新增 A01–E04 共 32 项业务场景与 F01–F08 提示框视口定位、H01–H07 提示框自然高度/内部滚动/鼠标桥接/键盘滚动/相邻禁用行与迟到滚动回归、G01–G08 提交校验性能与安全回归共 23 项返工场景 |
 | [check-dsh-node-engine.test.js](../test/check-dsh-node-engine.test.js) | DSH 与 Node.js 兼容范围检查脚本 |
 
-涉及工作区和回收站的测试使用临时数据。当前验收基线（0.8.0 文档与版本同步时）：`npm test` 共 474 项，472 pass、0 fail、2 skipped；测试数量随代码变化时应重新核对本基线。
+涉及工作区和回收站的测试使用临时数据。当前验收基线（0.8.2 返工后）：`npm test` 共 527 项，525 pass、0 fail、2 skipped；测试数量变化时应重新核对本基线。
 
 ## 10. 排错
 
@@ -352,7 +354,7 @@ npm test
 - **非整 MB 与共享配置**（`src/client/settings/SettingsPage.js`、`src/client/settings/model.js`、`src/trash.js`、`src/preferences.js`）。旧容量按原字节保留，未编辑时失焦不会触发保存，编辑后的输入按整数 MB 校验。通知把非整 MB 显示为两位小数。两处写入分别读已有配置再合并，共用固定名 `config.json.tmp`，多进程同时写入可能发生竞争。
 - **会话列表性能**（`src/analyze.js`）。`listSessionsPage` 每次请求都会扫描 `DSH_HOME/sessions` 并同步读取日志文件 mtime，扫描开销随目录增长。
 - **截断与摘要**（`src/analyze.js`、`src/trash.js`）。面板已有固定截断提示；候选结果只有 `truncated`，没有 `total`、`shown`、`omitted`，也没有区分扫描预算与展示上限。当前 `digestOf` 为 32 位清单摘要，v1 回收站 manifest 未记录内容哈希。
-- **特殊控制字符路径**（`src/client/panel/format.js`、`src/diagnostics.js`）。含部分特殊控制字符的路径可能导致服务端已返回有效恢复回执，但客户端展示校验将其判为非法回执并显示「结果未知」；当前仅记录，不修改校验或安全策略。
+- **特殊控制字符路径**（`src/client/panel/format.js`、`src/client/panel/restoreSelection.ts`、`src/diagnostics.js`）。含控制字符或双向文本控制字符的路径在面板回收站中显示为「路径无法安全显示」，复选框禁用，不能进入选择集合、全选、恢复确认或恢复请求；需按提示在「设置 → 会话清扫 → 回收站」打开回收站文件夹核对后手动复制恢复，并保留回收站中的原始副本及记录。客户端恢复回执严格校验保持不变；若合法 200 回执中出现此类路径，仍按非法回执处理为「结果未知」。本次不处理仅首尾空白路径的 v1 校验（见下条）。
 - **首尾空白的 v1 路径**（`src/trash.js`、`src/diagnostics.js`）。部分带首尾空白的 v1 清单路径仍可被只读列表列出，但面板精确恢复的参数校验会拒绝这类路径；当前仅记录，不修改实现。
 
 ## 12. #1 回收站批次浏览与恢复
@@ -442,6 +444,8 @@ npm test
 | [`dialogs.js`](../src/client/panel/dialogs.js) | 直接渲染恢复确认框，处理遮罩、按钮禁用、焦点陷阱与文案 |
 | [`useTrash.js`](../src/client/panel/useTrash.js) | 批次读取与代次保护、单批选择、确认快照失效、单飞锁、回执/刷新告警与焦点归还状态 |
 | [`trashView.js`](../src/client/panel/trashView.js) | 直接渲染批次/文件列表、选择摘要、加载/错误/空态、异常提示、恢复回执与刷新失败重试 |
+| [`restoreSelection.ts`](../src/client/panel/restoreSelection.ts) | 恢复选择保护的纯计算与类型：路径可显示性、禁用原因、请求正文容量、全选资格、动态选择与提交校验 |
+| [`restoreTooltip.ts`](../src/client/panel/restoreTooltip.ts) | 恢复提示框的视口边界定位纯函数：测量尺寸输入、左右约束、上下翻转、最大宽高与可滚动判断 |
 | [`icons.js`](../src/client/icons.js)、[`theme.js`](../src/client/theme.js) | 内联 SVG 批次展开图标与宿主主题 token 映射 |
 
 客户端按最小 React 运行时约束使用直接渲染函数和自定义 hook，effect 依赖在 effect 前声明。样式沿用宿主 `--dsw-alias-*`、`--dsw-radius-*`、`--dsw-elevation-*`、`--dsw-mask-blur`，禁用 `dsh-client-ui-primitives`、自定蓝色和固定 rgba 底色。
@@ -466,3 +470,50 @@ npm test
 1. 无当前会话状态下的回收站浏览。
 2. 待核实数量大于零的真实场景。
 3. 从真实会话分析、面板清理到恢复的完整链路。
+
+## 13. 回收站恢复选择保护（0.8.2）
+
+### 13.1 TypeScript 模块与类型
+
+- [src/client/panel/restoreSelection.ts](../src/client/panel/restoreSelection.ts) 承载恢复选择相关的纯逻辑：路径可显示性判断、文件禁用原因与全选资格、请求正文 UTF-8 字节计算及缓存、选择状态派生、选择状态转移和提交前校验。模块不直接操作 React 状态、DOM、HTTP 或文件系统，浏览器的请求大小计算使用 `TextEncoder`，不使用 Node.js `Buffer`。
+- [src/client/panel/restoreTooltip.ts](../src/client/panel/restoreTooltip.ts) 承载提示框定位纯函数：`positionRestoreTooltip` 接收触发元素矩形、提示框实际宽高、视口尺寸及可选的边距/间距，返回 `left`、`top`、`maxWidth`、`maxHeight`、`placement`（`top` / `bottom`）与 `scrollable`；类型包括 `RestoreTooltipRect`、`RestoreTooltipSize`、`RestoreTooltipViewport`、`RestoreTooltipPositionInput`、`RestoreTooltipPosition`。Hook 通过提示框 ref 的 `getBoundingClientRect` 在布局阶段测量实际宽高，不依赖固定行数或硬编码高度推断。
+- 类型以只读输入和明确联合类型为主：`TrashFile` / `TrashBatchInput`（回收站文件与批次描述）、`RestoreRequest`、`RestoreSelectionState`、`RestoreSizeCache`、`RestoreRequestMetrics`（请求容量计算结果）、`FileDisableReason`（`path-unavailable` / `other-batch` / `request-limit`）、`SelectAllDisableReason`（`empty` / `all-unavailable` / `other-batch` / `select-all-limit`）、`RestoreFileSelectionState` / `BatchSelectionState` / `TrashSelectionView`（选择状态派生结果）与 `RestoreSubmissionValidation`。不使用无意义 `any`、类型断言或 `ts-ignore`。
+- 新增 `.ts` 模块由现有 [scripts/build-client.mjs](../scripts/build-client.mjs) 的 esbuild 构建从原有 JavaScript 入口直接打包，`dist/client.js` 输出方式不变；不迁移现有 `.js` 模块，不新增运行时或开发依赖。项目当前没有独立的 TypeScript 类型检查脚本，构建通过只说明转译与打包成功。
+
+### 13.2 选择资格、禁用原因与全选
+
+- 文件路径由现有 `displayRelativePath(file.path)` 判断；返回 `null` 时该行保留，文件名位置显示「路径无法安全显示」，复选框禁用，不能进入选择集合、全选、恢复确认或恢复请求。整批均不可安全显示时全选框禁用。
+- 禁用原因统一且按优先级确定：`path-unavailable`（路径本身不可安全显示）→ `other-batch`（当前已选择其他批次）→ `request-limit`（加入后会超过请求正文上限）。已选中的文件始终允许取消，不因容量被禁用；跨批次项不参与当前批次的容量计算，也不触发容量提示。不同原因使用不同文案，不把不可显示路径或跨批次禁用误报为容量超限。
+- 选择状态只通过 `toggleRestoreFileSelection` / `toggleRestoreSelectAll` 纯函数更新；Hook 在函数式状态更新内读取最新批次和最新选择，重新校验路径成员、可显示性和容量，重复事件、连续快速勾选或旧事件回调也不能把选择集合推过上限。UI 的 `disabled` 只用于呈现，不作为安全边界。
+- 全选顺序固定：先排除不可安全显示的路径，再对剩余全部可显示文件计算完整请求正文大小；超过 65536 字节时禁用全选框且不截断、不静默选中前 N 项、不自动拆分请求；未超限时允许全选全部可显示文件。全选框勾选状态按可显示文件集合计算，混合批次中全部可显示文件均已选择时显示全选并可取消；全选排除后显示「已排除 N 个路径无法安全显示的文件。」。
+- 全选超限时仍允许逐项选择符合容量的文件。取消任意已选文件后立即重新计算所有候选项，符合条件的禁用项自动恢复；不自动取消其他已选文件。刷新列表、清空选择、切换批次或重新打开面板后不保留旧限制或提示。
+
+### 13.3 请求正文容量计算
+
+- 宿主 `POST /restore` 的 JSON 请求正文上限为 64 KiB = 65536 字节，实际请求为 `{ batchId, root, paths }`。计算以 `new TextEncoder().encode(JSON.stringify({ batchId, root, paths })).byteLength` 为准：65535、65536 字节允许，65537 字节拒绝；不得用 JavaScript 字符串 `length`、文件内容大小或文件数量估算。
+- 增量公式为：`emptyRequestBodyBytes(batchId, root) + sum(serializedPathBytes(path)) + Math.max(0, paths.length - 1)`。空数组请求计入 `batchId`、`root` 与 JSON 固定结构；每条路径序列化字节数计入引号、JSON 转义和 UTF-8 多字节字符；多条路径之间计入逗号。当前已选大小只计算一次，候选项判断使用 `bytesAfterAdding = 当前字节数 + serializedPathBytes(candidate) + (已选数量 > 0 ? 1 : 0)`，避免为每个候选重复序列化完整选择集合。
+- 缓存空数组请求体字节数（按 `batchId` 与 `root` 区分）与各路径 JSON 序列化字节数；刷新列表、提交后刷新和面板生命周期变化时清空缓存。实际发送与提交前校验使用全量 `requestBodyBytes` 计算，确保与容量判断及真正发出的请求正文一致。
+
+### 13.4 提示与键盘交互
+
+- 单项容量不足提示：「加入此文件将超过单次恢复请求的大小限制（64 KiB）。\n请分次选择恢复。」；全选容量不足提示：「本批次文件的路径信息总量超过单次恢复请求的大小限制\n（64 KiB），请分次选择恢复。」；路径不可显示提示为包含「设置 → 会话清扫 → 回收站」「打开回收站文件夹」「手动复制文件进行恢复」的分行指引（完整文案见 `restoreSelection.ts`），并提示保留回收站原始副本及记录；跨批次与整批不可显示也有各自独立文案。
+- 禁用的复选框由外层文件行或全选容器承载鼠标悬停与键盘聚焦（`tabIndex=0`），使用 `role="tooltip"` 的固定定位浮层显示提示（`position: fixed`、`z-index: 1300`，宿主主题背景/文字/边框/圆角/阴影 token），避免被回收站滚动容器裁切；失焦、鼠标移出和 Escape 关闭提示。打开恢复确认时先隐藏提示，全局 Escape 在恢复确认、清理确认和发送确认处理之后才处理提示，不抢占确认框的键盘事件。
+- 提示框默认显示在触发元素下方并保留 6px 间距；下方空间不足且上方充足时翻转到触发元素上方；上下空间均不足时选择可用空间较大的一侧，并将 `maxHeight` 限制在该侧可用高度内（至少保留 8px 视口安全边距，极小窗口按可用尺寸合理降级）。实际高度超过 `maxHeight` 时启用 `overflowY: auto` 与可交互的 `pointerEvents`，触发元素聚焦时可用方向键、PageUp/PageDown、Home/End 滚动阅读完整内容；无溢出时保持 `pointerEvents: none`。左右位置始终按实际提示宽度约束在视口安全边距内。
+- Hook 在 `useLayoutEffect` 中测量提示框自然内容高度（`scrollHeight + (offsetHeight - clientHeight)` 作为 border-box 高度），首次未测量阶段不施加 `maxHeight` 约束，避免受限 DOMRect 高度被误当作自然高度；仅在测得的宽度或自然高度变化时更新状态，避免首屏跳动、无限渲染与重复测量循环。鼠标悬停和键盘聚焦共用同一测量与定位流程。提示打开期间窗口 resize 时重新读取触发元素矩形、视口尺寸，并按同一自然高度公式重新测量后重定位；连续缩放不会用受限高度覆盖自然高度。
+- 捕获阶段 `scroll` 监听通过事件 target 判断来源：提示框自身或其后代滚动保持打开且不改变待关闭计时，鼠标已离开后的迟到内部 `scroll` 不得取消关闭；外部列表或窗口滚动立即安全关闭。提示框自身滚动与内部后代滚动均不关闭提示；`event.target` 非普通 DOM 节点时安全处理 `contains` 调用。
+- 可滚动提示从触发元素移出后采用约 150ms 延迟关闭，允许鼠标跨越 6px 间隙；鼠标进入提示框或返回触发元素时取消关闭与待切换计时，鼠标最终离开提示框和触发元素后关闭。普通无需滚动的提示保持立即移出关闭。可滚动提示打开期间，鼠标进入相邻禁用行触发区时保留原提示并安排约 150ms 的可取消切换，以便鼠标穿过相邻行进入原提示框；停留后正常切换，键盘聚焦与同一触发元素保持即时响应。关闭及切换计时器均通过各自 token 与提示 key 防陈旧回调关闭或覆盖新提示，候选触发元素失效时安全关闭，并在提示关闭、切换、刷新、打开确认、切换页签或卸载时清理。Escape 始终立即关闭当前提示且不关闭分析面板。
+- `resize` / `scroll` 监听在提示关闭、切换提示或组件卸载时清理；不残留失效定位或监听。
+- 原始不可安全显示的路径不出现在可见提示、`title` 或无障碍标签中；禁用项使用 `not-allowed` 鼠标指针。已选统计旁仅在「当前批次已有选择且至少一个原本可显示未选项因容量被禁用」时显示「部分文件已达到单次恢复请求限制，请分次恢复。」；取消选择、仅全选超限但单项仍可加入、仅路径不可显示或跨批次禁用时不显示。提示放在底部统计列中并允许底部栏换行，按钮保持不收缩，不遮挡或替代恢复操作。
+
+### 13.5 提交前最终验证与 HTTP 413
+
+- 打开恢复确认和点击「确认恢复」发送请求前，`validateRestoreSubmission` 重新核对：请求批次和工作区属于当前批次；选择非空且无重复；请求路径与当前有效选择集合一致；确认快照的批次、工作区与路径仍一致；每条路径可安全显示且存在于当前批次；实际 JSON 正文不超过 65536 字节。校验失败时关闭确认并显示中文提示，绝不静默删除已确认的部分路径后继续提交。
+- 校验实现只构建一次 `selectedSet` / `requestSet` 完成去重与 O(n) 集合一致性检查（快照仍按路径顺序逐项比较，不改变集合相等语义），并在入口仅序列化/编码一次请求正文，将同一字节数复用于错误返回、超限判断与成功返回；避免逐条扫描完整选择数组的 O(n²) `includes` 开销与重复的 `JSON.stringify` / `TextEncoder.encode`。
+- 现有恢复确认快照（增加请求字节数）、提交锁、面板打开代次、列表刷新代次、选择指纹、批次绑定、迟到响应处理和键盘/焦点恢复机制保持不变。
+- 客户端依赖 `postJSON` 抛出的可靠 HTTP `status` 区分错误：`status === 413` 时复用 `rejected` 回执并标记 `tooLarge`，显示「恢复请求内容过大，未移动或恢复任何文件。\n请减少勾选数量，分次恢复。」；清空选择、自动刷新列表一次、不自动重试、释放提交锁并沿用焦点归还到「刷新」。刷新失败时保留 413 回执并显示原有刷新失败重试提示。不依据不可靠的错误字符串匹配。
+- HTTP 400/409 仍为预检拒绝；500、网络错误和非法 200 回执仍为结果未知；合法 200 回执的成功、部分成功、失败和待核实分类与严格逐项校验不变。
+
+### 13.6 验收与测试覆盖
+
+- [test/client.test.js](../test/client.test.js) 保留原有测试并新增 55 项场景：A01–A08 不可安全显示路径保护与提示、B01–B07 请求正文 UTF-8 字节边界（使用独立 `Buffer.byteLength(JSON.stringify({ batchId, root, paths }), 'utf8')` 验证测试数据与实际请求）、C01–C09 动态选择与全选保护、D01–D04 交互提示、E01–E04 恢复提交与异常分类、F01–F08 提示框视口定位（下方充足、上下翻转、左右/窄窗口边界、实际高度、键盘交互、resize/scroll 与监听清理）、H01–H07 提示框自然高度跨缩放保持、内部滚动不关闭、鼠标跨越间隙与计时器、键盘滚动与 Escape、返回触发元素取消延迟关闭、连续禁用行不抢占可滚动提示与迟到内部滚动不取消关闭、G01–G08 提交校验性能与安全回归（大规模合法选择、集合不一致、重复路径、快照顺序、安全分类、字节边界、线性访问量与单次序列化）。选择边界用例由多条合理长度的路径构造，避免依赖超长文件名。
+- 本次仅完成自动化测试（最小 React 运行时中的 bundle 交互与模拟 HTTP），未在真实 DSH 界面验证悬停、键盘焦点、滚动容器裁切和主题效果；真实界面验收需另行进行。项目未提供独立 TypeScript 类型检查机制，未执行独立 `tsc` 类型检查；`npm run build` 仅验证 esbuild 转译与打包成功。

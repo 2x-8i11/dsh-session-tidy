@@ -3,12 +3,20 @@ import { diagnosticText, displayRelativePath, verifyCopies } from '../../diagnos
 import { T, outlineButton, primaryButton, tint } from '../theme.js'
 import { batchChevronIcon } from '../icons.js'
 import { fmtBytes, formatTrashTime } from './format.js'
+import {
+  buildTrashSelectionView,
+  restoreExcludedNotice,
+  restoreHintText,
+  RESTORE_SUMMARY_LIMIT_HINT,
+  RESTORE_TOO_LARGE_NOTICE,
+} from './restoreSelection.ts'
 
 export function renderTrashView({
   list,
   expanded,
   selectedBatchId,
   selectedPaths,
+  selectionView,
   onRefresh,
   onToggleExpand,
   onToggleFile,
@@ -21,6 +29,12 @@ export function renderTrashView({
   restoreNotice,
   restoreReceipt,
   restoreRefreshWarning,
+  restoreHint,
+  restoreHintElementRef,
+  onShowHint,
+  onHideHint,
+  onHintEnter,
+  onHintKeyDown,
   onRetryRefresh,
 }) {
   const batches = list && Array.isArray(list.batches) ? list.batches : []
@@ -30,13 +44,14 @@ export function renderTrashView({
   const failed = list && list.status === 'error'
   const ready = list && list.status === 'ready'
   const expandedSet = expanded instanceof Set ? expanded : new Set()
-  const chosenBatch = selectedBatchId === null || selectedBatchId === undefined
-    ? null : batches.find((batch) => batch.batchId === selectedBatchId) || null
   const paths = selectedPaths instanceof Set ? selectedPaths : new Set()
-  const selectedCount = paths.size
-  const selectedBytes = chosenBatch && Array.isArray(chosenBatch.files)
-    ? chosenBatch.files.reduce((total, file) => total + (paths.has(file.path) ? (Number(file.size) || 0) : 0), 0)
-    : 0
+  const effectiveSelection = selectionView || buildTrashSelectionView({
+    batches,
+    selectedBatchId: selectedBatchId === undefined ? null : selectedBatchId,
+    selectedPaths: paths,
+  })
+  const selectedCount = effectiveSelection.selectedCount
+  const selectedBytes = effectiveSelection.selectedBytes
 
   const header = React.createElement('div', {
     key: 'header',
@@ -101,35 +116,99 @@ export function renderTrashView({
     ? batches.map((batch) => {
       const isExpanded = expandedSet.has(batch.batchId)
       const files = Array.isArray(batch.files) ? batch.files : []
+      const batchState = effectiveSelection.batches.get(batch.batchId) || null
       const batchDisabled = selectedBatchId !== null && selectedBatchId !== undefined
         && selectedBatchId !== batch.batchId
-      const allSelected = selectedBatchId === batch.batchId && files.length > 0
-        && files.every((file) => paths.has(file.path))
+      const allSelected = batchState
+        ? batchState.selectAllChecked
+        : selectedBatchId === batch.batchId && files.length > 0 && files.every((file) => paths.has(file.path))
+      const selectAllDisabled = batchState ? batchState.selectAllDisabled : batchDisabled
+      const selectAllReason = batchState ? batchState.selectAllReason : (batchDisabled ? 'other-batch' : null)
+      const selectAllHint = restoreHintText(selectAllReason)
+      const selectAllKey = 'select-all:' + batch.batchId
+      const selectAllInput = React.createElement('input', {
+        type: 'checkbox',
+        'data-cleanup-trash-select-batch': batch.batchId,
+        checked: allSelected,
+        disabled: selectAllDisabled,
+        'aria-label': '全选本批 ' + batch.batchId,
+        onChange: () => onToggleBatchSelectAll(batch.batchId),
+      })
+      const selectAllNode = React.createElement('span', {
+        key: 'select-all',
+        'data-cleanup-trash-select-wrap': batch.batchId,
+        tabIndex: selectAllHint ? 0 : undefined,
+        'aria-describedby': restoreHint && restoreHint.key === selectAllKey ? 'cleanup-restore-hint' : undefined,
+        onMouseEnter: selectAllHint && typeof onShowHint === 'function'
+          ? (event) => onShowHint(selectAllKey, selectAllReason, event, 'mouse') : undefined,
+        onMouseLeave: selectAllHint && typeof onHideHint === 'function' ? (event) => onHideHint(event) : undefined,
+        onFocus: selectAllHint && typeof onShowHint === 'function'
+          ? (event) => onShowHint(selectAllKey, selectAllReason, event, 'focus') : undefined,
+        onBlur: selectAllHint && typeof onHideHint === 'function' ? (event) => onHideHint(event) : undefined,
+        onKeyDown: selectAllHint && typeof onHintKeyDown === 'function'
+          ? (event) => onHintKeyDown(event) : undefined,
+        style: {
+          display: 'inline-flex', alignItems: 'center', borderRadius: T.radiusSm,
+          cursor: selectAllDisabled ? 'not-allowed' : 'pointer',
+        },
+      }, selectAllInput)
       const fileRows = isExpanded
-        ? files.map((file) => {
-          const checked = selectedBatchId === batch.batchId && paths.has(file.path)
+        ? files.map((file, index) => {
+          const fileState = batchState && batchState.files[index] && batchState.files[index].file.path === file.path
+            ? batchState.files[index]
+            : {
+              file,
+              displayable: displayRelativePath(file.path) !== null,
+              checked: selectedBatchId === batch.batchId && paths.has(file.path),
+              disabled: batchDisabled,
+              reason: batchDisabled ? 'other-batch' : null,
+              wouldExceedLimit: false,
+            }
+          const checked = fileState.checked
+          const hintText = fileState.reason ? restoreHintText(fileState.reason) : null
+          const hintKey = 'file:' + batch.batchId + ':' + file.path
+          const displayName = fileState.displayable
+            ? (displayRelativePath(file.path) ?? '（路径未显示）')
+            : '路径无法安全显示'
           return React.createElement('label', {
             key: file.path,
             'data-cleanup-trash-file': file.path,
+            tabIndex: hintText ? 0 : undefined,
+            'aria-describedby': restoreHint && restoreHint.key === hintKey ? 'cleanup-restore-hint' : undefined,
+            onMouseEnter: hintText && typeof onShowHint === 'function'
+              ? (event) => onShowHint(hintKey, fileState.reason, event, 'mouse') : undefined,
+            onMouseLeave: hintText && typeof onHideHint === 'function' ? (event) => onHideHint(event) : undefined,
+            onFocus: hintText && typeof onShowHint === 'function'
+              ? (event) => onShowHint(hintKey, fileState.reason, event, 'focus') : undefined,
+            onBlur: hintText && typeof onHideHint === 'function' ? (event) => onHideHint(event) : undefined,
+            onKeyDown: hintText && typeof onHintKeyDown === 'function'
+              ? (event) => onHintKeyDown(event) : undefined,
             style: {
               display: 'grid', gridTemplateColumns: '20px minmax(0, 1fr) auto', gap: 8,
               alignItems: 'center', padding: '6px 6px 6px 26px', borderRadius: T.radiusSm,
-              cursor: batchDisabled ? 'not-allowed' : 'pointer',
-              color: batchDisabled ? T.faint : T.text,
+              cursor: fileState.disabled ? 'not-allowed' : 'pointer',
+              color: fileState.disabled ? T.faint : T.text,
               background: checked ? T.ghostActiveFill : 'transparent',
             },
           },
           React.createElement('input', {
-            type: 'checkbox', checked, disabled: batchDisabled,
+            type: 'checkbox', checked, disabled: fileState.disabled,
             onChange: () => onToggleFile(batch.batchId, file.path),
           }),
           React.createElement('span', {
             style: { minWidth: 0, fontSize: 13, lineHeight: '19px', wordBreak: 'break-all' },
-          }, displayRelativePath(file.path) ?? '（路径未显示）'),
+          }, displayName),
           React.createElement('span', {
             style: { fontSize: 12, color: T.faint, fontVariantNumeric: 'tabular-nums' },
           }, fmtBytes(file.size)))
         })
+        : null
+      const excludedNode = batchState && batchState.showExcludedNotice
+        ? React.createElement('div', {
+          key: 'excluded',
+          'data-cleanup-trash-excluded': batch.batchId,
+          style: { padding: '4px 6px 2px 26px', fontSize: 12, lineHeight: '18px', color: T.dim },
+        }, restoreExcludedNotice(batchState.excludedPathCount))
         : null
       return React.createElement('div', {
         key: batch.batchId,
@@ -159,15 +238,8 @@ export function renderTrashView({
         React.createElement('span', { style: { fontSize: 12, color: T.faint } }, formatTrashTime(batch.createdAt)),
         React.createElement('span', { style: { fontSize: 12, color: T.dim } }, files.length + ' 个文件'),
         React.createElement('span', { style: { fontSize: 12, color: T.dim, fontVariantNumeric: 'tabular-nums' } }, fmtBytes(batch.bytes)))),
-        React.createElement('input', {
-          type: 'checkbox',
-          'data-cleanup-trash-select-batch': batch.batchId,
-          checked: allSelected,
-          disabled: batchDisabled,
-          'aria-label': '全选本批 ' + batch.batchId,
-          onChange: () => onToggleBatchSelectAll(batch.batchId),
-        })),
-      fileRows)
+        selectAllNode),
+      fileRows, excludedNode)
     })
     : null
 
@@ -220,7 +292,9 @@ export function renderTrashView({
     } else if (state === 'failed') {
       message = '恢复失败：所选文件均未恢复。'
     } else if (state === 'rejected') {
-      message = '恢复请求被拒绝：' + diagnosticText(restoreReceipt.error, '未知原因') + '。未移动或恢复任何文件。'
+      message = restoreReceipt.tooLarge === true
+        ? RESTORE_TOO_LARGE_NOTICE
+        : '恢复请求被拒绝：' + diagnosticText(restoreReceipt.error, '未知原因') + '。未移动或恢复任何文件。'
     } else if (state === 'unknown') {
       message = '未收到有效恢复回执（' + diagnosticText(restoreReceipt.error, '未知原因')
         + '），结果未知，不会自动重试，已刷新列表供核对。' + verifyCopies
@@ -269,6 +343,21 @@ export function renderTrashView({
     : null
 
   const restoreDisabled = selectedCount === 0 || Boolean(restoreInFlight)
+  const selectionColumn = React.createElement('div', {
+    style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 180px' },
+  },
+  React.createElement('span', {
+    'data-cleanup-trash-selection': 'true',
+    style: { fontSize: 13, lineHeight: '20px', color: T.dim },
+  }, '已选 ' + selectedCount + ' 个 · ' + fmtBytes(selectedBytes)),
+  effectiveSelection.summaryLimitHint
+    ? React.createElement('span', {
+      'data-cleanup-trash-limit-hint': 'true',
+      style: { fontSize: 12, lineHeight: '18px', color: T.warn },
+    }, RESTORE_SUMMARY_LIMIT_HINT)
+    : null)
+  const clearStyle = Object.assign({}, outlineButton('sm', selectedCount === 0), { flex: '0 0 auto' })
+  const restoreStyle = Object.assign({}, primaryButton('sm', restoreDisabled), { flex: '0 0 auto' })
   const footer = React.createElement('div', {
     key: 'footer',
     style: {
@@ -276,17 +365,14 @@ export function renderTrashView({
       paddingTop: 12, borderTop: '1px solid ' + T.border,
     },
   },
-  React.createElement('span', {
-    'data-cleanup-trash-selection': 'true',
-    style: { fontSize: 13, lineHeight: '20px', color: T.dim },
-  }, '已选 ' + selectedCount + ' 个 · ' + fmtBytes(selectedBytes)),
+  selectionColumn,
   React.createElement('span', { style: { flex: 1 } }),
   React.createElement('button', {
     type: 'button',
     'data-cleanup-trash-clear': 'true',
     disabled: selectedCount === 0,
     onClick: onClearSelection,
-    style: outlineButton('sm', selectedCount === 0),
+    style: clearStyle,
   }, '取消选择'),
   React.createElement('button', {
     type: 'button',
@@ -294,7 +380,7 @@ export function renderTrashView({
     ref: restoreEntryRef,
     disabled: restoreDisabled,
     onClick: restoreDisabled || typeof onRestore !== 'function' ? undefined : () => onRestore(),
-    style: primaryButton('sm', restoreDisabled),
+    style: restoreStyle,
   }, '恢复所选'))
 
   const body = React.createElement('div', {
@@ -302,8 +388,44 @@ export function renderTrashView({
     style: { flex: 1, minHeight: 120, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8 },
   }, loadingNode, errorNode, emptyNode, batchNodes)
 
+  const hintNode = restoreHint && restoreHint.text
+    ? React.createElement('div', {
+      key: 'restore-hint',
+      id: 'cleanup-restore-hint',
+      role: 'tooltip',
+      ref: restoreHintElementRef,
+      'data-cleanup-trash-hint': restoreHint.reason,
+      'data-cleanup-trash-placement': restoreHint.placement,
+      onMouseEnter: typeof onHintEnter === 'function' ? (event) => onHintEnter(event) : undefined,
+      onMouseLeave: typeof onHideHint === 'function' ? (event) => onHideHint(event) : undefined,
+      style: {
+        position: 'fixed',
+        left: restoreHint.left,
+        top: restoreHint.top,
+        zIndex: 1300,
+        width: restoreHint.width,
+        maxWidth: restoreHint.maxWidth,
+        maxHeight: restoreHint.maxHeight,
+        overflowX: 'hidden',
+        overflowY: restoreHint.scrollable ? 'auto' : 'visible',
+        overscrollBehavior: 'contain',
+        boxSizing: 'border-box',
+        padding: '8px 10px',
+        borderRadius: T.radiusSm,
+        border: '1px solid ' + T.border,
+        background: T.surface,
+        color: T.text,
+        boxShadow: T.elevation,
+        fontSize: 12,
+        lineHeight: '18px',
+        whiteSpace: 'pre-line',
+        pointerEvents: restoreHint.scrollable ? 'auto' : 'none',
+      },
+    }, restoreHint.text)
+    : null
+
   return React.createElement('div', {
     'data-cleanup-trash-view': 'true',
     style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 12, padding: '0 24px 4px', color: T.text },
-  }, header, abnormal, noticeNode, body, receiptNode, warningNode, footer)
+  }, header, abnormal, noticeNode, body, receiptNode, warningNode, footer, hintNode)
 }

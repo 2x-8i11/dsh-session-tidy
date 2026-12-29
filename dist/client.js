@@ -2074,6 +2074,310 @@ var __dshSessionTidyBundle__ = (() => {
     };
   }
 
+  // src/client/panel/restoreSelection.ts
+  var RESTORE_REQUEST_LIMIT = 64 * 1024;
+  function createRestoreSizeCache() {
+    return { emptyBodies: /* @__PURE__ */ new Map(), serializedPaths: /* @__PURE__ */ new Map() };
+  }
+  var encoder = new TextEncoder();
+  var defaultCache = createRestoreSizeCache();
+  function utf8Length(text) {
+    return encoder.encode(text).byteLength;
+  }
+  function serializedPathBytes(path, cache) {
+    const store = cache ? cache.serializedPaths : defaultCache.serializedPaths;
+    const hit = store.get(path);
+    if (hit !== void 0) return hit;
+    const bytes = utf8Length(JSON.stringify(path));
+    store.set(path, bytes);
+    return bytes;
+  }
+  function emptyRequestBodyBytes(batchId, root, cache) {
+    const store = cache ? cache.emptyBodies : defaultCache.emptyBodies;
+    const key = JSON.stringify([batchId, root]);
+    const hit = store.get(key);
+    if (hit !== void 0) return hit;
+    const bytes = utf8Length(JSON.stringify({ batchId, root, paths: [] }));
+    store.set(key, bytes);
+    return bytes;
+  }
+  function requestBodyBytes(request) {
+    return utf8Length(JSON.stringify({ batchId: request.batchId, root: request.root, paths: request.paths }));
+  }
+  function selectionRequestBytes(batchId, root, paths, cache) {
+    const empty = emptyRequestBodyBytes(batchId, root, cache);
+    if (paths.length === 0) return empty;
+    let bytes = empty;
+    for (const path of paths) bytes += serializedPathBytes(path, cache);
+    return bytes + (paths.length - 1);
+  }
+  function createSelectionMetrics(batchId, root, paths, cache) {
+    const bytes = batchId !== null && root !== null ? selectionRequestBytes(batchId, root, paths, cache) : emptyRequestBodyBytes("", "", cache);
+    return { batchId, root, paths, bytes, limit: RESTORE_REQUEST_LIMIT, allowed: bytes <= RESTORE_REQUEST_LIMIT };
+  }
+  function bytesAfterAdding(metrics, path, cache) {
+    const extra = serializedPathBytes(path, cache) + (metrics.paths.length > 0 ? 1 : 0);
+    return metrics.bytes + extra;
+  }
+  function fitsAfterAdding(metrics, path, cache) {
+    return bytesAfterAdding(metrics, path, cache) <= RESTORE_REQUEST_LIMIT;
+  }
+  function isRestorePathDisplayable(path) {
+    return typeof path === "string" && displayRelativePath(path) !== null;
+  }
+  var RESTORE_PATH_UNAVAILABLE_HINT = "文件路径包含无法安全显示的特殊字符，暂不支持面板恢复。\n请前往「设置 → 会话清扫 → 回收站」，\n点击「打开回收站文件夹」，\n找到对应批次，核对后手动复制文件进行恢复。";
+  var RESTORE_ITEM_LIMIT_HINT = "加入此文件将超过单次恢复请求的大小限制（64 KiB）。\n请分次选择恢复。";
+  var RESTORE_SELECT_ALL_LIMIT_HINT = "本批次文件的路径信息总量超过单次恢复请求的大小限制\n（64 KiB），请分次选择恢复。";
+  var RESTORE_OTHER_BATCH_HINT = "已选择其他批次的文件，请先取消当前批次的选择，再选择此批次。";
+  var RESTORE_ALL_UNAVAILABLE_HINT = "本批次所有文件路径均无法安全显示，暂不支持面板恢复。";
+  var RESTORE_SUMMARY_LIMIT_HINT = "部分文件已达到单次恢复请求限制，请分次恢复。";
+  var RESTORE_TOO_LARGE_NOTICE = "恢复请求内容过大，未移动或恢复任何文件。\n请减少勾选数量，分次恢复。";
+  function restoreHintText(reason) {
+    switch (reason) {
+      case "path-unavailable":
+        return RESTORE_PATH_UNAVAILABLE_HINT;
+      case "request-limit":
+        return RESTORE_ITEM_LIMIT_HINT;
+      case "select-all-limit":
+        return RESTORE_SELECT_ALL_LIMIT_HINT;
+      case "other-batch":
+        return RESTORE_OTHER_BATCH_HINT;
+      case "all-unavailable":
+        return RESTORE_ALL_UNAVAILABLE_HINT;
+      default:
+        return null;
+    }
+  }
+  function restoreExcludedNotice(count) {
+    return "已排除 " + count + " 个路径无法安全显示的文件。";
+  }
+  function filesOf(batch) {
+    if (!batch || !Array.isArray(batch.files)) return [];
+    return batch.files.filter((file) => Boolean(file) && typeof file === "object" && typeof file.path === "string");
+  }
+  function buildBatchSelectionState(batch, selectedBatchId, selectedSet, selectedMetrics, cache) {
+    const files = filesOf(batch);
+    const isSelectedBatch = selectedBatchId === batch.batchId;
+    const metrics = isSelectedBatch ? selectedMetrics : createSelectionMetrics(batch.batchId, batch.root, [], cache);
+    const states = [];
+    const displayablePaths = [];
+    let selectedCount = 0;
+    let selectedBytes = 0;
+    let excludedPathCount = 0;
+    let anyLimitBlocked = false;
+    for (const file of files) {
+      const displayable = isRestorePathDisplayable(file.path);
+      const checked = isSelectedBatch && displayable && selectedSet.has(file.path);
+      if (displayable) displayablePaths.push(file.path);
+      else excludedPathCount += 1;
+      if (checked) {
+        selectedCount += 1;
+        selectedBytes += Number(file.size) || 0;
+      }
+      let reason = null;
+      let wouldExceedLimit = false;
+      if (!displayable) {
+        reason = "path-unavailable";
+      } else if (selectedBatchId !== null && !isSelectedBatch) {
+        reason = "other-batch";
+      } else if (!checked) {
+        wouldExceedLimit = !fitsAfterAdding(metrics, file.path, cache);
+        if (wouldExceedLimit) {
+          reason = "request-limit";
+          anyLimitBlocked = true;
+        }
+      }
+      states.push({ file, displayable, checked, disabled: reason !== null, reason, wouldExceedLimit });
+    }
+    const allSelected = displayablePaths.length > 0 && displayablePaths.every((path) => isSelectedBatch && selectedSet.has(path));
+    const fullBytes = selectionRequestBytes(batch.batchId, batch.root, displayablePaths, cache);
+    const fullAllowed = fullBytes <= RESTORE_REQUEST_LIMIT;
+    let selectAllReason = null;
+    if (files.length === 0) selectAllReason = "empty";
+    else if (displayablePaths.length === 0) selectAllReason = "all-unavailable";
+    else if (selectedBatchId !== null && !isSelectedBatch) selectAllReason = "other-batch";
+    else if (!fullAllowed && !allSelected) selectAllReason = "select-all-limit";
+    return {
+      batchId: batch.batchId,
+      root: batch.root,
+      files: states,
+      selectAllChecked: allSelected,
+      selectAllDisabled: selectAllReason !== null,
+      selectAllReason,
+      excludedPathCount,
+      selectedCount,
+      selectedBytes,
+      requestBytes: metrics.bytes,
+      requestAllowed: metrics.allowed,
+      hasLimitBlockedUnselected: selectedCount > 0 && anyLimitBlocked,
+      showExcludedNotice: isSelectedBatch && excludedPathCount > 0 && displayablePaths.length > 0 && allSelected
+    };
+  }
+  function buildTrashSelectionView(input) {
+    const cache = input.cache || defaultCache;
+    const batches = Array.isArray(input.batches) ? input.batches : [];
+    const selectedSet = input.selectedPaths instanceof Set ? input.selectedPaths : /* @__PURE__ */ new Set();
+    const selectedBatch = input.selectedBatchId === null ? null : batches.find((batch) => Boolean(batch) && batch.batchId === input.selectedBatchId) || null;
+    const selectedFiles = selectedBatch ? filesOf(selectedBatch).filter((file) => selectedSet.has(file.path)) : [];
+    const selectedPaths = selectedFiles.map((file) => file.path);
+    const metrics = selectedBatch ? createSelectionMetrics(selectedBatch.batchId, selectedBatch.root, selectedPaths, cache) : createSelectionMetrics(null, null, [], cache);
+    const states = /* @__PURE__ */ new Map();
+    for (const batch of batches) {
+      if (!batch || typeof batch.batchId !== "string") continue;
+      states.set(batch.batchId, buildBatchSelectionState(batch, input.selectedBatchId, selectedSet, metrics, cache));
+    }
+    const selectedBatchState = selectedBatch ? states.get(selectedBatch.batchId) || null : null;
+    const selectedBytes = selectedFiles.reduce((total, file) => total + (Number(file.size) || 0), 0);
+    return {
+      selectedBatchId: input.selectedBatchId,
+      selectedBatch,
+      selectedPaths,
+      selectedCount: selectedPaths.length,
+      selectedBytes,
+      requestBytes: metrics.bytes,
+      requestLimit: RESTORE_REQUEST_LIMIT,
+      requestAllowed: metrics.allowed,
+      batches: states,
+      selectedBatchState,
+      summaryLimitHint: Boolean(selectedBatchState && selectedBatchState.hasLimitBlockedUnselected)
+    };
+  }
+  function toggleRestoreFileSelection(input) {
+    const { batch, selection, filePath } = input;
+    if (!batch || typeof batch.batchId !== "string" || typeof filePath !== "string") return selection;
+    if (selection.batchId !== null && selection.batchId !== batch.batchId) return selection;
+    const next = new Set(selection.paths);
+    if (next.has(filePath)) {
+      next.delete(filePath);
+      return next.size === 0 ? { batchId: null, paths: /* @__PURE__ */ new Set() } : { batchId: batch.batchId, paths: next };
+    }
+    const files = filesOf(batch);
+    const file = files.find((item) => item.path === filePath);
+    if (!file || !isRestorePathDisplayable(filePath)) return selection;
+    const existingPaths = Array.from(selection.paths);
+    const metrics = createSelectionMetrics(batch.batchId, batch.root, existingPaths, input.cache);
+    if (!fitsAfterAdding(metrics, filePath, input.cache)) return selection;
+    next.add(filePath);
+    return { batchId: batch.batchId, paths: next };
+  }
+  function toggleRestoreSelectAll(input) {
+    const { batch, selection } = input;
+    if (!batch || typeof batch.batchId !== "string") return selection;
+    if (selection.batchId !== null && selection.batchId !== batch.batchId) return selection;
+    const displayablePaths = filesOf(batch).filter((file) => isRestorePathDisplayable(file.path)).map((file) => file.path);
+    if (displayablePaths.length === 0) return selection;
+    const allSelected = displayablePaths.every((path) => selection.paths.has(path));
+    if (allSelected) return { batchId: null, paths: /* @__PURE__ */ new Set() };
+    if (selectionRequestBytes(batch.batchId, batch.root, displayablePaths, input.cache) > RESTORE_REQUEST_LIMIT) return selection;
+    return { batchId: batch.batchId, paths: new Set(displayablePaths) };
+  }
+  function validateRestoreSubmission(input) {
+    const request = input.request;
+    const requestPaths = request && Array.isArray(request.paths) ? request.paths : [];
+    const rawBytes = request && typeof request.batchId === "string" && typeof request.root === "string" ? requestBodyBytes({ batchId: request.batchId, root: request.root, paths: requestPaths }) : 0;
+    if (!input.batchId || !input.root || input.selectionBatchId !== input.batchId || !request || request.batchId !== input.batchId || request.root !== input.root) {
+      return { ok: false, reason: "batch-mismatch", bytes: rawBytes };
+    }
+    const selectionPaths = Array.isArray(input.selectionPaths) ? input.selectionPaths : [];
+    if (selectionPaths.length === 0 || requestPaths.length === 0) return { ok: false, reason: "empty", bytes: rawBytes };
+    const selectedSet = new Set(selectionPaths);
+    const requestSet = new Set(requestPaths);
+    if (selectedSet.size !== selectionPaths.length || requestSet.size !== requestPaths.length) {
+      return { ok: false, reason: "duplicate-path", bytes: rawBytes };
+    }
+    if (input.snapshot) {
+      const snapshot2 = input.snapshot;
+      const snapshotPaths = Array.isArray(snapshot2.paths) ? snapshot2.paths : [];
+      if (snapshot2.batchId !== request.batchId || snapshot2.root !== request.root || snapshotPaths.length !== requestPaths.length || !snapshotPaths.every((path, index) => path === requestPaths[index])) {
+        return { ok: false, reason: "snapshot-mismatch", bytes: rawBytes };
+      }
+    }
+    if (selectedSet.size !== requestSet.size || !requestPaths.every((path) => selectedSet.has(path))) {
+      return { ok: false, reason: "selection-mismatch", bytes: rawBytes };
+    }
+    const batchFiles = Array.isArray(input.batchFiles) ? input.batchFiles : [];
+    const batchPathSet = new Set(batchFiles.filter((file) => Boolean(file) && typeof file === "object" && typeof file.path === "string").map((file) => file.path));
+    for (const path of requestPaths) {
+      if (typeof path !== "string" || !isRestorePathDisplayable(path)) return { ok: false, reason: "path-unavailable", bytes: rawBytes };
+      if (!batchPathSet.has(path)) return { ok: false, reason: "path-not-in-batch", bytes: rawBytes };
+    }
+    if (rawBytes > RESTORE_REQUEST_LIMIT) return { ok: false, reason: "too-large", bytes: rawBytes };
+    return { ok: true, reason: null, bytes: rawBytes };
+  }
+  function restoreValidationNotice(reason) {
+    if (reason === "too-large") {
+      return "当前选择超过单次恢复请求的大小限制（64 KiB），无法提交恢复；未恢复或移动任何文件。请分次选择恢复。";
+    }
+    if (reason === "path-unavailable") {
+      return "当前选择包含路径无法安全显示的文件，无法提交恢复；未恢复或移动任何文件。请重新选择。";
+    }
+    return "当前选择与恢复确认不一致或已发生变化，之前的确认已失效；未恢复或移动任何文件。请重新选择并点击「恢复所选」。";
+  }
+
+  // src/client/panel/restoreTooltip.ts
+  var RESTORE_TOOLTIP_MARGIN = 8;
+  var RESTORE_TOOLTIP_GAP = 6;
+  function finiteNumber(value, fallback) {
+    return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  }
+  function safeMargin(viewport, requested) {
+    const limit = Math.max(0, Math.floor((viewport - 1) / 2));
+    return Math.min(Math.max(0, requested), limit);
+  }
+  function restoreTooltipWidth(viewportWidth, margin = RESTORE_TOOLTIP_MARGIN) {
+    const viewport = Math.max(1, finiteNumber(viewportWidth, 380));
+    const marginX = safeMargin(viewport, finiteNumber(margin, RESTORE_TOOLTIP_MARGIN));
+    const maxWidth = Math.max(0, viewport - marginX * 2);
+    const preferred = Math.min(360, Math.max(200, viewport - RESTORE_TOOLTIP_MARGIN * 2));
+    return Math.max(0, Math.min(preferred, maxWidth));
+  }
+  function positionRestoreTooltip(input) {
+    const requestedMargin = Math.max(0, finiteNumber(input.margin, RESTORE_TOOLTIP_MARGIN));
+    const gap = Math.max(0, finiteNumber(input.gap, RESTORE_TOOLTIP_GAP));
+    const viewportWidth = Math.max(1, finiteNumber(input.viewport && input.viewport.width, 380));
+    const viewportHeight = Math.max(1, finiteNumber(input.viewport && input.viewport.height, 600));
+    const marginX = safeMargin(viewportWidth, requestedMargin);
+    const marginY = safeMargin(viewportHeight, requestedMargin);
+    const maxWidth = Math.max(0, viewportWidth - marginX * 2);
+    const rawTooltipWidth = Math.max(0, finiteNumber(input.tooltip && input.tooltip.width, 0));
+    const tooltipWidth = Math.min(rawTooltipWidth, maxWidth);
+    const height = Math.max(0, finiteNumber(input.tooltip && input.tooltip.height, 0));
+    const triggerLeft = finiteNumber(input.trigger && input.trigger.left, marginX);
+    const triggerTop = finiteNumber(input.trigger && input.trigger.top, marginY);
+    const triggerBottom = finiteNumber(input.trigger && input.trigger.bottom, triggerTop);
+    const maxLeft = Math.max(marginX, viewportWidth - marginX - tooltipWidth);
+    const left = Math.max(marginX, Math.min(triggerLeft, maxLeft));
+    const belowSpace = Math.max(0, viewportHeight - marginY - (triggerBottom + gap));
+    const aboveSpace = Math.max(0, triggerTop - gap - marginY);
+    let placement;
+    let maxHeight;
+    let top;
+    if (belowSpace >= height) {
+      placement = "bottom";
+      maxHeight = belowSpace;
+      top = triggerBottom + gap;
+    } else if (aboveSpace >= height) {
+      placement = "top";
+      maxHeight = aboveSpace;
+      top = triggerTop - gap - height;
+    } else {
+      placement = aboveSpace > belowSpace ? "top" : "bottom";
+      maxHeight = Math.max(0, placement === "top" ? aboveSpace : belowSpace);
+      top = placement === "top" ? triggerTop - gap - maxHeight : triggerBottom + gap;
+    }
+    const occupiedHeight = Math.min(height, maxHeight);
+    const maxTop = Math.max(marginY, viewportHeight - marginY - occupiedHeight);
+    top = Math.max(marginY, Math.min(top, maxTop));
+    return {
+      left,
+      top,
+      maxWidth,
+      maxHeight,
+      placement,
+      scrollable: height > maxHeight
+    };
+  }
+
   // src/client/panel/useTrash.js
   var emptySummary = () => ({ batches: 0, files: 0, bytes: 0, abnormal: 0, pending: 0 });
   var emptyTrashList = () => ({
@@ -2089,6 +2393,49 @@ var __dshSessionTidyBundle__ = (() => {
     return String(right && right.batchId || "").localeCompare(String(left && left.batchId || ""));
   });
   var restoreInvalidNotice = "选择或回收站列表已变化，之前的恢复确认已失效；未恢复或移动任何文件。请重新选择并点击「恢复所选」。";
+  var RESTORE_HINT_CLOSE_DELAY_MS = 150;
+  var RESTORE_HINT_SWITCH_DELAY_MS = 150;
+  function readHintViewport(previous) {
+    const fallbackWidth = previous && Number.isFinite(previous.width) && previous.width > 0 ? previous.width : 380;
+    const fallbackHeight = previous && Number.isFinite(previous.height) && previous.height > 0 ? previous.height : 600;
+    const width = typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : fallbackWidth;
+    const height = typeof window !== "undefined" && Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : fallbackHeight;
+    return { width: Math.max(1, width), height: Math.max(1, height) };
+  }
+  function isInsideRestoreHint(node, target) {
+    if (!node || !target) return false;
+    if (target === node) return true;
+    if (typeof node.contains === "function") {
+      try {
+        return node.contains(target);
+      } catch (error) {
+      }
+    }
+    let cursor = typeof target === "object" && target !== null ? target.parentNode : null;
+    let depth = 0;
+    while (cursor && depth < 32) {
+      if (cursor === node) return true;
+      cursor = typeof cursor === "object" && cursor !== null ? cursor.parentNode : null;
+      depth += 1;
+    }
+    return false;
+  }
+  function measureRestoreHint(node, fallbackWidth, fallbackHeight) {
+    if (!node || typeof node.getBoundingClientRect !== "function") return null;
+    const rect = node.getBoundingClientRect();
+    if (!rect) return null;
+    const rectWidth = Number.isFinite(rect.width) && rect.width > 0 ? rect.width : fallbackWidth;
+    const rectHeight = Number.isFinite(rect.height) && rect.height > 0 ? rect.height : 0;
+    const offsetHeight = Number.isFinite(node.offsetHeight) && node.offsetHeight > 0 ? node.offsetHeight : rectHeight;
+    const clientHeight = Number.isFinite(node.clientHeight) && node.clientHeight >= 0 ? node.clientHeight : offsetHeight;
+    const scrollHeight = Number.isFinite(node.scrollHeight) && node.scrollHeight > 0 ? node.scrollHeight : Math.max(clientHeight, rectHeight, Number.isFinite(fallbackHeight) ? fallbackHeight : 0);
+    const borderHeight = Math.max(0, offsetHeight - clientHeight);
+    const naturalHeight = Math.max(clientHeight, scrollHeight) + borderHeight;
+    return {
+      width: rectWidth,
+      height: naturalHeight > 0 ? naturalHeight : Math.max(rectHeight, Number.isFinite(fallbackHeight) ? fallbackHeight : 0)
+    };
+  }
   function useTrash({ open, opening, tab }) {
     const [list, setList] = react_default.useState(emptyTrashList);
     const [expanded, setExpanded] = react_default.useState(() => /* @__PURE__ */ new Set());
@@ -2098,6 +2445,7 @@ var __dshSessionTidyBundle__ = (() => {
     const [restoreReceipt, setRestoreReceipt] = react_default.useState(null);
     const [restoreNotice, setRestoreNotice] = react_default.useState(null);
     const [restoreRefreshWarning, setRestoreRefreshWarning] = react_default.useState(null);
+    const [restoreHint, setRestoreHint] = react_default.useState(null);
     const trashRun = react_default.useRef(0);
     const lifecycle = react_default.useRef({ open: false, opening: null, tab: "current" });
     const restoreConfirmRef = react_default.useRef(null);
@@ -2111,10 +2459,30 @@ var __dshSessionTidyBundle__ = (() => {
     const restoreFocusRef = react_default.useRef(null);
     const restoreSeq = react_default.useRef(0);
     const restoreAttemptSeq = react_default.useRef(0);
+    const listRef = react_default.useRef(list);
+    listRef.current = list;
+    const selectionRef = react_default.useRef(selection);
+    selectionRef.current = selection;
+    const restoreHintRef = react_default.useRef(null);
+    const restoreHintElementRef = react_default.useRef(null);
+    const restoreHintAnchorRef = react_default.useRef(null);
+    const restoreHintCloseTimerRef = react_default.useRef(null);
+    const restoreHintCloseTokenRef = react_default.useRef(0);
+    const restoreHintSwitchTimerRef = react_default.useRef(null);
+    const restoreHintSwitchTokenRef = react_default.useRef(0);
+    const restoreSizeCacheRef = react_default.useRef(null);
+    if (!restoreSizeCacheRef.current) restoreSizeCacheRef.current = createRestoreSizeCache();
     const batches = Array.isArray(list.batches) ? list.batches : [];
-    const selectedBatch = selection.batchId === null ? null : batches.find((batch) => batch.batchId === selection.batchId) || null;
-    const selectedPathsList = selectedBatch && Array.isArray(selectedBatch.files) ? selectedBatch.files.filter((file) => selection.paths.has(file.path)).map((file) => file.path) : [];
-    const selectedBytes = selectedBatch && Array.isArray(selectedBatch.files) ? selectedBatch.files.reduce((total, file) => total + (selection.paths.has(file.path) ? Number(file.size) || 0 : 0), 0) : 0;
+    const selectionView = buildTrashSelectionView({
+      batches,
+      selectedBatchId: selection.batchId,
+      selectedPaths: selection.paths,
+      cache: restoreSizeCacheRef.current
+    });
+    const selectedBatch = selectionView.selectedBatch;
+    const selectedPathsList = selectionView.selectedPaths;
+    const selectedBytes = selectionView.selectedBytes;
+    const requestBytes = selectionView.requestBytes;
     const snapshot2 = {
       open: Boolean(open),
       opening,
@@ -2126,17 +2494,208 @@ var __dshSessionTidyBundle__ = (() => {
       selectionKey: restoreSelectionFingerprint(selection.batchId, selectedBatch ? selectedBatch.root : null, selectedPathsList),
       generation: Number.isFinite(list.generation) ? list.generation : 0,
       count: selectedPathsList.length,
-      bytes: selectedBytes
+      bytes: selectedBytes,
+      requestBytes
     };
     const snapshotRef = react_default.useRef(snapshot2);
     snapshotRef.current = snapshot2;
     const restoreSubmitting = Boolean(restoreConfirm && restoreConfirmRef.current && restoreConfirm.id === restoreConfirmRef.current.id && restoreSubmittingRef.current);
-    const restoreLive = Boolean(restoreConfirm && restoreConfirmRef.current && restoreConfirm.id === restoreConfirmRef.current.id && panelState.open && panelState.opening === restoreConfirm.opening && open && opening === restoreConfirm.opening && tab === "trash" && (restoreSubmitting || snapshot2.batchId === restoreConfirm.batchId && snapshot2.root === restoreConfirm.root && snapshot2.createdAt === restoreConfirm.createdAt && snapshot2.selectionKey === restoreConfirm.selectionKey && snapshot2.generation === restoreConfirm.generation && snapshot2.count === restoreConfirm.count && snapshot2.bytes === restoreConfirm.bytes && snapshot2.paths.join("\n") === restoreConfirm.paths.join("\n")));
+    const restoreLive = Boolean(restoreConfirm && restoreConfirmRef.current && restoreConfirm.id === restoreConfirmRef.current.id && panelState.open && panelState.opening === restoreConfirm.opening && open && opening === restoreConfirm.opening && tab === "trash" && (restoreSubmitting || snapshot2.batchId === restoreConfirm.batchId && snapshot2.root === restoreConfirm.root && snapshot2.createdAt === restoreConfirm.createdAt && snapshot2.selectionKey === restoreConfirm.selectionKey && snapshot2.generation === restoreConfirm.generation && snapshot2.count === restoreConfirm.count && snapshot2.bytes === restoreConfirm.bytes && snapshot2.requestBytes === restoreConfirm.requestBytes && snapshot2.paths.join("\n") === restoreConfirm.paths.join("\n")));
     const restoreConfirmId = restoreLive ? restoreConfirm.id : null;
+    const restoreHintHasMeasuredHeight = Boolean(restoreHint && restoreHint.measuredHeight !== null && restoreHint.measuredHeight !== void 0);
+    const restoreHintPlacement = restoreHint ? positionRestoreTooltip({
+      trigger: restoreHint.trigger,
+      tooltip: {
+        width: restoreHint.measuredWidth !== null && restoreHint.measuredWidth !== void 0 ? restoreHint.measuredWidth : restoreHint.width,
+        height: restoreHintHasMeasuredHeight ? restoreHint.measuredHeight : 0
+      },
+      viewport: restoreHint.viewport
+    }) : null;
+    const restoreHintView = restoreHint && restoreHintPlacement ? {
+      ...restoreHint,
+      ...restoreHintPlacement,
+      maxHeight: restoreHintHasMeasuredHeight ? restoreHintPlacement.maxHeight : "none"
+    } : null;
+    restoreHintRef.current = restoreHintView;
+    const hintOpen = Boolean(restoreHint);
+    const cancelRestoreHintClose = react_default.useCallback(() => {
+      restoreHintCloseTokenRef.current += 1;
+      if (restoreHintCloseTimerRef.current !== null) {
+        if (typeof clearTimeout === "function") clearTimeout(restoreHintCloseTimerRef.current);
+        restoreHintCloseTimerRef.current = null;
+      }
+    }, []);
+    const cancelRestoreHintSwitch = react_default.useCallback(() => {
+      restoreHintSwitchTokenRef.current += 1;
+      if (restoreHintSwitchTimerRef.current !== null) {
+        if (typeof clearTimeout === "function") clearTimeout(restoreHintSwitchTimerRef.current);
+        restoreHintSwitchTimerRef.current = null;
+      }
+    }, []);
+    const cancelRestoreHintTimers = react_default.useCallback(() => {
+      cancelRestoreHintClose();
+      cancelRestoreHintSwitch();
+    }, [cancelRestoreHintClose, cancelRestoreHintSwitch]);
+    const applyRestoreHint = react_default.useCallback((key, reason, text, node) => {
+      const rect = node && typeof node.getBoundingClientRect === "function" ? node.getBoundingClientRect() : null;
+      const left = rect && Number.isFinite(rect.left) ? rect.left : 16;
+      const top = rect && Number.isFinite(rect.top) ? rect.top : 80;
+      const right = rect && Number.isFinite(rect.right) ? rect.right : left;
+      const bottom = rect && Number.isFinite(rect.bottom) ? rect.bottom : top;
+      restoreHintAnchorRef.current = node && typeof node.getBoundingClientRect === "function" ? node : null;
+      const viewport = readHintViewport(null);
+      const width = restoreTooltipWidth(viewport.width);
+      const trigger = { left, top, right, bottom };
+      setRestoreHint((previous) => previous && previous.key === key && previous.reason === reason && previous.text === text && previous.trigger.left === trigger.left && previous.trigger.top === trigger.top && previous.trigger.right === trigger.right && previous.trigger.bottom === trigger.bottom && previous.viewport.width === viewport.width && previous.viewport.height === viewport.height && previous.width === width ? previous : { key, reason, text, trigger, viewport, width, measuredWidth: null, measuredHeight: null });
+    }, []);
+    const dismissRestoreHint = react_default.useCallback(() => {
+      cancelRestoreHintTimers();
+      restoreHintAnchorRef.current = null;
+      setRestoreHint(null);
+    }, [cancelRestoreHintTimers]);
+    const hideRestoreHint = react_default.useCallback((event) => {
+      const related = event && event.relatedTarget;
+      if (isInsideRestoreHint(restoreHintElementRef.current, related)) {
+        cancelRestoreHintTimers();
+        return;
+      }
+      cancelRestoreHintSwitch();
+      const current = restoreHintRef.current;
+      if (current && current.scrollable) {
+        cancelRestoreHintClose();
+        const token = restoreHintCloseTokenRef.current;
+        const expectedKey = current.key;
+        const timer = setTimeout(() => {
+          restoreHintCloseTimerRef.current = null;
+          if (restoreHintCloseTokenRef.current !== token) return;
+          restoreHintCloseTokenRef.current += 1;
+          restoreHintAnchorRef.current = null;
+          setRestoreHint((previous) => previous && previous.key === expectedKey ? null : previous);
+        }, RESTORE_HINT_CLOSE_DELAY_MS);
+        restoreHintCloseTimerRef.current = timer;
+        return;
+      }
+      dismissRestoreHint();
+    }, [cancelRestoreHintClose, cancelRestoreHintSwitch, cancelRestoreHintTimers, dismissRestoreHint]);
+    const showRestoreHint = react_default.useCallback((key, reason, event, source = "mouse") => {
+      const text = restoreHintText(reason);
+      if (!text) return;
+      const node = event && event.currentTarget;
+      const current = restoreHintRef.current;
+      if (source === "mouse" && current && current.scrollable && current.key !== key) {
+        cancelRestoreHintClose();
+        cancelRestoreHintSwitch();
+        const token = restoreHintSwitchTokenRef.current;
+        const currentKey = current.key;
+        const timer = setTimeout(() => {
+          restoreHintSwitchTimerRef.current = null;
+          if (restoreHintSwitchTokenRef.current !== token) return;
+          restoreHintSwitchTokenRef.current += 1;
+          const active = restoreHintRef.current;
+          if (!active || active.key !== currentKey) return;
+          const validNode = node && typeof node.getBoundingClientRect === "function" && (typeof node.isConnected !== "boolean" || node.isConnected);
+          if (!validNode) {
+            restoreHintAnchorRef.current = null;
+            setRestoreHint((previous) => previous && previous.key === currentKey ? null : previous);
+            return;
+          }
+          applyRestoreHint(key, reason, text, node);
+        }, RESTORE_HINT_SWITCH_DELAY_MS);
+        restoreHintSwitchTimerRef.current = timer;
+        return;
+      }
+      cancelRestoreHintTimers();
+      applyRestoreHint(key, reason, text, node);
+    }, [applyRestoreHint, cancelRestoreHintClose, cancelRestoreHintSwitch, cancelRestoreHintTimers]);
+    const onRestoreHintKeyDown = react_default.useCallback((event) => {
+      if (!event) return;
+      const current = restoreHintRef.current;
+      if (event.key === "Escape") {
+        if (!current) return;
+        if (event.preventDefault) event.preventDefault();
+        if (event.stopPropagation) event.stopPropagation();
+        dismissRestoreHint();
+        return;
+      }
+      if (!current || !current.scrollable) return;
+      cancelRestoreHintTimers();
+      const node = restoreHintElementRef.current;
+      if (!node) return;
+      const viewportHeight = typeof node.clientHeight === "number" && node.clientHeight > 0 ? node.clientHeight : 120;
+      let delta = null;
+      if (event.key === "ArrowDown") delta = 32;
+      else if (event.key === "ArrowUp") delta = -32;
+      else if (event.key === "PageDown") delta = Math.max(32, viewportHeight * 0.8);
+      else if (event.key === "PageUp") delta = -Math.max(32, viewportHeight * 0.8);
+      else if (event.key === "Home") {
+        if (event.preventDefault) event.preventDefault();
+        if (typeof node.scrollTop === "number") node.scrollTop = 0;
+        return;
+      } else if (event.key === "End") {
+        if (event.preventDefault) event.preventDefault();
+        if (typeof node.scrollHeight === "number") node.scrollTop = node.scrollHeight;
+        return;
+      } else return;
+      if (event.preventDefault) event.preventDefault();
+      if (event.stopPropagation) event.stopPropagation();
+      if (typeof node.scrollBy === "function") node.scrollBy(0, delta);
+      else if (typeof node.scrollTop === "number") node.scrollTop = Math.max(0, node.scrollTop + delta);
+    }, [cancelRestoreHintTimers, dismissRestoreHint]);
+    react_default.useLayoutEffect(() => {
+      if (!restoreHint) return;
+      const node = restoreHintElementRef.current;
+      const measured = measureRestoreHint(node, restoreHint.width, restoreHint.measuredHeight);
+      if (!measured) return;
+      if (restoreHint.measuredWidth === measured.width && restoreHint.measuredHeight === measured.height) return;
+      setRestoreHint((previous) => previous && previous.key === restoreHint.key && previous.text === restoreHint.text ? { ...previous, measuredWidth: measured.width, measuredHeight: measured.height } : previous);
+    });
+    react_default.useEffect(() => {
+      if (!hintOpen) return void 0;
+      const onResize = () => {
+        setRestoreHint((previous) => {
+          if (!previous) return previous;
+          const anchor = restoreHintAnchorRef.current;
+          const rect = anchor && typeof anchor.getBoundingClientRect === "function" ? anchor.getBoundingClientRect() : null;
+          if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.top) || !Number.isFinite(rect.right) || !Number.isFinite(rect.bottom)) {
+            restoreHintAnchorRef.current = null;
+            return null;
+          }
+          const viewport = readHintViewport(previous.viewport);
+          const node = restoreHintElementRef.current;
+          const measured = measureRestoreHint(node, previous.width, previous.measuredHeight);
+          const measuredWidth = measured ? measured.width : previous.measuredWidth;
+          const measuredHeight = measured ? measured.height : previous.measuredHeight;
+          const width = restoreTooltipWidth(viewport.width);
+          const trigger = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+          if (previous.trigger.left === trigger.left && previous.trigger.top === trigger.top && previous.trigger.right === trigger.right && previous.trigger.bottom === trigger.bottom && previous.viewport.width === viewport.width && previous.viewport.height === viewport.height && previous.width === width && previous.measuredWidth === measuredWidth && previous.measuredHeight === measuredHeight) return previous;
+          return { ...previous, trigger, viewport, width, measuredWidth, measuredHeight };
+        });
+      };
+      const onScroll = (event) => {
+        if (isInsideRestoreHint(restoreHintElementRef.current, event && event.target)) {
+          return;
+        }
+        dismissRestoreHint();
+      };
+      window.addEventListener("resize", onResize);
+      window.addEventListener("scroll", onScroll, true);
+      return () => {
+        window.removeEventListener("resize", onResize);
+        window.removeEventListener("scroll", onScroll, true);
+        cancelRestoreHintTimers();
+        restoreHintAnchorRef.current = null;
+      };
+    }, [hintOpen, cancelRestoreHintTimers, dismissRestoreHint]);
     const refresh = react_default.useCallback(() => {
       const run = ++trashRun.current;
       setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
       setRestoreRefreshWarning(null);
+      dismissRestoreHint();
+      const cache = restoreSizeCacheRef.current;
+      if (cache) {
+        cache.emptyBodies.clear();
+        cache.serializedPaths.clear();
+      }
       setList((previous) => ({
         ...emptyTrashList(),
         status: "loading",
@@ -2172,9 +2731,15 @@ var __dshSessionTidyBundle__ = (() => {
           return false;
         }
       })();
-    }, []);
+    }, [dismissRestoreHint]);
     const refreshAfterRestore = react_default.useCallback(async () => {
       const run = ++trashRun.current;
+      dismissRestoreHint();
+      const cache = restoreSizeCacheRef.current;
+      if (cache) {
+        cache.emptyBodies.clear();
+        cache.serializedPaths.clear();
+      }
       try {
         const data = await fetchTrashBatches();
         if (trashRun.current !== run) return;
@@ -2197,47 +2762,75 @@ var __dshSessionTidyBundle__ = (() => {
         if (trashRun.current !== run) return;
         setRestoreRefreshWarning(error && typeof error.message === "string" ? error.message : String(error));
       }
-    }, []);
+    }, [dismissRestoreHint]);
     const retryRestoreRefresh = react_default.useCallback(() => {
       setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
       return refreshAfterRestore();
     }, [refreshAfterRestore]);
     const toggleBatchExpand = react_default.useCallback((batchId) => {
+      dismissRestoreHint();
       setExpanded((previous) => {
         const next = new Set(previous);
         if (next.has(batchId)) next.delete(batchId);
         else next.add(batchId);
         return next;
       });
-    }, []);
+    }, [dismissRestoreHint]);
     const clearSelection = react_default.useCallback(() => {
       setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
-    }, []);
+      dismissRestoreHint();
+    }, [dismissRestoreHint]);
     const toggleFile = react_default.useCallback((batchId, filePath) => {
+      dismissRestoreHint();
       setSelection((previous) => {
-        if (previous.batchId !== null && previous.batchId !== batchId) return previous;
-        const next = new Set(previous.paths);
-        if (next.has(filePath)) next.delete(filePath);
-        else next.add(filePath);
-        return { batchId: next.size === 0 ? null : batchId, paths: next };
+        const currentList = listRef.current;
+        const batchesNow = currentList && Array.isArray(currentList.batches) ? currentList.batches : [];
+        const batch = batchesNow.find((item) => Boolean(item) && item.batchId === batchId) || null;
+        return toggleRestoreFileSelection({
+          batch,
+          selection: previous,
+          filePath,
+          cache: restoreSizeCacheRef.current
+        });
       });
-    }, []);
+    }, [dismissRestoreHint]);
     const toggleBatchSelectAll = react_default.useCallback((batchId) => {
+      dismissRestoreHint();
       setSelection((previous) => {
-        if (previous.batchId !== null && previous.batchId !== batchId) return previous;
-        const batch = list.batches.find((item) => item.batchId === batchId);
-        if (!batch || !Array.isArray(batch.files) || batch.files.length === 0) return previous;
-        const paths = batch.files.map((file) => file.path);
-        const allSelected = previous.batchId === batchId && paths.every((filePath) => previous.paths.has(filePath));
-        return allSelected ? { batchId: null, paths: /* @__PURE__ */ new Set() } : { batchId, paths: new Set(paths) };
+        const currentList = listRef.current;
+        const batchesNow = currentList && Array.isArray(currentList.batches) ? currentList.batches : [];
+        const batch = batchesNow.find((item) => Boolean(item) && item.batchId === batchId) || null;
+        return toggleRestoreSelectAll({
+          batch,
+          selection: previous,
+          cache: restoreSizeCacheRef.current
+        });
       });
-    }, [list.batches]);
+    }, [dismissRestoreHint]);
     const openRestore = react_default.useCallback(() => {
       if (!panelState.open) return;
       if (restoreConfirmRef.current || restoreSubmittingRef.current) return;
       const current = snapshotRef.current;
       if (!current.open || current.tab !== "trash" || current.opening !== panelState.opening) return;
       if (!current.batchId || current.count === 0 || !current.root || typeof current.createdAt !== "string") return;
+      dismissRestoreHint();
+      const currentBatches = listRef.current && Array.isArray(listRef.current.batches) ? listRef.current.batches : [];
+      const batch = currentBatches.find((item) => Boolean(item) && item.batchId === current.batchId) || null;
+      const validation = validateRestoreSubmission({
+        selectionBatchId: selectionRef.current.batchId,
+        selectionPaths: Array.from(selectionRef.current.paths),
+        batchId: batch ? batch.batchId : null,
+        root: batch ? batch.root : null,
+        batchFiles: batch && Array.isArray(batch.files) ? batch.files : [],
+        request: { batchId: current.batchId, root: current.root, paths: current.paths },
+        snapshot: { batchId: current.batchId, root: current.root, paths: current.paths }
+      });
+      if (!validation.ok) {
+        restoreConfirmRef.current = null;
+        setRestoreConfirm(null);
+        setRestoreNotice(restoreValidationNotice(validation.reason));
+        return;
+      }
       restoreSeq.current += 1;
       const descriptor = {
         id: restoreSeq.current,
@@ -2249,13 +2842,14 @@ var __dshSessionTidyBundle__ = (() => {
         selectionKey: current.selectionKey,
         generation: current.generation,
         count: current.count,
-        bytes: current.bytes
+        bytes: current.bytes,
+        requestBytes: current.requestBytes
       };
       restoreConfirmRef.current = descriptor;
       setRestoreConfirm(descriptor);
       setRestoreNotice(null);
       restoreFocusRef.current = null;
-    }, []);
+    }, [dismissRestoreHint]);
     const cancelRestoreConfirm = react_default.useCallback(() => {
       if (!restoreConfirmRef.current || restoreSubmittingRef.current) return;
       restoreFocusRef.current = "restore";
@@ -2281,11 +2875,28 @@ var __dshSessionTidyBundle__ = (() => {
       if (!descriptor || !current || current.id !== descriptor.id) return;
       if (restoreSubmittingRef.current) return;
       const live = snapshotRef.current;
-      const matches = panelState.open && live.open && live.opening === descriptor.opening && descriptor.opening === panelState.opening && live.tab === "trash" && live.batchId === descriptor.batchId && live.root === descriptor.root && live.createdAt === descriptor.createdAt && live.selectionKey === descriptor.selectionKey && live.generation === descriptor.generation && live.count === descriptor.count && live.bytes === descriptor.bytes && live.paths.length === descriptor.paths.length && live.paths.every((relative, index) => relative === descriptor.paths[index]);
+      const matches = panelState.open && live.open && live.opening === descriptor.opening && descriptor.opening === panelState.opening && live.tab === "trash" && live.batchId === descriptor.batchId && live.root === descriptor.root && live.createdAt === descriptor.createdAt && live.selectionKey === descriptor.selectionKey && live.generation === descriptor.generation && live.count === descriptor.count && live.bytes === descriptor.bytes && live.requestBytes === descriptor.requestBytes && live.paths.length === descriptor.paths.length && live.paths.every((relative, index) => relative === descriptor.paths[index]);
       if (!matches) {
         restoreConfirmRef.current = null;
         setRestoreConfirm(null);
         setRestoreNotice(restoreInvalidNotice);
+        return;
+      }
+      const currentBatches = listRef.current && Array.isArray(listRef.current.batches) ? listRef.current.batches : [];
+      const batch = currentBatches.find((item) => Boolean(item) && item.batchId === descriptor.batchId) || null;
+      const validation = validateRestoreSubmission({
+        selectionBatchId: selectionRef.current.batchId,
+        selectionPaths: Array.from(selectionRef.current.paths),
+        batchId: batch ? batch.batchId : null,
+        root: batch ? batch.root : null,
+        batchFiles: batch && Array.isArray(batch.files) ? batch.files : [],
+        request: { batchId: descriptor.batchId, root: descriptor.root, paths: descriptor.paths },
+        snapshot: { batchId: live.batchId, root: live.root, paths: live.paths }
+      });
+      if (!validation.ok) {
+        restoreConfirmRef.current = null;
+        setRestoreConfirm(null);
+        setRestoreNotice(restoreValidationNotice(validation.reason));
         return;
       }
       restoreSubmittingRef.current = true;
@@ -2322,7 +2933,16 @@ var __dshSessionTidyBundle__ = (() => {
           }
         } catch (error) {
           if (!isCurrentAttempt()) return;
-          if (error && (error.status === 400 || error.status === 409)) {
+          if (error && error.status === 413) {
+            nextReceipt = {
+              state: "rejected",
+              tooLarge: true,
+              batchId: descriptor.batchId,
+              restored: [],
+              failed: [],
+              error: error && typeof error.message === "string" ? error.message : String(error)
+            };
+          } else if (error && (error.status === 400 || error.status === 409)) {
             nextReceipt = {
               state: "rejected",
               batchId: descriptor.batchId,
@@ -2363,8 +2983,14 @@ var __dshSessionTidyBundle__ = (() => {
       const previous = lifecycle.current;
       const changed = previous.open !== open || previous.opening !== opening;
       lifecycle.current = { open, opening, tab };
+      dismissRestoreHint();
       if (changed) {
         trashRun.current += 1;
+        const cache = restoreSizeCacheRef.current;
+        if (cache) {
+          cache.emptyBodies.clear();
+          cache.serializedPaths.clear();
+        }
         setList(emptyTrashList());
         setExpanded(/* @__PURE__ */ new Set());
         setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
@@ -2377,7 +3003,7 @@ var __dshSessionTidyBundle__ = (() => {
       }
       if (!open) return;
       if (tab === "trash" && (changed || previous.tab !== "trash")) void refresh();
-    }, [open, opening, tab, refresh]);
+    }, [open, opening, tab, refresh, dismissRestoreHint]);
     react_default.useEffect(() => {
       if (!restoreConfirm || restoreLive) return;
       if (restoreConfirmRef.current && restoreConfirmRef.current.id !== restoreConfirm.id) return;
@@ -2414,6 +3040,7 @@ var __dshSessionTidyBundle__ = (() => {
     return {
       list,
       expanded,
+      selectionView,
       selectedBatchId: selection.batchId,
       selectedPaths: selection.paths,
       toggleBatchExpand,
@@ -2429,6 +3056,14 @@ var __dshSessionTidyBundle__ = (() => {
       restoreReceipt,
       restoreNotice,
       restoreRefreshWarning,
+      restoreHint: restoreHintView,
+      restoreHintRef,
+      restoreHintElementRef,
+      showRestoreHint,
+      hideRestoreHint,
+      dismissRestoreHint,
+      onHintEnter: cancelRestoreHintTimers,
+      onRestoreHintKeyDown,
       restoreConfirmRef,
       restoreCancelRef,
       restoreConfirmButtonRef,
@@ -2449,6 +3084,7 @@ var __dshSessionTidyBundle__ = (() => {
     expanded,
     selectedBatchId,
     selectedPaths,
+    selectionView,
     onRefresh,
     onToggleExpand,
     onToggleFile,
@@ -2461,6 +3097,12 @@ var __dshSessionTidyBundle__ = (() => {
     restoreNotice,
     restoreReceipt,
     restoreRefreshWarning,
+    restoreHint,
+    restoreHintElementRef,
+    onShowHint,
+    onHideHint,
+    onHintEnter,
+    onHintKeyDown,
     onRetryRefresh
   }) {
     const batches = list && Array.isArray(list.batches) ? list.batches : [];
@@ -2469,10 +3111,14 @@ var __dshSessionTidyBundle__ = (() => {
     const failed = list && list.status === "error";
     const ready = list && list.status === "ready";
     const expandedSet = expanded instanceof Set ? expanded : /* @__PURE__ */ new Set();
-    const chosenBatch = selectedBatchId === null || selectedBatchId === void 0 ? null : batches.find((batch) => batch.batchId === selectedBatchId) || null;
     const paths = selectedPaths instanceof Set ? selectedPaths : /* @__PURE__ */ new Set();
-    const selectedCount = paths.size;
-    const selectedBytes = chosenBatch && Array.isArray(chosenBatch.files) ? chosenBatch.files.reduce((total, file) => total + (paths.has(file.path) ? Number(file.size) || 0 : 0), 0) : 0;
+    const effectiveSelection = selectionView || buildTrashSelectionView({
+      batches,
+      selectedBatchId: selectedBatchId === void 0 ? null : selectedBatchId,
+      selectedPaths: paths
+    });
+    const selectedCount = effectiveSelection.selectedCount;
+    const selectedBytes = effectiveSelection.selectedBytes;
     const header = react_default.createElement(
       "div",
       {
@@ -2539,15 +3185,63 @@ var __dshSessionTidyBundle__ = (() => {
     const batchNodes = ready && batches.length > 0 ? batches.map((batch) => {
       const isExpanded = expandedSet.has(batch.batchId);
       const files = Array.isArray(batch.files) ? batch.files : [];
+      const batchState = effectiveSelection.batches.get(batch.batchId) || null;
       const batchDisabled = selectedBatchId !== null && selectedBatchId !== void 0 && selectedBatchId !== batch.batchId;
-      const allSelected = selectedBatchId === batch.batchId && files.length > 0 && files.every((file) => paths.has(file.path));
-      const fileRows = isExpanded ? files.map((file) => {
-        const checked = selectedBatchId === batch.batchId && paths.has(file.path);
+      const allSelected = batchState ? batchState.selectAllChecked : selectedBatchId === batch.batchId && files.length > 0 && files.every((file) => paths.has(file.path));
+      const selectAllDisabled = batchState ? batchState.selectAllDisabled : batchDisabled;
+      const selectAllReason = batchState ? batchState.selectAllReason : batchDisabled ? "other-batch" : null;
+      const selectAllHint = restoreHintText(selectAllReason);
+      const selectAllKey = "select-all:" + batch.batchId;
+      const selectAllInput = react_default.createElement("input", {
+        type: "checkbox",
+        "data-cleanup-trash-select-batch": batch.batchId,
+        checked: allSelected,
+        disabled: selectAllDisabled,
+        "aria-label": "全选本批 " + batch.batchId,
+        onChange: () => onToggleBatchSelectAll(batch.batchId)
+      });
+      const selectAllNode = react_default.createElement("span", {
+        key: "select-all",
+        "data-cleanup-trash-select-wrap": batch.batchId,
+        tabIndex: selectAllHint ? 0 : void 0,
+        "aria-describedby": restoreHint && restoreHint.key === selectAllKey ? "cleanup-restore-hint" : void 0,
+        onMouseEnter: selectAllHint && typeof onShowHint === "function" ? (event) => onShowHint(selectAllKey, selectAllReason, event, "mouse") : void 0,
+        onMouseLeave: selectAllHint && typeof onHideHint === "function" ? (event) => onHideHint(event) : void 0,
+        onFocus: selectAllHint && typeof onShowHint === "function" ? (event) => onShowHint(selectAllKey, selectAllReason, event, "focus") : void 0,
+        onBlur: selectAllHint && typeof onHideHint === "function" ? (event) => onHideHint(event) : void 0,
+        onKeyDown: selectAllHint && typeof onHintKeyDown === "function" ? (event) => onHintKeyDown(event) : void 0,
+        style: {
+          display: "inline-flex",
+          alignItems: "center",
+          borderRadius: T.radiusSm,
+          cursor: selectAllDisabled ? "not-allowed" : "pointer"
+        }
+      }, selectAllInput);
+      const fileRows = isExpanded ? files.map((file, index) => {
+        const fileState = batchState && batchState.files[index] && batchState.files[index].file.path === file.path ? batchState.files[index] : {
+          file,
+          displayable: displayRelativePath(file.path) !== null,
+          checked: selectedBatchId === batch.batchId && paths.has(file.path),
+          disabled: batchDisabled,
+          reason: batchDisabled ? "other-batch" : null,
+          wouldExceedLimit: false
+        };
+        const checked = fileState.checked;
+        const hintText = fileState.reason ? restoreHintText(fileState.reason) : null;
+        const hintKey = "file:" + batch.batchId + ":" + file.path;
+        const displayName = fileState.displayable ? displayRelativePath(file.path) ?? "（路径未显示）" : "路径无法安全显示";
         return react_default.createElement(
           "label",
           {
             key: file.path,
             "data-cleanup-trash-file": file.path,
+            tabIndex: hintText ? 0 : void 0,
+            "aria-describedby": restoreHint && restoreHint.key === hintKey ? "cleanup-restore-hint" : void 0,
+            onMouseEnter: hintText && typeof onShowHint === "function" ? (event) => onShowHint(hintKey, fileState.reason, event, "mouse") : void 0,
+            onMouseLeave: hintText && typeof onHideHint === "function" ? (event) => onHideHint(event) : void 0,
+            onFocus: hintText && typeof onShowHint === "function" ? (event) => onShowHint(hintKey, fileState.reason, event, "focus") : void 0,
+            onBlur: hintText && typeof onHideHint === "function" ? (event) => onHideHint(event) : void 0,
+            onKeyDown: hintText && typeof onHintKeyDown === "function" ? (event) => onHintKeyDown(event) : void 0,
             style: {
               display: "grid",
               gridTemplateColumns: "20px minmax(0, 1fr) auto",
@@ -2555,25 +3249,30 @@ var __dshSessionTidyBundle__ = (() => {
               alignItems: "center",
               padding: "6px 6px 6px 26px",
               borderRadius: T.radiusSm,
-              cursor: batchDisabled ? "not-allowed" : "pointer",
-              color: batchDisabled ? T.faint : T.text,
+              cursor: fileState.disabled ? "not-allowed" : "pointer",
+              color: fileState.disabled ? T.faint : T.text,
               background: checked ? T.ghostActiveFill : "transparent"
             }
           },
           react_default.createElement("input", {
             type: "checkbox",
             checked,
-            disabled: batchDisabled,
+            disabled: fileState.disabled,
             onChange: () => onToggleFile(batch.batchId, file.path)
           }),
           react_default.createElement("span", {
             style: { minWidth: 0, fontSize: 13, lineHeight: "19px", wordBreak: "break-all" }
-          }, displayRelativePath(file.path) ?? "（路径未显示）"),
+          }, displayName),
           react_default.createElement("span", {
             style: { fontSize: 12, color: T.faint, fontVariantNumeric: "tabular-nums" }
           }, fmtBytes(file.size))
         );
       }) : null;
+      const excludedNode = batchState && batchState.showExcludedNotice ? react_default.createElement("div", {
+        key: "excluded",
+        "data-cleanup-trash-excluded": batch.batchId,
+        style: { padding: "4px 6px 2px 26px", fontSize: 12, lineHeight: "18px", color: T.dim }
+      }, restoreExcludedNotice(batchState.excludedPathCount)) : null;
       return react_default.createElement(
         "div",
         {
@@ -2623,16 +3322,10 @@ var __dshSessionTidyBundle__ = (() => {
               react_default.createElement("span", { style: { fontSize: 12, color: T.dim, fontVariantNumeric: "tabular-nums" } }, fmtBytes(batch.bytes))
             )
           ),
-          react_default.createElement("input", {
-            type: "checkbox",
-            "data-cleanup-trash-select-batch": batch.batchId,
-            checked: allSelected,
-            disabled: batchDisabled,
-            "aria-label": "全选本批 " + batch.batchId,
-            onChange: () => onToggleBatchSelectAll(batch.batchId)
-          })
+          selectAllNode
         ),
-        fileRows
+        fileRows,
+        excludedNode
       );
     }) : null;
     const noticeNode = restoreNotice ? react_default.createElement("div", {
@@ -2680,7 +3373,7 @@ var __dshSessionTidyBundle__ = (() => {
       } else if (state === "failed") {
         message = "恢复失败：所选文件均未恢复。";
       } else if (state === "rejected") {
-        message = "恢复请求被拒绝：" + diagnosticText(restoreReceipt.error, "未知原因") + "。未移动或恢复任何文件。";
+        message = restoreReceipt.tooLarge === true ? RESTORE_TOO_LARGE_NOTICE : "恢复请求被拒绝：" + diagnosticText(restoreReceipt.error, "未知原因") + "。未移动或恢复任何文件。";
       } else if (state === "unknown") {
         message = "未收到有效恢复回执（" + diagnosticText(restoreReceipt.error, "未知原因") + "），结果未知，不会自动重试，已刷新列表供核对。" + verifyCopies;
       }
@@ -2742,6 +3435,22 @@ var __dshSessionTidyBundle__ = (() => {
       }, "重试刷新")
     ) : null;
     const restoreDisabled = selectedCount === 0 || Boolean(restoreInFlight);
+    const selectionColumn = react_default.createElement(
+      "div",
+      {
+        style: { display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: "1 1 180px" }
+      },
+      react_default.createElement("span", {
+        "data-cleanup-trash-selection": "true",
+        style: { fontSize: 13, lineHeight: "20px", color: T.dim }
+      }, "已选 " + selectedCount + " 个 · " + fmtBytes(selectedBytes)),
+      effectiveSelection.summaryLimitHint ? react_default.createElement("span", {
+        "data-cleanup-trash-limit-hint": "true",
+        style: { fontSize: 12, lineHeight: "18px", color: T.warn }
+      }, RESTORE_SUMMARY_LIMIT_HINT) : null
+    );
+    const clearStyle = Object.assign({}, outlineButton("sm", selectedCount === 0), { flex: "0 0 auto" });
+    const restoreStyle = Object.assign({}, primaryButton("sm", restoreDisabled), { flex: "0 0 auto" });
     const footer = react_default.createElement(
       "div",
       {
@@ -2755,17 +3464,14 @@ var __dshSessionTidyBundle__ = (() => {
           borderTop: "1px solid " + T.border
         }
       },
-      react_default.createElement("span", {
-        "data-cleanup-trash-selection": "true",
-        style: { fontSize: 13, lineHeight: "20px", color: T.dim }
-      }, "已选 " + selectedCount + " 个 · " + fmtBytes(selectedBytes)),
+      selectionColumn,
       react_default.createElement("span", { style: { flex: 1 } }),
       react_default.createElement("button", {
         type: "button",
         "data-cleanup-trash-clear": "true",
         disabled: selectedCount === 0,
         onClick: onClearSelection,
-        style: outlineButton("sm", selectedCount === 0)
+        style: clearStyle
       }, "取消选择"),
       react_default.createElement("button", {
         type: "button",
@@ -2773,17 +3479,50 @@ var __dshSessionTidyBundle__ = (() => {
         ref: restoreEntryRef,
         disabled: restoreDisabled,
         onClick: restoreDisabled || typeof onRestore !== "function" ? void 0 : () => onRestore(),
-        style: primaryButton("sm", restoreDisabled)
+        style: restoreStyle
       }, "恢复所选")
     );
     const body = react_default.createElement("div", {
       key: "body",
       style: { flex: 1, minHeight: 120, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }
     }, loadingNode, errorNode, emptyNode, batchNodes);
+    const hintNode = restoreHint && restoreHint.text ? react_default.createElement("div", {
+      key: "restore-hint",
+      id: "cleanup-restore-hint",
+      role: "tooltip",
+      ref: restoreHintElementRef,
+      "data-cleanup-trash-hint": restoreHint.reason,
+      "data-cleanup-trash-placement": restoreHint.placement,
+      onMouseEnter: typeof onHintEnter === "function" ? (event) => onHintEnter(event) : void 0,
+      onMouseLeave: typeof onHideHint === "function" ? (event) => onHideHint(event) : void 0,
+      style: {
+        position: "fixed",
+        left: restoreHint.left,
+        top: restoreHint.top,
+        zIndex: 1300,
+        width: restoreHint.width,
+        maxWidth: restoreHint.maxWidth,
+        maxHeight: restoreHint.maxHeight,
+        overflowX: "hidden",
+        overflowY: restoreHint.scrollable ? "auto" : "visible",
+        overscrollBehavior: "contain",
+        boxSizing: "border-box",
+        padding: "8px 10px",
+        borderRadius: T.radiusSm,
+        border: "1px solid " + T.border,
+        background: T.surface,
+        color: T.text,
+        boxShadow: T.elevation,
+        fontSize: 12,
+        lineHeight: "18px",
+        whiteSpace: "pre-line",
+        pointerEvents: restoreHint.scrollable ? "auto" : "none"
+      }
+    }, restoreHint.text) : null;
     return react_default.createElement("div", {
       "data-cleanup-trash-view": "true",
       style: { flex: 1, minHeight: 0, display: "flex", flexDirection: "column", gap: 12, padding: "0 24px 4px", color: T.text }
-    }, header, abnormal, noticeNode, body, receiptNode, warningNode, footer);
+    }, header, abnormal, noticeNode, body, receiptNode, warningNode, footer, hintNode);
   }
 
   // src/client/panel/views.js
@@ -3737,6 +4476,10 @@ var __dshSessionTidyBundle__ = (() => {
           if (event.key === "Escape" || event.key === "Tab") handoffState.onHandoffKeyDown(event);
           return;
         }
+        if (event.key === "Escape" && trash.restoreHintRef.current) {
+          trash.dismissRestoreHint();
+          return;
+        }
         if (event.key !== "Escape") return;
         if (filterOpen) {
           setFilterOpen(false);
@@ -4024,6 +4767,7 @@ var __dshSessionTidyBundle__ = (() => {
       expanded: trash.expanded,
       selectedBatchId: trash.selectedBatchId,
       selectedPaths: trash.selectedPaths,
+      selectionView: trash.selectionView,
       onRefresh: trash.refresh,
       onToggleExpand: trash.toggleBatchExpand,
       onToggleFile: trash.toggleFile,
@@ -4039,6 +4783,12 @@ var __dshSessionTidyBundle__ = (() => {
       restoreNotice: trash.restoreNotice,
       restoreReceipt: trash.restoreReceipt,
       restoreRefreshWarning: trash.restoreRefreshWarning,
+      restoreHint: trash.restoreHint,
+      restoreHintElementRef: trash.restoreHintElementRef,
+      onShowHint: trash.showRestoreHint,
+      onHideHint: trash.hideRestoreHint,
+      onHintEnter: trash.onHintEnter,
+      onHintKeyDown: trash.onRestoreHintKeyDown,
       onRetryRefresh: trash.retryRestoreRefresh
     }) : null;
     return react_default.createElement(
@@ -5442,7 +6192,9 @@ var __dshSessionTidyBundle__ = (() => {
       retentionMemory,
       resetRetentionMemory,
       formatMegabytes,
-      megabytesText
+      megabytesText,
+      validateRestoreSubmission,
+      positionRestoreTooltip
     }
   };
   return __toCommonJS(index_exports);

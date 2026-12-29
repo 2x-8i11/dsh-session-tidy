@@ -441,6 +441,10 @@ export function Panel(props) {
         if (event.key === 'Escape' || event.key === 'Tab') handoffState.onHandoffKeyDown(event)
         return
       }
+      if (event.key === 'Escape' && trash.restoreHintRef.current) {
+        trash.dismissRestoreHint()
+        return
+      }
       if (event.key !== 'Escape') return
       // An open session menu owns the first Escape (the archive filter first,
       // though the two menus are mutually exclusive). Only a second Escape,
@@ -784,6 +788,7 @@ export function Panel(props) {
       expanded: trash.expanded,
       selectedBatchId: trash.selectedBatchId,
       selectedPaths: trash.selectedPaths,
+      selectionView: trash.selectionView,
       onRefresh: trash.refresh,
       onToggleExpand: trash.toggleBatchExpand,
       onToggleFile: trash.toggleFile,
@@ -799,6 +804,12 @@ export function Panel(props) {
       restoreNotice: trash.restoreNotice,
       restoreReceipt: trash.restoreReceipt,
       restoreRefreshWarning: trash.restoreRefreshWarning,
+      restoreHint: trash.restoreHint,
+      restoreHintElementRef: trash.restoreHintElementRef,
+      onShowHint: trash.showRestoreHint,
+      onHideHint: trash.hideRestoreHint,
+      onHintEnter: trash.onHintEnter,
+      onHintKeyDown: trash.onRestoreHintKeyDown,
       onRetryRefresh: trash.retryRestoreRefresh,
     })
     : null
