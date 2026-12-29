@@ -4,7 +4,7 @@ import path from 'node:path'
 
 export const PACKAGE_NAME = '@2x-8i11/dsh-session-tidy'
 export const EXPECTED_VERSION = '0.8.2'
-export const DSH_VERSION = '0.4.0-rc.1'
+export const DSH_VERSION = '0.4.0-rc.2'
 export const OBSERVER_PACKAGE_NAME = '@2x-8i11/dsh-session-tidy-integration-observer'
 export const TARGET_COMMIT_SHA = 'fd1ae5b7bde9d097130ae1a7d29f056e167319d1'
 

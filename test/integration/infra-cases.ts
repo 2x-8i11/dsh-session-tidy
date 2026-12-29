@@ -56,6 +56,7 @@ export const INFRA_CASES = [
   { id: 'T35', name: 'complete evidence pipeline accepts valid artifacts and rejects semantic corruption', scenarioGroup: true },
   { id: 'T36', name: 'test registration names come only from the shared catalog', scenarioGroup: true },
   { id: 'T37', name: 'infrastructure CLI tests isolate workflow inputs, output channels and portable evidence', scenarioGroup: true },
+  { id: 'T38', name: 'DSH integration target version and compatibility evidence remain consistent', scenarioGroup: true },
 ] as const satisfies readonly InfraCaseDefinition[]
 
 export const INFRA_SCENARIOS = [
@@ -93,6 +94,10 @@ export const INFRA_SCENARIOS = [
   { id: 'S32', group: 'T37', name: 'CI parent inputs cannot satisfy dependency-free CLI boundaries or overwrite evidence' },
   { id: 'S33', group: 'T37', name: 'fixture CLI processes preserve all parent Actions file command channels' },
   { id: 'S34', group: 'T37', name: 'test sources and workflow use portable evidence without personal historical paths' },
+  { id: 'S35', group: 'T38', name: 'workflow, pinned dependency, lockfile and installed DSH match the integration target' },
+  { id: 'S36', group: 'T38', name: 'rc.2 evidence passes staging and the real dual-platform summary' },
+  { id: 'S37', group: 'T38', name: 'version drift is rejected even with consistent provenance and valid evidence manifests' },
+  { id: 'S38', group: 'T38', name: 'rc.1 minimum compatibility and release isolation are preserved' },
 ] as const satisfies readonly InfraScenarioDefinition[]
 
 export type InfraCaseId = typeof INFRA_CASES[number]['id']

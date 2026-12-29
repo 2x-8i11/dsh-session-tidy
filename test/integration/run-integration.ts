@@ -369,7 +369,7 @@ function createSyntheticNonBlankSession(env: IsolatedEnvironment): SyntheticSess
     sessionId: chosen.id,
     file: chosen.file,
     method: 'UI 点击新会话创建空白会话后，在隔离 DSH_HOME 中为该会话追加 turn/start(turn=1) 与 turn/end(interrupted) 最小合成事件，并清理投影缓存；未发送会话消息、未调用模型。',
-    reason: 'DSH 0.4.0-rc.1 的空白新会话不显示会话语义头部和侧边栏菜单，插件没有可用入口；只有非空白会话才显示 conversation.session.header.actions。为验证真实分析面板入口与空分析状态，使用本任务允许的最小合成测试数据，仅存在于本次隔离 DSH_HOME。',
+    reason: '为验证非空白会话中的真实分析面板入口与空分析状态，测试为隔离 DSH_HOME 中的新会话写入最小合成轮次标记。',
     priorEvents: chosen.lines.length - 1,
     appendedEvents: ['turn/start', 'turn/end'],
     cacheEntriesRemoved: removed,

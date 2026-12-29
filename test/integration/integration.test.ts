@@ -19,6 +19,7 @@ import {
   type InfraScenarioId,
 } from './infra-cases.ts'
 import { runProcess, type RunOptions } from './process-utils.ts'
+import { DSH_VERSION } from './environment.ts'
 import { prepareUploadStaging, type ArtifactKind } from './upload-staging.ts'
 import { verifyEvidenceManifest, writeEvidenceManifest } from './evidence.ts'
 import { findResidualSecrets, sanitizeText, sanitizeValue } from './sanitize.ts'
@@ -43,6 +44,8 @@ import {
 const repoRoot = path.resolve(import.meta.dirname, '..', '..')
 const packageName = '@2x-8i11/dsh-session-tidy'
 const expectedVersion = '0.8.2'
+const rc2Target = '0.4.0-rc.2'
+const previousDshVersion = '0.4.0-rc.1'
 const candidateSha = 'a'.repeat(64)
 
 const testSystemEnvKeys = new Set([
@@ -236,9 +239,9 @@ function makeSummaryInput() {
     },
     candidateSha,
     platformCandidateShas: { windows: candidateSha, linux: candidateSha },
-    dshVersions: { windows: '0.4.0-rc.1', linux: '0.4.0-rc.1' },
+    dshVersions: { windows: DSH_VERSION, linux: DSH_VERSION },
     packageVersion: expectedVersion,
-    expectedDshVersion: '0.4.0-rc.1',
+    expectedDshVersion: DSH_VERSION,
     expectedPackageVersion: expectedVersion,
   }
 }
@@ -532,7 +535,7 @@ infraTest('T21', async () => {
 infraTest('T22', async () => {
   const { evaluateSummary } = await import('./summarize.ts')
   const input = makeSummaryInput()
-  input.dshVersions.linux = '0.4.0-rc.2'
+  input.dshVersions.linux = previousDshVersion
   const summary = evaluateSummary(input)
   assert.equal(summary.ok, false)
   assert.match(summary.failures.join('\n'), /DSH.*version|version.*mismatch/i)
@@ -606,11 +609,11 @@ function readJsonFile(file: string): Record<string, any> | undefined {
 async function runSummaryAt(
   artifactsRoot: string,
   fixture: SummaryFixture,
-  options: { omitFlags?: string[]; extraEnv?: NodeJS.ProcessEnv } = {},
+  options: { omitFlags?: string[]; extraEnv?: NodeJS.ProcessEnv; expectedDshVersion?: string } = {},
 ) {
   const outDir = tempDir('session-tidy-summary-out-')
   const omit = new Set(options.omitFlags ?? [])
-  const raw = summaryTrustedArgs(fixture, outDir)
+  const raw = summaryTrustedArgs(fixture, outDir, options.expectedDshVersion)
   const artifactsIndex = raw.indexOf('--artifacts-dir')
   if (artifactsIndex >= 0) raw[artifactsIndex + 1] = artifactsRoot
   const args: string[] = []
@@ -724,7 +727,7 @@ function readEnvironmentRecord(file: string): Record<string, string> {
 
 const workflowFixtureEnv = (evidenceDir: string): NodeJS.ProcessEnv => ({
   EXPECTED_VERSION: expectedVersion,
-  EXPECTED_DSH_VERSION: '0.4.0-rc.1',
+  EXPECTED_DSH_VERSION: DSH_VERSION,
   PLUGIN_SHA: FIXTURE_SOURCE_SHA,
   WORKFLOW_SHA: FIXTURE_WORKFLOW_SHA,
   RUN_ID: '123456',
@@ -1372,7 +1375,7 @@ const scenarioImplementations: Partial<Record<InfraScenarioId, () => Promise<voi
       const linuxRecord = envRecord.generateEnvironmentRecord({
         workflowSha: fixture.workflowSha, pluginSha: fixture.sourceSha,
         runId: fixture.runId, runAttempt: fixture.runAttempt,
-        expectedVersion, expectedDshVersion: '0.4.0-rc.1',
+        expectedVersion, expectedDshVersion: DSH_VERSION,
         runtime: { platform: 'linux', arch: 'x64', nodeVersion: 'v24.22.3' }, npmVersion: '11.0.0',
       }) as Record<string, string>
       assert.equal(linuxRecord.platform, 'Linux')
@@ -1394,7 +1397,7 @@ const scenarioImplementations: Partial<Record<InfraScenarioId, () => Promise<voi
       const run = await runEnvironmentRecordCli({
         WORKFLOW_SHA: FIXTURE_WORKFLOW_SHA, PLUGIN_SHA: FIXTURE_SOURCE_SHA,
         RUN_ID: 'local', RUN_ATTEMPT: '1', EVIDENCE_DIR: base,
-        EXPECTED_VERSION: expectedVersion, EXPECTED_DSH_VERSION: '0.4.0-rc.1',
+        EXPECTED_VERSION: expectedVersion, EXPECTED_DSH_VERSION: DSH_VERSION,
       })
       assert.equal(run.exitCode, 0, run.stderr + run.stdout)
       const parsed = readEnvironmentRecord(path.join(base, 'environment.txt'))
@@ -1412,7 +1415,7 @@ const scenarioImplementations: Partial<Record<InfraScenarioId, () => Promise<voi
     for (const badArch of ['x86_64', 'amd64', 'mips-unknown', '']) {
       assert.throws(() => envRecord.generateEnvironmentRecord({
         workflowSha: FIXTURE_WORKFLOW_SHA, pluginSha: FIXTURE_SOURCE_SHA,
-        runId: 'local', runAttempt: '1', expectedVersion, expectedDshVersion: '0.4.0-rc.1',
+        runId: 'local', runAttempt: '1', expectedVersion, expectedDshVersion: DSH_VERSION,
         runtime: { platform: 'linux', arch: badArch, nodeVersion: 'v24.22.3' }, npmVersion: '11.0.0',
       }), /arch|architecture/i)
     }
@@ -1921,6 +1924,199 @@ const scenarioImplementations: Partial<Record<InfraScenarioId, () => Promise<voi
         path.basename(file) + ' must not reference a dated evidence directory')
     }
   },
+  S35: async () => {
+    const { validateIntegrationWorkflowText } = await import('./workflow.ts')
+    const workflow = validateIntegrationWorkflowText(fs.readFileSync(path.join(repoRoot, '.github/workflows/dsh-integration.yml'), 'utf8'))
+    assert.deepEqual(workflow.errors, [])
+    const toolManifest = readJsonFile(path.join(import.meta.dirname, 'package.json'))
+    const lock = readJsonFile(path.join(import.meta.dirname, 'package-lock.json'))
+    const nodeModules = fs.realpathSync(path.join(import.meta.dirname, 'node_modules'))
+    const installedPath = fs.realpathSync(path.join(nodeModules, '@deepseek-ai', 'dsh', 'package.json'))
+    assert.equal(installedPath, path.join(nodeModules, '@deepseek-ai', 'dsh', 'package.json'))
+    const installed = readJsonFile(installedPath)
+    const dsh = '@deepseek-ai/dsh'
+    assert.equal(installed?.name, dsh)
+    assert.equal(installed?.engines?.node, readJsonFile(path.join(repoRoot, 'package.json'))?.engines?.node)
+    assert.equal(installed?.license, 'MIT')
+    assert.equal(installed?.bin?.dsh, 'lib/bin.js')
+    assert.ok(fs.statSync(path.join(path.dirname(installedPath), installed.bin.dsh)).isFile())
+    assert.equal(installed?.exports?.['./package.json'], './package.json')
+    assert.equal(installed?.exports?.['./profile-boot']?.default, './lib/profile-boot.js')
+
+    const versions = {
+      workflow: (workflow.doc?.env as { EXPECTED_DSH_VERSION?: unknown })?.EXPECTED_DSH_VERSION,
+      manifest: toolManifest?.devDependencies?.[dsh],
+      lockDeclaration: lock?.packages?.['']?.devDependencies?.[dsh],
+      lockResolution: lock?.packages?.['node_modules/@deepseek-ai/dsh']?.version,
+      sharedTarget: DSH_VERSION,
+      installed: installed?.version,
+    }
+    const drift = (input: Record<string, unknown>) => Object.entries(input)
+      .filter(([, version]) => version !== rc2Target)
+      .map(([name]) => name)
+    const aligned = Object.fromEntries(Object.keys(versions).map((key) => [key, rc2Target]))
+    assert.deepEqual(drift(aligned), [])
+    for (const key of Object.keys(versions)) {
+      assert.deepEqual(drift({ ...aligned, [key]: previousDshVersion }), [key])
+    }
+    assert.deepEqual(drift({ ...aligned, manifest: '^' + rc2Target }), ['manifest'])
+    assert.deepEqual(drift(versions), [], 'integration DSH versions: ' + JSON.stringify(versions))
+  },
+  S36: async () => {
+    const base = tempDir('session-tidy-rc2-pipeline-')
+    const fixture = createSummaryFixture({ dshVersion: rc2Target })
+    const resultDirs: string[] = []
+    try {
+      const downloaded = path.join(base, 'downloaded')
+      const artifacts: [ArtifactKind, string, string][] = [
+        ['infrastructure', fixture.infraDir, 'infrastructure-test-evidence'],
+        ['package', fixture.packageDir, 'candidate-package'],
+        ['platform', fixture.windowsDir, 'windows-dsh-evidence'],
+        ['platform', fixture.linuxDir, 'linux-dsh-evidence'],
+      ]
+      for (const [kind, source, artifact] of artifacts) {
+        const staging = path.join(base, 'staging', artifact)
+        const cli = await runPrepareUploadCli({
+          ARTIFACT_KIND: kind, EVIDENCE_DIR: source, UPLOAD_STAGING_DIR: staging, EXPECTED_VERSION: expectedVersion,
+        })
+        assert.equal(cli.exitCode, 0, cli.stdout + cli.stderr)
+        assert.deepEqual(verifyEvidenceManifest(staging), [])
+        copyDirectoryContents(staging, path.join(downloaded, artifact))
+        resultDirs.push(staging)
+      }
+      const result = await runSummaryAt(downloaded, fixture, { omitFlags: ['expected-dsh-version'] })
+      try {
+        assert.equal(result.exitCode, 0, JSON.stringify(result.summary?.failures))
+        assert.equal(result.summary?.overallStatus, 'PASS')
+        assert.deepEqual(result.summary?.failures, [])
+        assert.equal(result.summary?.cases?.B08?.status, 'PASS')
+        assert.equal(result.summary?.run?.expectedDshVersion, rc2Target)
+        assert.equal(result.summary?.run?.expectedPackageVersion, expectedVersion)
+        assert.equal(result.summary?.run?.sourceSha, fixture.sourceSha)
+        assert.equal(result.summary?.candidateSha, fixture.candidateSha)
+        assert.ok(result.markdown.includes(rc2Target))
+        const summaryStaging = path.join(base, 'summary-staging')
+        const cli = await runPrepareUploadCli({
+          ARTIFACT_KIND: 'summary', EVIDENCE_DIR: result.outDir, UPLOAD_STAGING_DIR: summaryStaging, EXPECTED_VERSION: expectedVersion,
+        })
+        assert.equal(cli.exitCode, 0, cli.stdout + cli.stderr)
+        resultDirs.push(summaryStaging)
+        const { validateEvidenceJson } = await import('./evidence-json.ts')
+        for (const directory of resultDirs) {
+          assert.deepEqual(verifyEvidenceManifest(directory), [])
+          for (const name of listJsonFiles(directory)) {
+            const text = fs.readFileSync(path.join(directory, name), 'utf8')
+            assert.deepEqual(validateEvidenceJson(path.basename(name), JSON.parse(text)), [], name)
+            assert.deepEqual(findResidualSecrets(text), [], name)
+          }
+        }
+      } finally {
+        result.cleanup()
+      }
+    } finally {
+      fixture.cleanup()
+      fs.rmSync(base, { recursive: true, force: true })
+    }
+  },
+  S37: async () => {
+    const base = tempDir('session-tidy-dsh-version-negatives-')
+    const fixture = createSummaryFixture({ dshVersion: rc2Target })
+    const oldVersion = createSummaryFixture({ dshVersion: previousDshVersion })
+    try {
+      const setPlatform = (root: string, platform: 'windows' | 'linux', version: string) => {
+        for (const name of ['environment.json', 'results.json']) {
+          rewriteJson(path.join(root, platform + '-dsh-evidence', name), (item) => { item.dshVersion = version })
+        }
+      }
+      const packageVersion = (root: string) => rewriteJson(path.join(root, 'candidate-package', 'package-results.json'),
+        (item) => { item.expectedDshVersion = previousDshVersion })
+      const infraVersion = (root: string) => {
+        const file = path.join(root, 'infrastructure-test-evidence', 'environment.txt')
+        fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^expected_dsh_version=.*$/m, 'expected_dsh_version=' + previousDshVersion))
+      }
+      const variants: [string, RegExp, (root: string) => void][] = [
+        ['V01', /windows.*dshVersion/i, (root) => setPlatform(root, 'windows', previousDshVersion)],
+        ['V02', /linux.*dshVersion/i, (root) => setPlatform(root, 'linux', previousDshVersion)],
+        ['V03', /windows.*dshVersion/i, (root) => {
+          setPlatform(root, 'windows', previousDshVersion)
+          setPlatform(root, 'linux', previousDshVersion)
+        }],
+        ['V04', /windows.*dshVersion/i, (root) => rewriteJson(path.join(root, 'windows-dsh-evidence', 'results.json'),
+          (item) => { delete item.dshVersion })],
+        ['V05', /linux.*dshVersion/i, (root) => rewriteJson(path.join(root, 'linux-dsh-evidence', 'environment.json'),
+          (item) => { item.dshVersion = 42 })],
+        ['V06', /candidate artifact.*expectedDshVersion/i, packageVersion],
+        ['V07', /environment\.txt expected_dsh_version mismatch/i, infraVersion],
+        ['V08', /windows.*results.*dshVersion/i, (root) => rewriteJson(path.join(root, 'windows-dsh-evidence', 'results.json'),
+          (item) => { item.dshVersion = previousDshVersion })],
+        ['V09', /environment\.txt expected_dsh_version mismatch/i, (root) => {
+          setPlatform(root, 'windows', previousDshVersion)
+          setPlatform(root, 'linux', previousDshVersion)
+          packageVersion(root)
+          infraVersion(root)
+        }],
+      ]
+      // Each variant preserves hashes so the diagnostics must come from version checks.
+      for (const [id, diagnostic, mutate] of variants) {
+        const root = path.join(base, id)
+        fs.cpSync(fixture.root, root, { recursive: true })
+        mutate(root)
+        for (const name of fs.readdirSync(root)) {
+          const dir = path.join(root, name)
+          writeEvidenceManifest(dir)
+          assert.deepEqual(verifyEvidenceManifest(dir), [], id)
+        }
+        const result = await runSummaryAt(root, fixture, { expectedDshVersion: rc2Target })
+        try {
+          assertSummaryRejected(result, diagnostic)
+          assert.equal(result.summary?.cases?.B08?.status, 'PASS', id)
+        } finally {
+          result.cleanup()
+        }
+      }
+      // A retired expected-version override must not move the fixed integration target.
+      const overridden = await runSummaryAt(oldVersion.root, oldVersion, { expectedDshVersion: previousDshVersion })
+      try {
+        assertSummaryRejected(overridden, /expected DSH version.*integration target/i)
+      } finally {
+        overridden.cleanup()
+      }
+    } finally {
+      fixture.cleanup()
+      oldVersion.cleanup()
+      fs.rmSync(base, { recursive: true, force: true })
+    }
+  },
+  S38: async () => {
+    const manifest = readJsonFile(path.join(repoRoot, 'package.json'))
+    const lock = readJsonFile(path.join(repoRoot, 'package-lock.json'))
+    assert.equal(manifest?.engines?.dsh, '>=0.4.0-rc.1 <0.5.0')
+    assert.equal(manifest?.engines?.node, '^24.22.3 || >=26.13.1')
+    assert.deepEqual(manifest?.dependencies ?? {}, {})
+    assert.deepEqual(lock?.packages?.['']?.dependencies ?? {}, {})
+    for (const dependency of ['@deepseek-ai/dsh', 'playwright', 'pnpm', 'yaml', '@types/node']) {
+      assert.equal(manifest?.devDependencies?.[dependency], undefined)
+      assert.equal(lock?.packages?.['node_modules/' + dependency], undefined)
+    }
+    assert.equal(manifest?.main, 'src/index.js')
+    assert.equal(manifest?.exports?.['./client'], './dist/client.js')
+    assert.ok(manifest?.files.every((file: string) => !/^(?:\.\/)?(?:test|node_modules|\*)(?:\/|$)/.test(file)))
+    const history = createSummaryFixture({ dshVersion: previousDshVersion })
+    try {
+      for (const dir of [history.infraDir, history.packageDir, history.windowsDir, history.linuxDir]) {
+        assert.deepEqual(verifyEvidenceManifest(dir), [])
+      }
+      const result = await runSummaryAt(history.root, history, { expectedDshVersion: rc2Target })
+      try {
+        assertSummaryRejected(result, /DSH version mismatch on windows/i)
+        assert.equal(result.summary?.cases?.B08?.status, 'PASS')
+      } finally {
+        result.cleanup()
+      }
+    } finally {
+      history.cleanup()
+    }
+  },
 }
 
 infraTest('T27', async (t) => {
@@ -1961,6 +2157,10 @@ infraTest('T36', async (t) => {
 
 infraTest('T37', async (t) => {
   await runScenarioGroup(t, 'T37')
+})
+
+infraTest('T38', async (t) => {
+  await runScenarioGroup(t, 'T38')
 })
 
 infraTest('T32', async () => {

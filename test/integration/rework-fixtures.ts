@@ -14,6 +14,7 @@ export interface SummaryFixtureOptions {
   runAttempt?: string
   workflowSha?: string
   sourceSha?: string
+  dshVersion?: string
 }
 
 export interface SummaryFixture {
@@ -181,6 +182,7 @@ export function createSummaryFixture(options: SummaryFixtureOptions = {}): Summa
   const runAttempt = options.runAttempt ?? FIXTURE_RUN_ATTEMPT
   const workflowSha = options.workflowSha ?? FIXTURE_WORKFLOW_SHA
   const sourceSha = options.sourceSha ?? FIXTURE_SOURCE_SHA
+  const dshVersion = options.dshVersion ?? DSH_VERSION
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-summary-fixture-'))
   const infraDir = path.join(root, 'infrastructure-test-evidence')
   const packageDir = path.join(root, 'candidate-package')
@@ -202,7 +204,7 @@ export function createSummaryFixture(options: SummaryFixtureOptions = {}): Summa
   writeFixtureFile(infraDir, 'environment.txt', [
     `workflow_sha=${workflowSha}`, `plugin_sha=${sourceSha}`, `run_id=${runId}`, `run_attempt=${runAttempt}`,
     'node=v24.22.3', 'npm=11.0.0', 'platform=Linux', 'node_platform=linux', 'runner_os=Linux', 'arch=x64',
-    `expected_version=${EXPECTED_VERSION}`, `expected_dsh_version=${DSH_VERSION}`, '',
+    `expected_version=${EXPECTED_VERSION}`, `expected_dsh_version=${dshVersion}`, '',
   ].join('\n'))
   writeFixtureFile(infraDir, 'typecheck.log', '> tsc --project tsconfig.json\n\nexitCode=0\n')
   writeFixtureFile(infraDir, 'infrastructure-test.log', `${INFRA_CASES.length} top-level cases; ${INFRA_SCENARIOS.length} scenarios\nfail 0\nexitCode=0\n`)
@@ -241,7 +243,7 @@ export function createSummaryFixture(options: SummaryFixtureOptions = {}): Summa
     sourceSha,
     candidateSha,
     version: EXPECTED_VERSION,
-    expectedDshVersion: DSH_VERSION,
+    expectedDshVersion: dshVersion,
     overallStatus: 'PASS',
     cases: ['A01', 'B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07'].map((id) => ({
       id, name: `fixture ${id}`, platform: 'package', status: 'PASS',
@@ -262,7 +264,7 @@ export function createSummaryFixture(options: SummaryFixtureOptions = {}): Summa
       candidateSha256: candidateSha,
       packageName: PACKAGE_NAME,
       packageVersion: EXPECTED_VERSION,
-      dshVersion: DSH_VERSION,
+      dshVersion,
       platform,
       processPlatform,
       observerPlatform: processPlatform,
@@ -290,7 +292,7 @@ export function createSummaryFixture(options: SummaryFixtureOptions = {}): Summa
       ...meta,
       candidateSha256: candidateSha,
       packageVersion: EXPECTED_VERSION,
-      dshVersion: DSH_VERSION,
+      dshVersion,
       platform,
       overallStatus: 'PASS',
       cases: platformCases(platform),
@@ -411,6 +413,7 @@ export function copyDirectory(source: string, target: string): void {
 export function summaryTrustedArgs(
   fixture: Pick<SummaryFixture, 'root' | 'runId' | 'runAttempt' | 'workflowSha' | 'sourceSha' | 'candidateSha'>,
   outDir: string,
+  expectedDshVersion = DSH_VERSION,
 ): string[] {
   return [
     '--artifacts-dir', fixture.root,
@@ -422,7 +425,7 @@ export function summaryTrustedArgs(
     '--package-output-source-sha', fixture.sourceSha,
     '--package-output-candidate-sha256', fixture.candidateSha,
     '--expected-version', EXPECTED_VERSION,
-    '--expected-dsh-version', DSH_VERSION,
+    '--expected-dsh-version', expectedDshVersion,
   ]
 }
 

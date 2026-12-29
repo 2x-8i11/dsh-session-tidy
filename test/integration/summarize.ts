@@ -781,6 +781,9 @@ function main(): void {
   if (!COMMIT_RE.test(sourceSha)) failures.push('trusted requested plugin source SHA is missing or malformed')
   if (!SAFE_RUN_ID_RE.test(runId)) failures.push('trusted Run ID is missing or malformed')
   if (!RUN_ATTEMPT_RE.test(runAttempt)) failures.push('trusted Run Attempt is missing or malformed')
+  if (expectedDshVersion !== DSH_VERSION) {
+    failures.push(`expected DSH version ${JSON.stringify(expectedDshVersion)} does not match the integration target ${DSH_VERSION}`)
+  }
   if (!SHA256_RE.test(trustedCandidateSha)) failures.push('trusted package job output candidate_sha256 is missing or malformed')
   if (!COMMIT_RE.test(packageOutputSourceSha)) failures.push('trusted package job output source_sha is missing or malformed')
   if (COMMIT_RE.test(sourceSha) && COMMIT_RE.test(packageOutputSourceSha) && sourceSha !== packageOutputSourceSha) {
