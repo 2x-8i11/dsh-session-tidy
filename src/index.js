@@ -21,7 +21,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { candidatesInWindow, captureBaseline, diffSnapshots } from './ledger.js'
-import { DEFAULT_RETENTION, dedupePaths, dshHome, hasBaseline, isSafeSessionId, listRestorableBatches, moveToTrash, readRetention, reconcileTrash, restoreFromTrash, restoreTrashBatch, sweepTrash, trashRoot, trashSummary, writeBaseline, writeRetention } from './trash.js'
+import { DEFAULT_RETENTION, dedupePaths, deleteTrashBatch, dshHome, hasBaseline, isSafeSessionId, listRestorableBatches, moveToTrash, readRetention, reconcileTrash, restoreFromTrash, restoreTrashBatch, sweepTrash, trashRoot, trashSummary, writeBaseline, writeRetention } from './trash.js'
 import { diagnostic, diagnosticText, displayRelativePath, sweepNotice, trashStatsText, verifyCopies } from './diagnostics.js'
 import { ARCHIVE_MODES, createAnalyzer, listSessionsPage, resolveSessionMetadata, resolveSessionTitle } from './analyze.js'
 import { DEFAULT_PREFERENCES, readModelCatalog, readPreferences, writePreferences } from './preferences.js'
@@ -697,6 +697,27 @@ export function apply(ctx, rawConfig) {
         restored: receipt.restored.map(({ path: p, to }) => ({ path: p, to })),
         failed: receipt.failed.map(({ path: p, error }) => ({ path: p, error: diagnostic(error) })),
         pending: Boolean(receipt.pending),
+      })
+    })
+
+    // Permanently delete exact copies from one explicitly named batch. The
+    // request is validated against the listed revision before any unlink, and
+    // the receipt exposes only whitelisted fields and diagnostics.
+    route(API_BASE + '/trash-delete', async (req, res) => {
+      const body = await readJsonBody(req)
+      const receipt = deleteTrashBatch({
+        batchId: body.batchId,
+        root: body.root,
+        paths: body.paths,
+        revision: body.revision,
+        logger: ctx.logger,
+      })
+      sendJSON(res, 200, {
+        batchId: receipt.batchId,
+        deleted: receipt.deleted.map(({ path: p, size }) => ({ path: p, size })),
+        failed: receipt.failed.map(({ path: p, error }) => ({ path: p, error: diagnostic(error) })),
+        pending: receipt.pending.map(({ path: p, error }) => ({ path: p, error: diagnostic(error) })),
+        freedBytes: receipt.freedBytes,
       })
     })
 
