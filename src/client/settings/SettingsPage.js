@@ -814,7 +814,7 @@ export function SettingsPage() {
           name: 'autoAnalyze', checked: draft.autoAnalyze, disabled: phase !== 'ready',
           onChange: (on) => { patchDraft('autoAnalyze', { autoAnalyze: on }); requestSave('autoAnalyze') },
           label: '打开面板时自动分析',
-          hint: '开启后分析详情页会自动调用设置的模型分析。',
+          hint: '打开分析详情页时自动开始分析。',
         }),
         feedback('autoAnalyze'),
       ]),
@@ -823,7 +823,7 @@ export function SettingsPage() {
           name: 'deepStrategy', checked: draft.strategy === 'deep', disabled: phase !== 'ready',
           onChange: (on) => { patchDraft('strategy', { strategy: on ? 'deep' : 'basic' }); requestSave('strategy') },
           label: '深度分析策略（读取会话内容）',
-          hint: '关闭时是基础策略：只看文件清单与元数据，不读会话内容。开启后，分析模型还会读到被分析会话的对话、工具调用与结果摘录（较长会截断），判断更准；会增加输入 token，并把这些会话内容发给所选分析模型。分析结果仍不写回任何会话。',
+          hint: '关闭仅分析文件信息。开启后将向分析模型发送会话及工具调用摘要，提高判断准确性，但会增加 Token 消耗。结果不写入会话。',
         }),
         feedback('strategy'),
       ]),
@@ -833,12 +833,12 @@ export function SettingsPage() {
         settingsRadio({
           name: 'follow', checked: draft.modelMode === 'follow', onChange: chooseFollow, disabled: phase !== 'ready',
           label: '跟随当前会话（默认）',
-          hint: '优先用该会话自己的模型；没有时可退回 DSH 的默认模型，每次分析重新解析。',
+          hint: '优先使用会话模型，不可用时使用 DSH 默认模型。',
         }),
         settingsRadio({
           name: 'fixed', checked: draft.modelMode === 'fixed', onChange: chooseFixed, disabled: phase !== 'ready',
           label: '固定模型',
-          hint: '所有分析都用这一对；配置不可用时如实降级并写明原因，不静默换回默认。',
+          hint: '始终使用指定模型，不可用时提示原因，不自动切换。',
         }),
         draft.modelMode === 'fixed'
           ? (catalog.available && catalogProviders.length > 0

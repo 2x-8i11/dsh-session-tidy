@@ -384,7 +384,14 @@ test('the settings page shows one semantic title above the two-line intro', () =
   assert.equal(source.includes('基础策略不读会话内容，深度策略会读取被分析会话'), false, 'the old strategy disclosure in the intro is gone')
   const settingsText = textOf(mounted.tree)
   assert.ok(settingsText.includes('打开面板时自动分析'), 'the auto-analyse switch keeps its label')
-  assert.ok(settingsText.includes('开启后分析详情页会自动调用设置的模型分析。'), 'the switch hint describes the new wording')
+  for (const hint of [
+    '打开分析详情页时自动开始分析。',
+    '关闭仅分析文件信息。开启后将向分析模型发送会话及工具调用摘要，提高判断准确性，但会增加 Token 消耗。结果不写入会话。',
+    '优先使用会话模型，不可用时使用 DSH 默认模型。',
+    '始终使用指定模型，不可用时提示原因，不自动切换。',
+  ]) {
+    assert.ok(settingsText.includes(hint), hint)
+  }
   assert.equal(settingsText.includes('开启后分析详情页会自动调用会话的模型分析。'), false, 'the previous switch hint is gone')
   assert.equal(source.includes('开启后分析详情页会自动调用会话的模型分析。'), false)
   assert.equal(settingsText.includes('会调用模型，产生 token 费用；「全部会话」页签里每行的「分析」按钮不受影响。'), false, 'the old switch hint is gone')
