@@ -165,6 +165,10 @@ export async function openAnalysisPanel(page: Page): Promise<{ sessionId: string
   const title = (await sessionNode.innerText()).trim()
   const selectedTab = dialog.locator('[role="tab"][aria-selected="true"]').first()
   if ((await selectedTab.innerText()).trim() !== '分析详情') throw new Error('analysis panel did not open on the analysis details tab')
+  await Promise.all([
+    dialog.getByText('自动分析已关闭', { exact: false }).first().waitFor({ state: 'visible', timeout: 30_000 }),
+    dialog.getByRole('button', { name: '分析本会话', exact: true }).first().waitFor({ state: 'visible', timeout: 30_000 }),
+  ])
   const bodyText = (await dialog.innerText()).replace(/\s+/g, ' ').trim()
   if (!bodyText.includes('自动分析已关闭') || !bodyText.includes('分析本会话')) {
     throw new Error('analysis panel did not render the disabled auto-analysis empty state')
