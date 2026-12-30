@@ -160,6 +160,7 @@ export function renderTrashView({
         disabled: selectAllDisabled,
         'aria-label': '全选本批 ' + batch.batchId,
         onChange: () => onToggleBatchSelectAll(batch.batchId),
+        style: { margin: 0 },
       })
       const selectAllNode = React.createElement('span', {
         key: 'select-all',
@@ -175,7 +176,7 @@ export function renderTrashView({
         onKeyDown: selectAllHint && typeof onHintKeyDown === 'function'
           ? (event) => onHintKeyDown(event) : undefined,
         style: {
-          display: 'inline-flex', alignItems: 'center', borderRadius: T.radiusSm,
+          display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: T.radiusSm,
           cursor: selectAllDisabled ? 'not-allowed' : 'pointer',
         },
       }, selectAllInput)
@@ -212,7 +213,7 @@ export function renderTrashView({
               ? (event) => onHintKeyDown(event) : undefined,
             style: {
               display: 'grid', gridTemplateColumns: '20px minmax(0, 1fr) auto', gap: 8,
-              alignItems: 'center', padding: '6px 6px 6px 26px', borderRadius: T.radiusSm,
+              alignItems: 'center', padding: '6px', borderRadius: T.radiusSm,
               cursor: fileState.disabled ? 'not-allowed' : 'pointer',
               color: fileState.disabled ? T.faint : T.text,
               background: checked ? T.ghostActiveFill : 'transparent',
@@ -221,6 +222,7 @@ export function renderTrashView({
           React.createElement('input', {
             type: 'checkbox', checked, disabled: fileState.disabled,
             onChange: () => onToggleFile(batch.batchId, file.path),
+            style: { margin: 0, justifySelf: 'center' },
           }),
           React.createElement('span', {
             style: { minWidth: 0, fontSize: 13, lineHeight: '19px', wordBreak: 'break-all' },
@@ -234,7 +236,7 @@ export function renderTrashView({
         ? React.createElement('div', {
           key: 'excluded',
           'data-cleanup-trash-excluded': batch.batchId,
-          style: { padding: '4px 6px 2px 26px', fontSize: 12, lineHeight: '18px', color: T.dim },
+          style: { padding: '4px 6px 2px 34px', fontSize: 12, lineHeight: '18px', color: T.dim },
         }, restoreExcludedNotice(batchState.excludedPathCount))
         : null
       return React.createElement('div', {
@@ -245,14 +247,20 @@ export function renderTrashView({
           background: T.layer, padding: '8px 10px',
         },
       },
-      React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+      React.createElement('div', {
+        style: {
+          display: 'grid', gridTemplateColumns: '20px minmax(0, 1fr)', gap: 8,
+          alignItems: 'center', padding: '0 6px',
+        },
+      },
+        selectAllNode,
         React.createElement('button', {
           type: 'button',
           'data-cleanup-trash-toggle': batch.batchId,
           'aria-expanded': isExpanded,
           onClick: () => onToggleExpand(batch.batchId),
           style: {
-            flex: 1, minWidth: 0, display: 'inline-flex', alignItems: 'center', gap: 6,
+            minWidth: 0, display: 'inline-flex', alignItems: 'center', gap: 6,
             padding: 0, border: 'none', background: 'transparent', color: T.text,
             cursor: 'pointer', fontFamily: 'inherit', textAlign: 'left',
           },
@@ -264,8 +272,7 @@ export function renderTrashView({
         React.createElement('span', { style: { fontSize: 13, lineHeight: '20px', fontWeight: 500, wordBreak: 'break-all' } }, batch.root),
         React.createElement('span', { style: { fontSize: 12, color: T.faint } }, formatTrashTime(batch.createdAt)),
         React.createElement('span', { style: { fontSize: 12, color: T.dim } }, files.length + ' 个文件'),
-        React.createElement('span', { style: { fontSize: 12, color: T.dim, fontVariantNumeric: 'tabular-nums' } }, fmtBytes(batch.bytes)))),
-        selectAllNode),
+        React.createElement('span', { style: { fontSize: 12, color: T.dim, fontVariantNumeric: 'tabular-nums' } }, fmtBytes(batch.bytes))))),
       fileRows, excludedNode)
     })
     : null
