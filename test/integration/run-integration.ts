@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -23,7 +24,31 @@ import { writeJsonFile, writeTextFile } from './evidence.ts'
 import type { CaseResult, CaseStatus } from './evidence.ts'
 import { computeSha256, extractTarGz, validateCandidateDirectory, verifyCandidateHash } from './validation.ts'
 import { isProcessAlive, ProcessRegistry, runNpm, runProcess } from './process-utils.ts'
-import { assertNoPluginRuntimeErrors, closePluginSettings, collectClientBundleEvidence, findPluginRuntimeErrors, openAnalysisPanel, openPluginSettings, openSyntheticSession, setAutoAnalyze, verifyTrashEmptyState, type BrowserDiagnostic, type ClientBundleEvidence } from './verify-client.ts'
+import {
+  assertNoPluginRuntimeErrors,
+  cancelTrashDeleteDialog,
+  closePluginSettings,
+  collectClientBundleEvidence,
+  confirmTrashDeleteDialog,
+  findPluginRuntimeErrors,
+  monitorTrashDeleteRequests,
+  openAnalysisPanel,
+  openPluginSettings,
+  openSyntheticSession,
+  openSyntheticSessionTrash,
+  openTrashDeleteDialog,
+  readTrashBatchUi,
+  readTrashSelectionState,
+  selectAllTrashBatchFiles,
+  selectTrashFile,
+  setAutoAnalyze,
+  verifyTrashEmptyState,
+  waitForTrashDeleteReceipt,
+  type BrowserDiagnostic,
+  type ClientBundleEvidence,
+  type TrashDeleteExchange,
+  type TrashDeleteMonitor,
+} from './verify-client.ts'
 import { fetchSameOriginJson, verifyPluginHttp, validateRetentionPayload, PREFERENCES_ENDPOINT, RETENTION_VIEW_ENDPOINT, type HttpMeta } from './verify-host.ts'
 import { buildMinimalDshEnv } from './dsh-runtime.ts'
 import { sanitizeText } from './sanitize.ts'
@@ -47,15 +72,15 @@ interface Config {
 }
 
 const PROTECTED_HASHES: Record<string, string> = {
-  'test/typecheck.test.ts': '783D13150E8BD1B4B241BBBFBDCB59E5A602B07069328D737ECCCC7EC7C2F15E'.toLowerCase(),
-  'dist/client.js': '4CB2910D0F9207200AC88AA865ADC56D7ED4A3CBC87785794341574D7E81D272'.toLowerCase(),
-  'src/client/panel/restoreSelection.ts': 'C995F7C1567D381D4F862835591177B7893C9B655A0DDF1C7604A0804DB0CD7A'.toLowerCase(),
+  'test/typecheck.test.ts': '8DA115D4D0D144F0BEACFECAC2EB74351F94DA74B1820D8E25C90A42987A6BF1'.toLowerCase(),
+  'dist/client.js': 'F107D3F64F9049EE60F515F9A7C61F9F7B7947BB6FC71AE9263D52F1363D55D6'.toLowerCase(),
+  'src/client/panel/restoreSelection.ts': 'C901BC48A25D013662D99EAF8F3337995584DFC8C049FEA86F82C4ACBDEB7054'.toLowerCase(),
   'src/client/panel/restoreTooltip.ts': 'A9D8843EDD6C40437A2CB4699FB5CA0FDA5BD8FD200B95D24637BA0602EB179A'.toLowerCase(),
 }
 
 const CASE_ORDER_BY_PLATFORM: Record<'windows' | 'linux', string[]> = {
-  windows: ['A02', 'A04', 'A05', 'C01', 'C02', 'C03', 'C04', 'C05', 'C06', 'C07', 'C08', 'D01', 'D02', 'D03', 'D04', 'D05', 'E01', 'E02', 'E03', 'F01', 'F02', 'F03'],
-  linux: ['A03', 'A04', 'A05', 'C01', 'C02', 'C03', 'C04', 'C05', 'C06', 'C07', 'C08', 'D01', 'D02', 'D03', 'D04', 'D05', 'E01', 'E02', 'E03', 'F01', 'F02', 'F03'],
+  windows: ['A02', 'A04', 'A05', 'C01', 'C02', 'C03', 'C04', 'C05', 'C06', 'C07', 'C08', 'D01', 'D02', 'D03', 'D04', 'D05', 'D06', 'D07', 'E01', 'E02', 'E03', 'F01', 'F02', 'F03'],
+  linux: ['A03', 'A04', 'A05', 'C01', 'C02', 'C03', 'C04', 'C05', 'C06', 'C07', 'C08', 'D01', 'D02', 'D03', 'D04', 'D05', 'D06', 'D07', 'E01', 'E02', 'E03', 'F01', 'F02', 'F03'],
 }
 
 function caseNames(platform: 'windows' | 'linux'): Record<string, string> {
@@ -77,6 +102,8 @@ function caseNames(platform: 'windows' | 'linux'): Record<string, string> {
     D03: '会话清扫设置页能够打开并读取隔离配置',
     D04: '分析面板能够打开并显示关闭自动分析后的空状态',
     D05: '回收站页签能够进入并显示有效空状态',
+    D06: '真实 UI 取消与确认永久删除单个回收站副本并核对清单与容量更新',
+    D07: '真实 UI 删除本批剩余副本并在重启同一隔离宿主后复验空态、容量与磁盘',
     E01: '插件自身不存在运行时 npm 依赖',
     E02: '实际加载路径来自候选包安装目录而非源码仓库',
     E03: '无需为插件安装 TypeScript、esbuild 或现场构建',
@@ -168,6 +195,10 @@ class Recorder {
 
   has(id: string): boolean {
     return this.results.has(id)
+  }
+
+  passed(id: string): boolean {
+    return this.results.get(id)?.status === 'PASS'
   }
 
   fillMissing(reason: string): void {
@@ -376,6 +407,324 @@ function createSyntheticNonBlankSession(env: IsolatedEnvironment): SyntheticSess
   }
 }
 
+const SYNTHETIC_TRASH_SPECS = [
+  { path: 'tidy-alpha.txt', copyContent: 'trash-copy-alpha-v1\n', originalContent: 'workspace-original-alpha-v1\n' },
+  { path: 'nested/deep/tidy-beta.txt', copyContent: 'trash-copy-beta-nested-v1-longer\n', originalContent: 'workspace-original-beta-v1-longer\n' },
+] as const
+
+type SyntheticTrashFile = typeof SYNTHETIC_TRASH_SPECS[number] & {
+  copySize: number
+  originalSize: number
+  copySha256: string
+  originalSha256: string
+}
+
+interface SyntheticTrashFixture {
+  batchId: string
+  batchDir: string
+  manifestPath: string
+  trashRoot: string
+  root: string
+  createdAt: string
+  sequence: number
+  sessionId: string
+  bytes: number
+  files: SyntheticTrashFile[]
+}
+
+type DiskFileState = { exists: boolean; sha256: string; size: number }
+
+interface SyntheticTrashDiskState {
+  manifestExists: boolean
+  manifestRaw: string
+  batchEntries: string[]
+  trashEntries: string[]
+  copies: Record<string, DiskFileState>
+  originals: Record<string, DiskFileState>
+}
+
+function assertCondition(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message)
+}
+
+function ensureFixtureDirectory(root: string, target: string, label: string, allowExisting: boolean): string {
+  let resolved = assertContainedPath(root, target, label)
+  const existing = fs.lstatSync(resolved, { throwIfNoEntry: false })
+  if (existing) {
+    if (!allowExisting) throw new Error(`${label} already exists; refusing to overwrite`)
+    if (!existing.isDirectory() || existing.isSymbolicLink()) throw new Error(`${label} is not a regular directory`)
+    return assertContainedPath(root, resolved, label)
+  }
+  fs.mkdirSync(resolved)
+  const created = fs.lstatSync(resolved)
+  if (!created.isDirectory() || created.isSymbolicLink()) throw new Error(`${label} is not a regular directory after creation`)
+  resolved = assertContainedPath(root, resolved, label)
+  return resolved
+}
+
+function writeSyntheticExclusiveFile(root: string, relative: string, content: string, label: string): string {
+  const segments = relative.split('/')
+  assertCondition(segments.length > 0 && segments.every((segment) => segment !== '' && segment !== '.' && segment !== '..' && !segment.includes('\\')), `${label} has an unsafe relative path`)
+  let current = root
+  for (const segment of segments.slice(0, -1)) {
+    const next = path.join(current, segment)
+    const resolved = assertContainedPath(root, next, label)
+    const stat = fs.lstatSync(resolved, { throwIfNoEntry: false })
+    if (!stat) {
+      fs.mkdirSync(resolved)
+      const created = fs.lstatSync(resolved)
+      assertCondition(created.isDirectory() && !created.isSymbolicLink(), `${label} parent is not a regular directory`)
+      current = assertContainedPath(root, resolved, label)
+    } else {
+      assertCondition(stat.isDirectory() && !stat.isSymbolicLink(), `${label} traverses a non-directory or link`)
+      current = resolved
+    }
+  }
+  const leaf = segments[segments.length - 1]
+  assertCondition(leaf !== undefined, `${label} path has no file name`)
+  const target = assertContainedPath(root, path.join(current, leaf), label)
+  fs.writeFileSync(target, content, { encoding: 'utf8', flag: 'wx' })
+  const stat = fs.lstatSync(target)
+  assertCondition(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1, `${label} is not a regular exclusive file`)
+  return target
+}
+
+function createSyntheticTrashBatch(env: IsolatedEnvironment, sessionId: string): SyntheticTrashFixture {
+  assertContainedPath(env.root, env.dshHome, 'isolated DSH_HOME for synthetic trash')
+  const pluginHome = ensureFixtureDirectory(env.root, path.join(env.dshHome, 'session-tidy'), 'isolated plugin home', true)
+  assertContainedPath(env.dshHome, pluginHome, 'isolated plugin home boundary')
+  const trashRoot = ensureFixtureDirectory(env.root, path.join(pluginHome, 'trash'), 'synthetic trash root', true)
+  assertContainedPath(env.dshHome, trashRoot, 'synthetic trash root boundary')
+  const existing = fs.readdirSync(trashRoot)
+  assertCondition(existing.length === 0, 'synthetic trash root already contains entries; refusing to overwrite')
+  const now = new Date()
+  const stamp = now.toISOString().replace(/[:.]/g, '-')
+  let batchId = ''
+  let batchDir = ''
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const candidateId = `${stamp}-fixture-${crypto.randomBytes(2).toString('hex')}`
+    const candidate = assertContainedPath(trashRoot, path.join(trashRoot, candidateId), 'synthetic trash batch directory')
+    try {
+      fs.mkdirSync(candidate)
+      batchId = candidateId
+      batchDir = assertContainedPath(trashRoot, candidate, 'synthetic trash batch directory')
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue
+      throw error
+    }
+  }
+  assertCondition(batchId !== '' && batchDir !== '', 'could not exclusively create a synthetic trash batch directory')
+  const filesDir = ensureFixtureDirectory(env.root, path.join(batchDir, 'files'), 'synthetic trash files directory', false)
+  assertContainedPath(batchDir, filesDir, 'synthetic trash files directory boundary')
+  const files: SyntheticTrashFile[] = []
+  for (const spec of SYNTHETIC_TRASH_SPECS) {
+    const copyTarget = writeSyntheticExclusiveFile(filesDir, spec.path, spec.copyContent, 'synthetic trash copy')
+    const originalTarget = writeSyntheticExclusiveFile(env.workspace, spec.path, spec.originalContent, 'synthetic workspace original')
+    const copySize = Buffer.byteLength(spec.copyContent, 'utf8')
+    const originalSize = Buffer.byteLength(spec.originalContent, 'utf8')
+    files.push({
+      ...spec,
+      copySize,
+      originalSize,
+      copySha256: computeSha256(copyTarget),
+      originalSha256: computeSha256(originalTarget),
+    })
+  }
+  assertCondition(files.length === 2 && files[0]?.copySize !== files[1]?.copySize, 'synthetic trash copies must have known distinct sizes')
+  const bytes = files.reduce((sum, file) => sum + file.copySize, 0)
+  const manifest = {
+    version: 1,
+    id: batchId,
+    createdAt: now.toISOString(),
+    sequence: 1,
+    sessionId,
+    root: env.workspace,
+    note: null,
+    bytes,
+    files: files.map((file) => ({ path: file.path, size: file.copySize })),
+  }
+  const manifestPath = assertContainedPath(batchDir, path.join(batchDir, 'manifest.json'), 'synthetic trash manifest')
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' })
+  const batchEntries = fs.readdirSync(batchDir).sort()
+  assertCondition(JSON.stringify(batchEntries) === JSON.stringify(['files', 'manifest.json']), 'synthetic trash batch has unexpected entries')
+  assertCondition(fs.readdirSync(trashRoot).length === 1, 'synthetic trash root must contain only the new batch')
+  return {
+    batchId,
+    batchDir,
+    manifestPath,
+    trashRoot,
+    root: env.workspace,
+    createdAt: now.toISOString(),
+    sequence: 1,
+    sessionId,
+    bytes,
+    files,
+  }
+}
+
+function readDiskFileState(boundaryRoot: string, target: string, label: string): DiskFileState {
+  const resolved = assertContainedPath(boundaryRoot, target, label)
+  const stat = fs.lstatSync(resolved, { throwIfNoEntry: false })
+  if (!stat) return { exists: false, sha256: '', size: 0 }
+  assertCondition(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1, `${label} is not a regular non-link file`)
+  return { exists: true, sha256: computeSha256(resolved), size: Number(stat.size) }
+}
+
+function readSyntheticTrashDiskState(env: IsolatedEnvironment, fixture: SyntheticTrashFixture): SyntheticTrashDiskState {
+  const batchStat = fs.lstatSync(fixture.batchDir, { throwIfNoEntry: false })
+  let manifestExists = false
+  let manifestRaw = ''
+  let batchEntries: string[] = []
+  if (batchStat) {
+    assertContainedPath(fixture.trashRoot, fixture.batchDir, 'synthetic batch state')
+    assertCondition(batchStat.isDirectory() && !batchStat.isSymbolicLink(), 'synthetic batch path is not a regular directory')
+    batchEntries = fs.readdirSync(fixture.batchDir).sort()
+    const manifestStat = fs.lstatSync(fixture.manifestPath, { throwIfNoEntry: false })
+    if (manifestStat) {
+      const manifestResolved = assertContainedPath(fixture.batchDir, fixture.manifestPath, 'synthetic manifest state')
+      const stat = fs.lstatSync(manifestResolved)
+      assertCondition(stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1, 'synthetic manifest is not a regular non-link file')
+      manifestRaw = fs.readFileSync(manifestResolved, 'utf8')
+      manifestExists = true
+    }
+  }
+  const copies: Record<string, DiskFileState> = {}
+  const originals: Record<string, DiskFileState> = {}
+  for (const file of fixture.files) {
+    const copyTarget = path.join(fixture.batchDir, 'files', ...file.path.split('/'))
+    const originalTarget = path.join(env.workspace, ...file.path.split('/'))
+    copies[file.path] = batchStat
+      ? readDiskFileState(fixture.batchDir, copyTarget, 'synthetic trash copy state')
+      : { exists: false, sha256: '', size: 0 }
+    originals[file.path] = readDiskFileState(env.workspace, originalTarget, 'synthetic workspace original state')
+  }
+  let trashEntries: string[] = []
+  const trashStat = fs.lstatSync(fixture.trashRoot, { throwIfNoEntry: false })
+  if (trashStat) {
+    assertContainedPath(env.root, fixture.trashRoot, 'synthetic trash root state')
+    assertCondition(trashStat.isDirectory() && !trashStat.isSymbolicLink(), 'synthetic trash root is not a regular directory')
+    trashEntries = fs.readdirSync(fixture.trashRoot).sort()
+  }
+  return { manifestExists, manifestRaw, batchEntries, trashEntries, copies, originals }
+}
+
+function assertSyntheticOriginalsUnchanged(state: SyntheticTrashDiskState, fixture: SyntheticTrashFixture): void {
+  for (const file of fixture.files) {
+    const original = state.originals[file.path]
+    assertCondition(original?.exists === true && original.size === file.originalSize
+      && original.sha256 === file.originalSha256, `workspace original ${file.path} changed`)
+  }
+}
+
+interface TrashListView {
+  batches: Array<{
+    batchId: string
+    createdAt: string
+    root: string
+    sessionId: string
+    bytes: number
+    files: Array<{ path: string; size: number }>
+    revision: string
+  }>
+  summary: Record<'batches' | 'files' | 'bytes' | 'abnormal' | 'pending', number>
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function requireInteger(value: unknown, label: string): number {
+  assertCondition(typeof value === 'number' && Number.isSafeInteger(value) && value >= 0, `${label} must be a non-negative integer`)
+  return value
+}
+
+function parseTrashListView(value: unknown): TrashListView {
+  assertCondition(isRecordValue(value), 'trash-batches response must be a JSON object')
+  const batchesRaw = value.batches
+  const summaryRaw = value.summary
+  assertCondition(Array.isArray(batchesRaw) && isRecordValue(summaryRaw), 'trash-batches response is missing batches or summary')
+  const batches: TrashListView['batches'] = batchesRaw.map((item, index) => {
+    const label = `trash-batches.batches[${index}]`
+    assertCondition(isRecordValue(item), `${label} must be an object`)
+    assertCondition(typeof item.batchId === 'string' && item.batchId !== '', `${label}.batchId is invalid`)
+    assertCondition(typeof item.createdAt === 'string' && item.createdAt !== '', `${label}.createdAt is invalid`)
+    assertCondition(typeof item.root === 'string' && item.root !== '', `${label}.root is invalid`)
+    assertCondition(typeof item.sessionId === 'string', `${label}.sessionId is invalid`)
+    assertCondition(typeof item.revision === 'string' && /^[0-9a-f]{64}$/.test(item.revision), `${label}.revision is invalid`)
+    const bytes = requireInteger(item.bytes, `${label}.bytes`)
+    assertCondition(Array.isArray(item.files), `${label}.files must be an array`)
+    const files = item.files.map((file, fileIndex) => {
+      assertCondition(isRecordValue(file), `${label}.files[${fileIndex}] must be an object`)
+      assertCondition(typeof file.path === 'string' && file.path !== '', `${label}.files[${fileIndex}].path is invalid`)
+      return { path: file.path, size: requireInteger(file.size, `${label}.files[${fileIndex}].size`) }
+    })
+    return { batchId: item.batchId, createdAt: item.createdAt, root: item.root, sessionId: item.sessionId, bytes, files, revision: item.revision }
+  })
+  const summary = Object.fromEntries((['batches', 'files', 'bytes', 'abnormal', 'pending'] as const)
+    .map((key) => [key, requireInteger(summaryRaw[key], `trash-batches.summary.${key}`)])) as TrashListView['summary']
+  return { batches, summary }
+}
+
+const TRASH_COUNTER_KEYS = ['batches', 'files', 'bytes', 'abnormal', 'pending', 'eligibleBatches', 'eligibleBytes'] as const
+type TrashCounters = Record<typeof TRASH_COUNTER_KEYS[number], number>
+
+function trashCounters(payload: Record<string, unknown>, label: string): TrashCounters {
+  const trash = payload.trash
+  assertCondition(isRecordValue(trash), `${label}.trash must be an object`)
+  return Object.fromEntries(TRASH_COUNTER_KEYS.map((key) => [key, requireInteger(trash[key], `${label}.trash.${key}`)])) as TrashCounters
+}
+
+interface PhaseStopResult {
+  browserClose: Awaited<ReturnType<DshBrowser['close']>>
+  stop: Awaited<ReturnType<DshInstance['stop']>>
+  portClosed: boolean
+  browserPidAlive: boolean
+  dshPidAlive: boolean
+  registryEmpty: boolean
+  cleanupErrors: string[]
+  hostLogAnalysis: ReturnType<typeof analyzeHostOutput>
+  cleanupPass: boolean
+}
+
+async function stopPhaseHost(
+  browserInstance: DshBrowser,
+  dshInstance: DshInstance,
+  hostLog: HostLogCollector | undefined,
+  registry: ProcessRegistry,
+): Promise<PhaseStopResult> {
+  hostLog?.observe('pre-stop', `readyAt=${dshInstance.readyAt}\n${dshInstance.logOutput}`)
+  let browserClose: Awaited<ReturnType<DshBrowser['close']>>
+  try {
+    browserClose = await browserInstance.close()
+  } catch (error) {
+    browserClose = {
+      browserPid: browserInstance.state.browserPid, browserClosed: false, contextClosed: false, serverClosed: false,
+      tempDirsRemaining: [], errors: [errorText(error)], tempCleanupErrors: [],
+    }
+  }
+  let stop: Awaited<ReturnType<DshInstance['stop']>>
+  try {
+    stop = await dshInstance.stop()
+  } catch (error) {
+    stop = {
+      pid: dshInstance.pid, wasAlive: true, exited: false, stillAlive: isProcessAlive(dshInstance.pid),
+      exitCode: dshInstance.exitCode, signal: dshInstance.signal, error: errorText(error),
+    }
+  }
+  const portClosed = await waitForLoopbackPortClosed(dshInstance.port)
+  const browserPidAlive = isProcessAlive(browserClose.browserPid)
+  const dshPidAlive = isProcessAlive(dshInstance.pid)
+  const registryEmpty = registry.size === 0
+  hostLog?.observe('post-stop', `readyAt=${dshInstance.readyAt}\nexitCode=${String(stop.exitCode)} signal=${String(stop.signal)}\n${JSON.stringify({ stop, portClosed, browserClose })}\n${dshInstance.logOutput}`)
+  const hostLogAnalysis = analyzeHostOutput(hostLog?.render() ?? dshInstance.logOutput)
+  const cleanupErrors = [...browserClose.errors, ...browserClose.tempCleanupErrors]
+  const cleanupPass = browserClose.browserClosed && browserClose.tempDirsRemaining.length === 0
+    && cleanupErrors.length === 0 && stop.exited && !browserPidAlive && !dshPidAlive && portClosed
+    && registryEmpty && hostLogAnalysis.ok
+  return { browserClose, stop, portClosed, browserPidAlive, dshPidAlive, registryEmpty, cleanupErrors, hostLogAnalysis, cleanupPass }
+}
+
 function cmdPath(relative: string): string {
   return relative.split('/').join(path.sep)
 }
@@ -441,10 +790,20 @@ async function main(): Promise<void> {
   let f01Recorded = false
   let firstHostLog: HostLogCollector | undefined
   let coldHostLog: HostLogCollector | undefined
+  let trashDsh: DshInstance | undefined
+  let trashBrowser: DshBrowser | undefined
+  let trashHostLog: HostLogCollector | undefined
+  let restartDsh: DshInstance | undefined
+  let restartBrowser: DshBrowser | undefined
+  let restartHostLog: HostLogCollector | undefined
   let restartLogBase = ''
   const coldRestartTail: string[] = []
   let runtimeCredentialKeys: string[] = []
   const allDiagnostics: BrowserDiagnostic[] = []
+  let observerTrash: unknown
+  let observerRestart: unknown
+  const flushedNewBrowsers = new WeakSet<DshBrowser>()
+  const persistedHostLogs = new WeakSet<HostLogCollector>()
 
   const writeCurrentEnvironment = () => {
     if (!env) return
@@ -485,6 +844,156 @@ async function main(): Promise<void> {
     const tail = coldHostLog ? '\n--- cold host log ---\n' + coldHostLog.render() : ''
     writeTextFile(path.join(config.evidenceDir, 'restart.log'), restartLogBase + tail
       + (coldRestartTail.length > 0 ? '\n' + coldRestartTail.join('\n') + '\n' : ''))
+  }
+  const persistHostLog = (label: string, collector: HostLogCollector | undefined) => {
+    if (!collector || persistedHostLogs.has(collector)) return
+    persistedHostLogs.add(collector)
+    appendText(path.join(config.evidenceDir, 'restart.log'), `\n--- ${label} host log ---\n` + collector.render())
+  }
+  const flushNewBrowserDiagnostics = (label: string, browserInstance: DshBrowser | undefined) => {
+    if (!browserInstance || flushedNewBrowsers.has(browserInstance)) return
+    flushedNewBrowsers.add(browserInstance)
+    writeDiagnosticsLog(config.evidenceDir, label, browserInstance.state)
+    allDiagnostics.push(...browserInstance.state.diagnostics)
+  }
+  const evaluateD02 = (label: string): boolean => {
+    const started = new Date().toISOString()
+    try {
+      const combined = allDiagnostics
+      const pluginErrors = findPluginRuntimeErrors(combined, PACKAGE_NAME)
+      assertNoPluginRuntimeErrors(combined, PACKAGE_NAME)
+      recorder.pass('D02', {
+        operation: 'classify all Chromium console messages, pageerror and requestfailed events for plugin relevance',
+        expected: 'no plugin-related runtime error or failed plugin resource; unrelated host warnings recorded separately',
+        actual: `${label}; all runs diagnostics=${combined.length}; pluginErrors=${pluginErrors.length}; unrelated host warnings kept separate`,
+        startedAt: started,
+        evidence: ['browser-console.log'],
+      })
+      return true
+    } catch (error) {
+      recorder.fail('D02', {
+        operation: 'classify Chromium diagnostics for plugin errors',
+        expected: 'zero plugin-related runtime errors',
+        actual: `${label}; ${errorText(error)}`,
+        startedAt: started,
+        evidence: ['browser-console.log'],
+        error: errorText(error),
+      })
+      return false
+    }
+  }
+  const blockD06D07 = (reason: string) => {
+    const started = new Date().toISOString()
+    for (const id of ['D06', 'D07'] as const) {
+      if (!recorder.has(id)) {
+        recorder.record(id, 'BLOCKED', {
+          operation: 'check synthetic trash fixture prerequisites',
+          expected: 'C08, D03, D04, D05 PASS and cold-instance cleanup verified before creating the synthetic trash batch',
+          actual: sanitizeText(reason),
+          startedAt: started,
+        })
+      }
+    }
+  }
+  const startPhaseHost = async (
+    label: string,
+    isolatedEnv: IsolatedEnvironment,
+    expectedAutoAnalyze: boolean,
+    onActive: (state: { dsh?: DshInstance; browser?: DshBrowser; hostLog?: HostLogCollector }) => void,
+  ) => {
+    const instance = await DshInstance.start({
+      env: isolatedEnv, toolDir: config.toolDir, registry, artifactsCandidateDir: config.artifactDir,
+      observerDir: path.join(config.toolDir, 'observer'), log: () => {},
+    })
+    const hostLog = new HostLogCollector({ pid: instance.pid, port: instance.port, startedAt: instance.startedAt })
+    onActive({ dsh: instance, hostLog })
+    const portPrefix = label === 'd06-d07' ? 'trash' : 'restart'
+    environmentData[`${portPrefix}Pid`] = instance.pid
+    environmentData[`${portPrefix}Port`] = instance.port
+    environmentData[`${portPrefix}ReadyAt`] = instance.readyAt
+    writeCurrentEnvironment()
+    hostLog.observe('initial', `readyAt=${instance.readyAt}\nauthUrl=${sanitizeText(instance.authUrl)}\n${instance.logOutput}`)
+    const initialAnalysis = analyzeHostOutput(hostLog.render())
+    assertCondition(initialAnalysis.ok, `${label} host log reported failures on start: ${initialAnalysis.failures.join('; ')}`)
+    const phaseEnv = buildMinimalDshEnv(isolatedEnv, config.toolDir)
+    const phaseEnvKeys = Object.keys(phaseEnv)
+    const phaseCredentialKeys = phaseEnvKeys.filter((key) => /(?:TOKEN|SECRET|COOKIE|API_KEY|PASSWORD)/i.test(key))
+    const phaseLoopback = /^http:\/\/127\.0\.0\.1:\d+\//.test(instance.authUrl)
+    assertCondition(samePath(String(phaseEnv.DSH_HOME ?? ''), isolatedEnv.dshHome)
+      && samePath(String(phaseEnv.HOME ?? ''), isolatedEnv.home)
+      && instance.isAlive() && registry.isOwned(instance.pid) && phaseLoopback && phaseCredentialKeys.length === 0,
+    `${label} runtime process/port/environment isolation check failed`)
+    assertCondition(instance.port > 0 && instance.port !== 3080, `${label} DSH did not use a private loopback port`)
+    for (const [target, boundaryLabel] of [
+      [isolatedEnv.dshHome, 'DSH_HOME'], [isolatedEnv.profileDir, 'profile'],
+      [isolatedEnv.workspace, 'workspace'], [isolatedEnv.documents, 'documents'],
+      [isolatedEnv.browserData, 'browser data'], [isolatedEnv.tempDir, 'temp'],
+      [isolatedEnv.patchFile, 'documents patch'], [isolatedEnv.home, 'home'],
+    ] as const) {
+      assertContainedPath(isolatedEnv.root, target, `${label} ${boundaryLabel}`)
+    }
+    const phaseBrowser = new DshBrowser(isolatedEnv, registry)
+    onActive({ dsh: instance, browser: phaseBrowser, hostLog })
+    await phaseBrowser.start()
+    for (const name of phaseBrowser.state.browserProfileDirs) {
+      assertContainedPath(isolatedEnv.browserData, path.join(isolatedEnv.browserData, name), `${label} browser profile directory`)
+    }
+    appendText(path.join(config.evidenceDir, 'isolation-check.log'), [
+      `--- ${label} phase ---`,
+      `DSH pid=${instance.pid} registered and alive at port=${instance.port} on 127.0.0.1`,
+      `runtime env keys=${phaseEnvKeys.join(',')} credentialKeyCount=${phaseCredentialKeys.length}`,
+      `browser pid=${phaseBrowser.state.browserPid} registered with isolated browser temp root; profile dirs=${JSON.stringify(phaseBrowser.state.browserProfileDirs)}`,
+      'path containment: DSH_HOME, profile, workspace, documents, browser data and temp remain inside the isolated root',
+    ].join('\n') + '\n')
+    await phaseBrowser.authenticateAndOpen(instance.authUrl)
+    const verified = await verifyPluginHttp({
+      browser: phaseBrowser, env: isolatedEnv, expectedPlatform: config.platform,
+      expectedVersion: config.expectedVersion, expectedDshVersion: config.expectedDshVersion,
+      repoRoot: config.repoRoot, candidateSourceDir: config.candidateSourceDir,
+      expectedAutoAnalyze, baseUrl: `http://127.0.0.1:${instance.port}`,
+    })
+    const observerProcess = (verified.observer as { process?: { platform?: unknown } } | undefined)?.process
+    const observerPlatform = typeof observerProcess?.platform === 'string' ? observerProcess.platform : ''
+    const expectedProcessPlatform = config.platform === 'windows' ? 'win32' : 'linux'
+    assertCondition(observerPlatform === expectedProcessPlatform, `${label} observer platform is ${observerPlatform}, expected ${expectedProcessPlatform}`)
+    if (typeof environmentData.observerPlatform === 'string' && environmentData.observerPlatform !== '') {
+      assertCondition(environmentData.observerPlatform === observerPlatform, `${label} observer platform differs from first instance`)
+    }
+    appendText(path.join(config.evidenceDir, 'plugin-registration.log'), [
+      '', `=== ${label} observer state ===`, JSON.stringify(verified.observer, null, 2),
+    ].join('\n') + '\n')
+    hostLog.observe('post-verify', `readyAt=${instance.readyAt}\n${instance.logOutput}`)
+    const postVerifyAnalysis = analyzeHostOutput(hostLog.render())
+    assertCondition(postVerifyAnalysis.ok, `${label} host log reported failures after verification: ${postVerifyAnalysis.failures.join('; ')}`)
+    return { instance, browser: phaseBrowser, hostLog, observer: verified.observer }
+  }
+  const finishPhaseHost = async (
+    label: string,
+    dshInstance: DshInstance,
+    browserInstance: DshBrowser,
+    hostLog: HostLogCollector | undefined,
+  ): Promise<PhaseStopResult> => {
+    flushNewBrowserDiagnostics(label, browserInstance)
+    const result = await stopPhaseHost(browserInstance, dshInstance, hostLog, registry)
+    persistHostLog(label, hostLog)
+    appendText(path.join(config.evidenceDir, 'cleanup.log'), `\n--- ${label} cleanup ---\n${JSON.stringify({ label, ...result })}\n`)
+    return result
+  }
+  const verifyClearedTrash = async (
+    label: string,
+    browserInstance: DshBrowser,
+    isolatedEnv: IsolatedEnvironment,
+    fixture: SyntheticTrashFixture,
+  ): Promise<SyntheticTrashDiskState> => {
+    const list = parseTrashListView((await fetchSameOriginJson(browserInstance, '/plugins/dsh-session-tidy/trash-batches')).data)
+    assertCondition(list.batches.length === 0 && Object.values(list.summary).every((value) => value === 0), `${label} trash list is not empty`)
+    const retention = validateRetentionPayload((await fetchSameOriginJson(browserInstance, RETENTION_VIEW_ENDPOINT)).data, { requireEmpty: true })
+    assertCondition(Object.values(trashCounters(retention, label)).every((value) => value === 0) && retention.sweep === null, `${label} retention capacity is not zero or sweep is abnormal`)
+    const disk = readSyntheticTrashDiskState(isolatedEnv, fixture)
+    assertCondition(!disk.manifestExists && !fs.existsSync(fixture.batchDir) && disk.trashEntries.length === 0
+      && Object.values(disk.copies).every((item) => !item.exists), `${label} batch directory, trash entries or copies still exist`)
+    assertSyntheticOriginalsUnchanged(disk, fixture)
+    return disk
   }
 
   try {
@@ -1127,27 +1636,7 @@ async function main(): Promise<void> {
     }
     writeDiagnosticsLog(config.evidenceDir, 'cold-start', coldBrowser.state)
     allDiagnostics.push(...coldBrowser.state.diagnostics)
-    try {
-      const combined = allDiagnostics
-      const pluginErrors = findPluginRuntimeErrors(combined, PACKAGE_NAME)
-      assertNoPluginRuntimeErrors(combined, PACKAGE_NAME)
-      recorder.pass('D02', {
-        operation: 'classify all Chromium console messages, pageerror and requestfailed events for plugin relevance',
-        expected: 'no plugin-related runtime error or failed plugin resource; unrelated host warnings recorded separately',
-        actual: `all runs diagnostics=${combined.length}; pluginErrors=${pluginErrors.length}; unrelated host warnings kept separate`,
-        startedAt: new Date().toISOString(),
-        evidence: ['browser-console.log'],
-      })
-    } catch (error) {
-      recorder.fail('D02', {
-        operation: 'classify Chromium diagnostics for plugin errors',
-        expected: 'zero plugin-related runtime errors',
-        actual: errorText(error),
-        startedAt: new Date().toISOString(),
-        evidence: ['browser-console.log'],
-        error: errorText(error),
-      })
-    }
+    evaluateD02('first and cold runs')
 
     // E group: dependency-free plugin installed from the candidate artifact, loaded inside the isolated profile.
     try {
@@ -1246,9 +1735,19 @@ async function main(): Promise<void> {
     coldHostLog?.observe('post-stop', `readyAt=${coldInstance.readyAt}\nexitCode=${String(coldStop.exitCode)} signal=${String(coldStop.signal)}\n${JSON.stringify({ coldStop, coldPortClosed, coldBrowserClose })}\n${coldInstance.logOutput}`)
     coldHostLog?.write(path.join(config.evidenceDir, 'cold-startup.log'))
     writeColdRestartLog()
-    f01Recorded = true
+    const coldPostStopAnalysis = analyzeHostOutput(coldHostLog?.render() ?? coldInstance.logOutput)
+    if (!coldPostStopAnalysis.ok) {
+      recorder.fail('C08', {
+        operation: 'verify cold-start host diagnostics after shutdown',
+        expected: 'no plugin initialization, sweep or host runtime failure in the complete cold host log',
+        actual: coldPostStopAnalysis.failures.join('; '),
+        startedAt: coldStartStarted,
+        evidence: ['restart.log', 'cold-startup.log'],
+        error: coldPostStopAnalysis.failures.join('; '),
+      })
+    }
     const coldBrowserErrors = [...coldBrowserClose.errors, ...coldBrowserClose.tempCleanupErrors]
-    const cleanupPass = firstPreconditions.ok && coldBrowserClose.browserClosed
+    const coldCleanupPass = firstPreconditions.ok && coldBrowserClose.browserClosed
       && coldBrowserClose.tempDirsRemaining.length === 0 && coldBrowserErrors.length === 0
       && coldStop.exited && !browserPidAlive && !dshPidAlive && coldPortClosed && registry.size === 0
     const cleanupLines = [
@@ -1269,27 +1768,345 @@ async function main(): Promise<void> {
       'only registered DSH and Chromium PIDs from this run were terminated; no process-name kill was used',
     ]
     writeTextFile(path.join(config.evidenceDir, 'cleanup.log'), cleanupLines.join('\n') + '\n')
-    if (cleanupPass) {
+    if (!coldCleanupPass) {
+      f01Recorded = true
+      recorder.fail('F01', {
+        operation: 'verify first and cold instance cleanup before synthetic trash fixture creation',
+        expected: 'all own processes exited, ports closed, registry empty and no cleanup errors',
+        actual: `firstPreconditionsOk=${firstPreconditions.ok} coldDshExited=${coldStop.exited} coldDshAlive=${dshPidAlive} coldBrowserAlive=${browserPidAlive} coldPortClosed=${coldPortClosed} registrySize=${registry.size} browserClosed=${coldBrowserClose.browserClosed} tempDirsRemaining=${coldBrowserClose.tempDirsRemaining.length} cleanupErrors=${JSON.stringify(coldBrowserErrors)}`,
+        startedAt: new Date().toISOString(),
+        evidence: ['cleanup.log'],
+      })
+      const cleanupReason = `incomplete cold-instance cleanup: coldDshExited=${coldStop.exited} coldDshAlive=${dshPidAlive} coldBrowserAlive=${browserPidAlive} coldPortClosed=${coldPortClosed} registrySize=${registry.size}`
+      blockD06D07(cleanupReason)
+      throw new Error('synthetic trash fixture creation blocked by ' + cleanupReason)
+    }
+    if (!coldPreStopAnalysis.ok || !coldPostStopAnalysis.ok) {
+      const logReason = `abnormal cold host diagnostics: ${[...coldPreStopAnalysis.failures, ...coldPostStopAnalysis.failures].join('; ')}`
+      blockD06D07(logReason)
+      throw new Error('synthetic trash fixture creation blocked by ' + logReason)
+    }
+    if (coldStop.exited && !dshPidAlive) coldDsh = undefined
+
+    const isolated = env
+    if (!isolated) throw new Error('isolated environment is missing before synthetic trash fixture creation')
+    if (!syntheticInfo) throw new Error('synthetic session info is missing before synthetic trash fixture creation')
+    const failedPrerequisites = ['C08', 'D03', 'D04', 'D05'].filter((id) => !recorder.passed(id))
+    if (failedPrerequisites.length > 0) {
+      const reason = `required prerequisite(s) not PASS: ${failedPrerequisites.join(', ')}`
+      blockD06D07(reason)
+      throw new Error('synthetic trash fixture creation blocked: ' + reason)
+    }
+    const syntheticSessionId = syntheticInfo.sessionId
+    let syntheticTrash: SyntheticTrashFixture
+    try {
+      syntheticTrash = createSyntheticTrashBatch(isolated, syntheticSessionId)
+    } catch (error) {
+      throw new Error('synthetic trash fixture creation failed: ' + errorText(error))
+    }
+    const expectedTrashFiles = syntheticTrash.files.map((file) => ({ path: file.path, size: file.copySize }))
+    const expectedTrashPaths = syntheticTrash.files.map((file) => file.path)
+    const firstFile = syntheticTrash.files[0]
+    const remainingFile = syntheticTrash.files[1]
+    assertCondition(firstFile !== undefined && remainingFile !== undefined, 'synthetic trash fixture files are incomplete')
+    const initialDiskState = readSyntheticTrashDiskState(isolated, syntheticTrash)
+    assertCondition(initialDiskState.manifestExists && initialDiskState.trashEntries.length === 1, 'synthetic trash fixture was not created coherently')
+    assertSyntheticOriginalsUnchanged(initialDiskState, syntheticTrash)
+    let trashMonitor: TrashDeleteMonitor | undefined
+    try {
+      const trashStarted = await startPhaseHost('d06-d07', isolated, false, (state) => {
+        if (state.dsh) trashDsh = state.dsh
+        if (state.browser) trashBrowser = state.browser
+        if (state.hostLog) trashHostLog = state.hostLog
+      })
+      const trashInstance = trashStarted.instance
+      const trashPhaseBrowser = trashStarted.browser
+      observerTrash = trashStarted.observer
+
+      await trashPhaseBrowser.settleStartupUi(4000)
+      await openSyntheticSessionTrash(trashPhaseBrowser.currentPage, syntheticSessionId)
+      trashMonitor = monitorTrashDeleteRequests(trashPhaseBrowser.currentPage, `http://127.0.0.1:${trashInstance.port}`)
+      const deleteRequestCount = (): number => trashMonitor?.requests.length ?? 0
+      const validateDeleteExchange = (exchange: TrashDeleteExchange, expected: { revision: string; path: string; size: number }) => {
+        const body = exchange.requestBody
+        assertCondition(isRecordValue(body) && exchange.sameOrigin && exchange.method === 'POST'
+          && exchange.url.includes('/plugins/dsh-session-tidy/trash-delete')
+          && body.batchId === syntheticTrash.batchId && typeof body.root === 'string' && samePath(body.root, isolated.workspace)
+          && JSON.stringify(body.paths) === JSON.stringify([expected.path]) && body.revision === expected.revision,
+        'delete request is not one same-origin POST /trash-delete matching the real revision, root or selected path')
+        const response = exchange.response
+        assertCondition(response !== undefined && response.status === 200 && response.contentType.includes('application/json'), 'delete response is not HTTP 200 JSON')
+        const receipt = response.body
+        assertCondition(isRecordValue(receipt) && receipt.batchId === syntheticTrash.batchId
+          && JSON.stringify(receipt.deleted) === JSON.stringify([{ path: expected.path, size: expected.size }])
+          && Array.isArray(receipt.failed) && receipt.failed.length === 0
+          && Array.isArray(receipt.pending) && receipt.pending.length === 0 && receipt.freedBytes === expected.size,
+        'delete receipt does not confirm the selected copy and freed bytes')
+        return response
+      }
+
+      const listInitial = parseTrashListView((await fetchSameOriginJson(trashPhaseBrowser, '/plugins/dsh-session-tidy/trash-batches')).data)
+      assertCondition(listInitial.batches.length === 1 && listInitial.batches[0]?.batchId === syntheticTrash.batchId, 'trash-batches does not list exactly the synthetic batch')
+      const batchInitial = listInitial.batches[0]
+      assertCondition(batchInitial !== undefined && samePath(batchInitial.root, isolated.workspace), 'trash-batches root does not match the isolated workspace')
+      assertCondition(JSON.stringify(batchInitial.files) === JSON.stringify(expectedTrashFiles), 'trash-batches files do not match the synthetic manifest')
+      assertCondition(batchInitial.bytes === syntheticTrash.bytes, 'trash-batches bytes do not match the synthetic manifest')
+      assertCondition(/^[0-9a-f]{64}$/.test(batchInitial.revision), 'trash-batches revision is missing or malformed')
+      assertCondition(listInitial.summary.batches === 1 && listInitial.summary.files === 2 && listInitial.summary.bytes === syntheticTrash.bytes
+        && listInitial.summary.abnormal === 0 && listInitial.summary.pending === 0, 'trash-batches summary does not match the synthetic batch')
+      const initialRevision = batchInitial.revision
+      const uiBatchInitial = await readTrashBatchUi(trashPhaseBrowser.currentPage, syntheticTrash.batchId, expectedTrashPaths)
+      assertCondition(uiBatchInitial.headerText.includes('2 个文件') && uiBatchInitial.headerText.includes(isolated.workspace), 'trash UI batch header does not show the synthetic batch root and file count')
+      const retentionInitial = validateRetentionPayload((await fetchSameOriginJson(trashPhaseBrowser, RETENTION_VIEW_ENDPOINT)).data)
+      const countersInitial = trashCounters(retentionInitial, 'D06 initial retention')
+      assertCondition(countersInitial.batches === 1 && countersInitial.files === 2 && countersInitial.bytes === syntheticTrash.bytes
+        && countersInitial.abnormal === 0 && countersInitial.pending === 0
+        && countersInitial.eligibleBatches === 1 && countersInitial.eligibleBytes === syntheticTrash.bytes, 'retention capacity does not reflect the synthetic batch')
+
+      // D06: real UI select one copy, independent confirmation, cancel with zero requests, then confirm once.
+      const d06Started = new Date().toISOString()
+      const selection = await selectTrashFile(trashPhaseBrowser.currentPage, syntheticTrash.batchId, firstFile.path)
+      await openTrashDeleteDialog(trashPhaseBrowser.currentPage, {
+        count: 1, root: isolated.workspace, createdAt: syntheticTrash.createdAt, bytes: firstFile.copySize,
+      })
+      assertCondition(deleteRequestCount() === 0, 'delete request was sent before confirmation')
+      await cancelTrashDeleteDialog(trashPhaseBrowser.currentPage)
+      assertCondition(deleteRequestCount() === 0, 'cancel sent a delete request')
+      const selectionAfterCancel = await readTrashSelectionState(trashPhaseBrowser.currentPage, syntheticTrash.batchId, firstFile.path)
+      assertCondition(selectionAfterCancel.checked && selectionAfterCancel.selectionText.startsWith('已选 1 个'), 'cancel did not preserve the selected file')
+      const afterCancelDisk = readSyntheticTrashDiskState(isolated, syntheticTrash)
+      assertCondition(JSON.stringify(initialDiskState) === JSON.stringify(afterCancelDisk), 'D06 cancel changed trash files, manifests or workspace originals')
+      const listAfterCancel = parseTrashListView((await fetchSameOriginJson(trashPhaseBrowser, '/plugins/dsh-session-tidy/trash-batches')).data)
+      assertCondition(listAfterCancel.batches.length === 1 && listAfterCancel.batches[0]?.revision === initialRevision
+        && JSON.stringify(listAfterCancel.batches[0]?.files) === JSON.stringify(expectedTrashFiles), 'trash list changed after cancel')
+      await openTrashDeleteDialog(trashPhaseBrowser.currentPage, {
+        count: 1, root: isolated.workspace, createdAt: syntheticTrash.createdAt, bytes: firstFile.copySize,
+      })
+      assertCondition(deleteRequestCount() === 0, 'delete request was sent before the confirmed click')
+      await confirmTrashDeleteDialog(trashPhaseBrowser.currentPage)
+      const firstExchange = await trashMonitor.waitForResponse(1)
+      assertCondition(deleteRequestCount() === 1, `expected exactly one POST /trash-delete, observed ${deleteRequestCount()}`)
+      const firstResponse = validateDeleteExchange(firstExchange, { revision: initialRevision, path: firstFile.path, size: firstFile.copySize })
+      const firstReceiptUi = await waitForTrashDeleteReceipt(trashPhaseBrowser.currentPage, { count: 1, paths: [firstFile.path] })
+      const uiBatchAfter = await readTrashBatchUi(trashPhaseBrowser.currentPage, syntheticTrash.batchId, [remainingFile.path])
+      assertCondition(uiBatchAfter.headerText.includes('1 个文件'), 'trash UI did not refresh to the remaining file count')
+      const listAfterD06 = parseTrashListView((await fetchSameOriginJson(trashPhaseBrowser, '/plugins/dsh-session-tidy/trash-batches')).data)
+      assertCondition(listAfterD06.batches.length === 1 && listAfterD06.batches[0]?.batchId === syntheticTrash.batchId, 'D06 list no longer contains the synthetic batch')
+      const batchAfterD06 = listAfterD06.batches[0]
+      assertCondition(batchAfterD06 !== undefined
+        && JSON.stringify(batchAfterD06.files) === JSON.stringify([{ path: remainingFile.path, size: remainingFile.copySize }])
+        && batchAfterD06.bytes === remainingFile.copySize
+        && /^[0-9a-f]{64}$/.test(batchAfterD06.revision) && batchAfterD06.revision !== initialRevision, 'D06 list did not update files, bytes and revision')
+      assertCondition(listAfterD06.summary.batches === 1 && listAfterD06.summary.files === 1 && listAfterD06.summary.bytes === remainingFile.copySize
+        && listAfterD06.summary.abnormal === 0 && listAfterD06.summary.pending === 0, 'D06 list summary did not update')
+      const newRevision = batchAfterD06.revision
+      const retentionAfterD06 = validateRetentionPayload((await fetchSameOriginJson(trashPhaseBrowser, RETENTION_VIEW_ENDPOINT)).data)
+      const countersAfterD06 = trashCounters(retentionAfterD06, 'D06 retention')
+      assertCondition(countersAfterD06.batches === 1 && countersAfterD06.files === 1 && countersAfterD06.bytes === remainingFile.copySize
+        && countersAfterD06.abnormal === 0 && countersAfterD06.pending === 0
+        && countersAfterD06.eligibleBatches === 1 && countersAfterD06.eligibleBytes === remainingFile.copySize, 'D06 retention capacity did not update')
+      const diskAfterD06 = readSyntheticTrashDiskState(isolated, syntheticTrash)
+      assertCondition(diskAfterD06.manifestExists, 'D06 manifest disappeared before the batch was empty')
+      const manifestAfterD06 = JSON.parse(diskAfterD06.manifestRaw) as Record<string, unknown>
+      assertCondition(manifestAfterD06.version === 1 && manifestAfterD06.id === syntheticTrash.batchId
+        && typeof manifestAfterD06.root === 'string' && samePath(manifestAfterD06.root, isolated.workspace)
+        && manifestAfterD06.createdAt === syntheticTrash.createdAt && manifestAfterD06.sequence === syntheticTrash.sequence
+        && manifestAfterD06.sessionId === syntheticTrash.sessionId && manifestAfterD06.bytes === remainingFile.copySize
+        && JSON.stringify(manifestAfterD06.files) === JSON.stringify([{ path: remainingFile.path, size: remainingFile.copySize }]), 'D06 manifest was not rewritten with the remaining copy')
+      assertCondition(diskAfterD06.copies[firstFile.path]?.exists === false, 'D06 selected trash copy still exists')
+      assertCondition(diskAfterD06.copies[remainingFile.path]?.exists === true
+        && diskAfterD06.copies[remainingFile.path]?.sha256 === remainingFile.copySha256
+        && diskAfterD06.copies[remainingFile.path]?.size === remainingFile.copySize, 'D06 unselected trash copy changed')
+      assertSyntheticOriginalsUnchanged(diskAfterD06, syntheticTrash)
+      assertCondition(JSON.stringify(diskAfterD06.batchEntries) === JSON.stringify(['files', 'manifest.json'])
+        && JSON.stringify(diskAfterD06.trashEntries) === JSON.stringify([syntheticTrash.batchId]), 'D06 trash directory layout is unexpected')
+      assertCondition(deleteRequestCount() === 1, 'D06 sent more than one delete request')
+      recorder.pass('D06', {
+        operation: 'real UI select one trash copy, open independent confirmation, cancel with zero delete requests and unchanged files, then confirm exactly one same-origin POST /trash-delete',
+        expected: 'cancel sends no request and changes nothing; one confirmed POST /trash-delete matches real revision/root/selected path, returns success receipt, leaves the unselected copy and workspace originals intact and updates manifest/list/capacity',
+        actual: `selection=${selection.selectionText}; cancelRequests=0; requests=1; revisionBefore=${initialRevision}; revisionAfter=${newRevision}; responseStatus=${firstResponse.status}; receipt=${firstReceiptUi.message}; remaining=${remainingFile.path}; freedBytes=${firstFile.copySize}; manifestFiles=1; listFiles=1; capacityBytes=${remainingFile.copySize}`,
+        startedAt: d06Started,
+        statusCode: firstResponse.status,
+        evidence: ['http-results.json', 'restart.log', 'browser-console.log', 'cleanup.log'],
+      })
+      httpResults = {
+        ...httpResults,
+        trashDelete: {
+          ...(isRecordValue(httpResults.trashDelete) ? httpResults.trashDelete : {}),
+          d06: {
+            batchId: syntheticTrash.batchId,
+            revisionBefore: initialRevision,
+            revisionAfter: newRevision,
+            selectedPath: firstFile.path,
+            remainingPath: remainingFile.path,
+            requestCount: 1,
+            responseStatus: firstResponse.status,
+            receiptMessage: firstReceiptUi.message,
+          },
+        },
+      }
+      writeHttpResults()
+
+      // D07 pre-restart: real UI select all remaining, confirm, verify new revision/receipt/empty/zero/disk.
+      const d07Started = new Date().toISOString()
+      const selectAll = await selectAllTrashBatchFiles(trashPhaseBrowser.currentPage, syntheticTrash.batchId, 1)
+      await openTrashDeleteDialog(trashPhaseBrowser.currentPage, {
+        count: 1, root: isolated.workspace, createdAt: syntheticTrash.createdAt, bytes: remainingFile.copySize,
+      })
+      assertCondition(deleteRequestCount() === 1, 'D07 opened confirmation after an unexpected delete request')
+      await confirmTrashDeleteDialog(trashPhaseBrowser.currentPage)
+      const secondExchange = await trashMonitor.waitForResponse(2)
+      assertCondition(deleteRequestCount() === 2, `expected exactly two POST /trash-delete total, observed ${deleteRequestCount()}`)
+      const secondResponse = validateDeleteExchange(secondExchange, { revision: newRevision, path: remainingFile.path, size: remainingFile.copySize })
+      const secondReceiptUi = await waitForTrashDeleteReceipt(trashPhaseBrowser.currentPage, { count: 1, paths: [remainingFile.path] })
+      await verifyTrashEmptyState(trashPhaseBrowser.currentPage)
+      await verifyClearedTrash('D07', trashPhaseBrowser, isolated, syntheticTrash)
+      assertCondition(deleteRequestCount() === 2, 'D07 sent an unexpected number of delete requests')
+
+      flushNewBrowserDiagnostics('d06-d07', trashPhaseBrowser)
+      const thirdStop = await finishPhaseHost('d06-d07', trashInstance, trashPhaseBrowser, trashStarted.hostLog)
+      environmentData.trashStop = thirdStop
+      environmentData.trashPortClosed = thirdStop.portClosed
+      if (thirdStop.stop.exited && !thirdStop.dshPidAlive) trashDsh = undefined
+      if (thirdStop.browserClose.browserClosed) trashBrowser = undefined
+      trashMonitor.dispose()
+      trashMonitor = undefined
+      if (!thirdStop.cleanupPass) {
+        f01Recorded = true
+        recorder.fail('F01', {
+          operation: 'verify D06/D07 instance cleanup before restart verification',
+          expected: 'browser closed, DSH exited, port closed, browser temp dirs cleaned, registry empty and host log clean',
+          actual: JSON.stringify({ stop: thirdStop.stop, browserClose: thirdStop.browserClose, portClosed: thirdStop.portClosed, browserPidAlive: thirdStop.browserPidAlive, dshPidAlive: thirdStop.dshPidAlive, registryEmpty: thirdStop.registryEmpty, hostLogAnalysis: thirdStop.hostLogAnalysis }),
+          startedAt: new Date().toISOString(),
+          evidence: ['cleanup.log', 'restart.log'],
+        })
+        throw new Error('D06/D07 instance cleanup failed before restart verification')
+      }
+      if (!evaluateD02('first, cold and D06/D07 runs')) throw new Error('D02 found plugin runtime errors before restart verification')
+
+      // D07 restart verification: really stop everything and restart the same isolated host.
+      const restart = await startPhaseHost('restart-verify', isolated, false, (state) => {
+        if (state.dsh) restartDsh = state.dsh
+        if (state.browser) restartBrowser = state.browser
+        if (state.hostLog) restartHostLog = state.hostLog
+      })
+      const restartInstance = restart.instance
+      const restartPhaseBrowser = restart.browser
+      observerRestart = restart.observer
+      await restartPhaseBrowser.settleStartupUi(4000)
+      await openSyntheticSession(restartPhaseBrowser.currentPage, syntheticSessionId)
+      const restartPanel = await openAnalysisPanel(restartPhaseBrowser.currentPage)
+      const restartEmpty = await verifyTrashEmptyState(restartPhaseBrowser.currentPage)
+      const restartDisk = await verifyClearedTrash('restart verification', restartPhaseBrowser, isolated, syntheticTrash)
+      const restartHostAnalysis = analyzeHostOutput(restart.hostLog.render())
+      assertCondition(restartHostAnalysis.ok, 'restart verification host log reported failures: ' + restartHostAnalysis.failures.join('; '))
+
+      flushNewBrowserDiagnostics('restart-verify', restartPhaseBrowser)
+      const restartStop = await finishPhaseHost('restart-verify', restartInstance, restartPhaseBrowser, restart.hostLog)
+      environmentData.restartStop = restartStop
+      environmentData.restartPortClosed = restartStop.portClosed
+      if (restartStop.stop.exited && !restartStop.dshPidAlive) restartDsh = undefined
+      if (restartStop.browserClose.browserClosed) restartBrowser = undefined
+      if (!restartStop.cleanupPass) {
+        f01Recorded = true
+        recorder.fail('F01', {
+          operation: 'verify restart-verification instance cleanup',
+          expected: 'browser closed, DSH exited, port closed, browser temp dirs cleaned, registry empty and host log clean',
+          actual: JSON.stringify({ stop: restartStop.stop, browserClose: restartStop.browserClose, portClosed: restartStop.portClosed, browserPidAlive: restartStop.browserPidAlive, dshPidAlive: restartStop.dshPidAlive, registryEmpty: restartStop.registryEmpty, hostLogAnalysis: restartStop.hostLogAnalysis }),
+          startedAt: new Date().toISOString(),
+          evidence: ['cleanup.log', 'restart.log'],
+        })
+        throw new Error('restart verification instance cleanup failed')
+      }
+      assertCondition(evaluateD02('first, cold, D06/D07 and restart-verify runs'), 'D02 found plugin runtime errors after restart verification')
+      httpResults = {
+        ...httpResults,
+        trashDelete: {
+          ...(isRecordValue(httpResults.trashDelete) ? httpResults.trashDelete : {}),
+          d07: {
+            batchId: syntheticTrash.batchId,
+            revisionBefore: newRevision,
+            selectedPaths: [remainingFile.path],
+            requestCount: 2,
+            responseStatus: secondResponse.status,
+            receiptMessage: secondReceiptUi.message,
+            emptyText: restartEmpty.text,
+            restartVerified: true,
+            restartPanelSessionId: restartPanel.sessionId,
+            restartPid: restartInstance.pid,
+            restartPort: restartInstance.port,
+          },
+        },
+      }
+      writeHttpResults()
+      recorder.pass('D07', {
+        operation: 'real UI select all remaining trash copies, confirm delete, verify new revision/receipt/empty/batch removal and then stop and restart the same isolated host to re-verify empty UI, capacity and disk',
+        expected: 'second request uses the new revision and remaining path, returns success receipt, empties UI/list/capacity and removes the batch directory without touching workspace originals; a real host restart re-confirms empty state, zero capacity, absent batch directory and clean logs',
+        actual: `selectAll=${selectAll.selectionText}; requests=2; revisionBefore=${newRevision}; responseStatus=${secondResponse.status}; receipt=${secondReceiptUi.message}; empty=${restartEmpty.text}; capacityBytes=0; batchDirExists=${String(fs.existsSync(syntheticTrash.batchDir))}; diskTrashEntries=${restartDisk.trashEntries.length}; restartPid=${restartInstance.pid}; restartPort=${restartInstance.port}; restartHostFailures=${restartHostAnalysis.failures.length}; d07PassedAfterRestart=true`,
+        startedAt: d07Started,
+        statusCode: secondResponse.status,
+        evidence: ['http-results.json', 'restart.log', 'browser-console.log', 'cleanup.log'],
+      })
+      writeCurrentEnvironment()
+    } catch (error) {
+      flushNewBrowserDiagnostics('d06-d07-failed', trashBrowser)
+      flushNewBrowserDiagnostics('restart-verify-failed', restartBrowser)
+      evaluateD02('including failed D06/D07 phase')
+      if (!recorder.has('D06')) {
+        recorder.fail('D06', {
+          operation: 'real UI trash delete single-copy cancel/confirm flow',
+          expected: 'cancel sends zero requests and changes nothing; confirm sends exactly one same-origin POST /trash-delete using the real revision and updates manifest/list/capacity while preserving unselected copy and workspace originals',
+          actual: errorText(error),
+          startedAt: new Date().toISOString(),
+          evidence: ['restart.log', 'browser-console.log'],
+          error: errorText(error),
+        })
+        recorder.record('D07', 'BLOCKED', {
+          operation: 'delete remaining copies and restart-verify empty state',
+          expected: 'D06 prerequisite completes first',
+          actual: 'D06 did not complete; restart verification was not attempted',
+          startedAt: new Date().toISOString(),
+        })
+      } else if (!recorder.has('D07')) {
+        recorder.fail('D07', {
+          operation: 'delete remaining trash copies and restart-verify empty state',
+          expected: 'new revision/receipt/empty/capacity zero/batch removal, workspace originals intact, then strict host restart re-verification',
+          actual: errorText(error),
+          startedAt: new Date().toISOString(),
+          evidence: ['restart.log', 'browser-console.log'],
+          error: errorText(error),
+        })
+      }
+      if (trashMonitor) { trashMonitor.dispose(); trashMonitor = undefined }
+      appendText(path.join(config.evidenceDir, 'restart.log'), `\n--- trash-delete phase failure ---\n${sanitizeText(errorText(error))}\n`)
+      throw error
+    }
+
+    const thirdStopRecord = environmentData.trashStop as PhaseStopResult | undefined
+    const restartStopRecord = environmentData.restartStop as PhaseStopResult | undefined
+    const allPortsClosed = coldPortClosed && thirdStopRecord?.portClosed === true && restartStopRecord?.portClosed === true
+    const finalCleanupPass = coldCleanupPass && thirdStopRecord?.cleanupPass === true
+      && restartStopRecord?.cleanupPass === true && registry.size === 0 && allPortsClosed
+    f01Recorded = true
+    if (finalCleanupPass) {
       recorder.pass('F01', {
-        operation: 'close Chromium, stop the cold DSH instance, wait for port release and inspect the PID registry',
-        expected: 'first and cold registered processes exit, first and cold ports close, browser temp dirs are removed, no cleanup errors and registry size is 0',
-        actual: `firstPreconditionsOk=${firstPreconditions.ok} dshExited=${coldStop.exited} dshAlive=${dshPidAlive} browserAlive=${browserPidAlive} portClosed=${coldPortClosed} registrySize=${registry.size} tempDirsRemaining=${coldBrowserClose.tempDirsRemaining.length} cleanupErrors=${coldBrowserErrors.length}`,
+        operation: 'close Chromium and stop every first, cold, D06/D07 and restart-verification DSH instance, wait for all ports to release and inspect the PID registry',
+        expected: 'all registered DSH and Chromium processes exit, all owned ports close, browser temp profile dirs are removed, no cleanup errors and registry size is 0',
+        actual: `firstPreconditionsOk=${firstPreconditions.ok} coldCleanup=${String(coldCleanupPass)} coldDshAlive=${dshPidAlive} coldPortClosed=${coldPortClosed} coldBrowserAlive=${browserPidAlive}; trashCleanup=${String(thirdStopRecord?.cleanupPass)} trashPortClosed=${String(thirdStopRecord?.portClosed)} trashPidAlive=${String(thirdStopRecord?.dshPidAlive)} trashBrowserAlive=${String(thirdStopRecord?.browserPidAlive)}; restartCleanup=${String(restartStopRecord?.cleanupPass)} restartPortClosed=${String(restartStopRecord?.portClosed)} restartPidAlive=${String(restartStopRecord?.dshPidAlive)} restartBrowserAlive=${String(restartStopRecord?.browserPidAlive)}; registrySize=${registry.size}`,
         startedAt: new Date().toISOString(),
         evidence: ['cleanup.log'],
       })
     } else {
       recorder.fail('F01', {
-        operation: 'close Chromium and stop cold DSH instance',
-        expected: 'all own processes exited, ports closed, registry empty and no cleanup errors',
-        actual: `firstPreconditionsOk=${firstPreconditions.ok} dshExited=${coldStop.exited} dshAlive=${dshPidAlive} browserAlive=${browserPidAlive} portClosed=${coldPortClosed} registrySize=${registry.size} browserClosed=${coldBrowserClose.browserClosed} tempDirsRemaining=${coldBrowserClose.tempDirsRemaining.length} cleanupErrors=${JSON.stringify(coldBrowserErrors)}`,
+        operation: 'close Chromium and stop all DSH instances and check ports, PIDs and registry',
+        expected: 'all own processes exited, all ports closed, browser temp dirs removed, registry empty and no cleanup errors',
+        actual: `coldCleanup=${String(coldCleanupPass)} thirdCleanup=${String(thirdStopRecord?.cleanupPass)} restartCleanup=${String(restartStopRecord?.cleanupPass)} registrySize=${registry.size} portsClosed=${String(allPortsClosed)}`,
         startedAt: new Date().toISOString(),
         evidence: ['cleanup.log'],
       })
     }
-    if (coldStop.exited && !dshPidAlive) coldDsh = undefined
+    writeCurrentEnvironment()
     // F02: isolation proof; all test-owned paths and environment values remain confined.
-    const isolated = env
-    if (!isolated) throw new Error('isolated environment is missing at final checks')
     const insideRoot = (target: string, label: string): boolean => {
       try {
         assertContainedPath(isolated.root, target, label)
@@ -1303,6 +2120,14 @@ async function main(): Promise<void> {
       profile?: { home?: unknown; dir?: unknown; cwd?: unknown }
     } | undefined
     const coldObserver = observerCold as {
+      process?: { platform?: unknown }
+      profile?: { home?: unknown; dir?: unknown; cwd?: unknown }
+    } | undefined
+    const trashObserver = observerTrash as {
+      process?: { platform?: unknown }
+      profile?: { home?: unknown; dir?: unknown; cwd?: unknown }
+    } | undefined
+    const restartObserver = observerRestart as {
       process?: { platform?: unknown }
       profile?: { home?: unknown; dir?: unknown; cwd?: unknown }
     } | undefined
@@ -1327,8 +2152,19 @@ async function main(): Promise<void> {
       coldObserverCwdMatches: samePath(String(coldObserver?.profile?.cwd ?? ''), isolated.workspace),
       firstObserverPlatform: String(firstObserver?.process?.platform ?? ''),
       coldObserverPlatform: String(coldObserver?.process?.platform ?? ''),
+      trashObserverPresent: Boolean(trashObserver),
+      restartObserverPresent: Boolean(restartObserver),
+      trashObserverProfileHomeMatches: samePath(String(trashObserver?.profile?.home ?? ''), isolated.dshHome),
+      trashObserverProfileDirMatches: samePath(String(trashObserver?.profile?.dir ?? ''), isolated.profileDir),
+      restartObserverProfileHomeMatches: samePath(String(restartObserver?.profile?.home ?? ''), isolated.dshHome),
+      restartObserverProfileDirMatches: samePath(String(restartObserver?.profile?.dir ?? ''), isolated.profileDir),
+      trashObserverCwdMatches: samePath(String(trashObserver?.profile?.cwd ?? ''), isolated.workspace),
+      restartObserverCwdMatches: samePath(String(restartObserver?.profile?.cwd ?? ''), isolated.workspace),
+      trashObserverPlatform: String(trashObserver?.process?.platform ?? ''),
+      restartObserverPlatform: String(restartObserver?.process?.platform ?? ''),
       runnerPlatform: process.platform,
       observerPlatformsMatchRunner: firstObserver?.process?.platform === process.platform && coldObserver?.process?.platform === process.platform,
+      phaseObserverPlatformsMatchRunner: trashObserver?.process?.platform === process.platform && restartObserver?.process?.platform === process.platform,
       dshHomeInsideRoot: insideRoot(isolated.dshHome, 'F02 DSH_HOME'),
       profileInsideRoot: insideRoot(isolated.profileDir, 'F02 profile'),
       workspaceInsideRoot: insideRoot(isolated.workspace, 'F02 workspace'),
@@ -1347,12 +2183,17 @@ async function main(): Promise<void> {
       && f02Facts.firstObserverProfileHomeMatches && f02Facts.firstObserverProfileDirMatches
       && f02Facts.coldObserverProfileHomeMatches && f02Facts.coldObserverProfileDirMatches
       && f02Facts.firstObserverCwdMatches && f02Facts.coldObserverCwdMatches
+      && f02Facts.trashObserverPresent && f02Facts.restartObserverPresent
+      && f02Facts.trashObserverProfileHomeMatches && f02Facts.trashObserverProfileDirMatches
+      && f02Facts.restartObserverProfileHomeMatches && f02Facts.restartObserverProfileDirMatches
+      && f02Facts.trashObserverCwdMatches && f02Facts.restartObserverCwdMatches
+      && f02Facts.phaseObserverPlatformsMatchRunner
       && f02Facts.observerPlatformsMatchRunner && f02Facts.dshHomeInsideRoot && f02Facts.profileInsideRoot
       && f02Facts.workspaceInsideRoot && f02Facts.documentsInsideRoot && f02Facts.browserDataInsideRoot
       && f02Facts.tempInsideRoot && f02Facts.patchInsideRoot && f02Facts.credentialKeysPassed
       && f02Facts.noProtectedDshHomeOverlap
     recorder.record('F02', f02Pass ? 'PASS' : 'FAIL', {
-      operation: 'record observable isolation facts: child env DSH_HOME/HOME, first and cold observer profile paths/platform, test path containment, browser temp root, passed credential keys and overlap against captured original DSH data directories',
+      operation: 'record observable isolation facts: child env DSH_HOME/HOME, first, cold, D06/D07 and restart-verify observer profile paths/platform, test path containment, browser temp root, passed credential keys and overlap against captured original DSH data directories',
       expected: 'observed values match the isolated environment and do not overlap the captured original real DSH_HOME/default DSH directory; this verifies specific test facts, not every file under the user home',
       actual: JSON.stringify(f02Facts),
       startedAt: new Date().toISOString(),
@@ -1423,6 +2264,28 @@ async function main(): Promise<void> {
         },
       },
       {
+        name: 'trash-browser',
+        run: async () => {
+          if (!trashBrowser) return
+          const closed = await trashBrowser.close()
+          appendText(path.join(config.evidenceDir, 'browser-close-on-failure.log'), JSON.stringify({ step: 'trash-browser', ...closed }) + '\n')
+          if (!closed.browserClosed || closed.errors.length > 0 || closed.tempCleanupErrors.length > 0 || closed.tempDirsRemaining.length > 0) {
+            throw new Error(`trash-phase browser cleanup incomplete: ${JSON.stringify({ browserClosed: closed.browserClosed, errors: closed.errors, tempCleanupErrors: closed.tempCleanupErrors, tempDirsRemaining: closed.tempDirsRemaining })}`)
+          }
+        },
+      },
+      {
+        name: 'restart-browser',
+        run: async () => {
+          if (!restartBrowser) return
+          const closed = await restartBrowser.close()
+          appendText(path.join(config.evidenceDir, 'browser-close-on-failure.log'), JSON.stringify({ step: 'restart-browser', ...closed }) + '\n')
+          if (!closed.browserClosed || closed.errors.length > 0 || closed.tempCleanupErrors.length > 0 || closed.tempDirsRemaining.length > 0) {
+            throw new Error(`restart-verify browser cleanup incomplete: ${JSON.stringify({ browserClosed: closed.browserClosed, errors: closed.errors, tempCleanupErrors: closed.tempCleanupErrors, tempDirsRemaining: closed.tempDirsRemaining })}`)
+          }
+        },
+      },
+      {
         name: 'first-dsh',
         run: async () => {
           if (!dsh) return
@@ -1440,8 +2303,32 @@ async function main(): Promise<void> {
           if (!stopped.exited) throw new Error(`cold DSH process ${stopped.pid} is still registered after cleanup`)
         },
       },
+      {
+        name: 'trash-dsh',
+        run: async () => {
+          if (!trashDsh) return
+          trashHostLog?.observe('failure-pre-stop', `readyAt=${trashDsh.readyAt}\n${trashDsh.logOutput}`)
+          const stopped = await trashDsh.stop()
+          trashHostLog?.observe('failure-post-stop', `readyAt=${trashDsh.readyAt}\nexitCode=${String(stopped.exitCode)} signal=${String(stopped.signal)}\n${JSON.stringify(stopped)}\n${trashDsh.logOutput}`)
+          appendText(path.join(config.evidenceDir, 'cleanup-on-failure.log'), JSON.stringify({ step: 'trash-dsh', ...stopped }) + '\n')
+          if (!stopped.exited) throw new Error(`D06/D07 DSH process ${stopped.pid} is still registered after cleanup`)
+        },
+      },
+      {
+        name: 'restart-dsh',
+        run: async () => {
+          if (!restartDsh) return
+          restartHostLog?.observe('failure-pre-stop', `readyAt=${restartDsh.readyAt}\n${restartDsh.logOutput}`)
+          const stopped = await restartDsh.stop()
+          restartHostLog?.observe('failure-post-stop', `readyAt=${restartDsh.readyAt}\nexitCode=${String(stopped.exitCode)} signal=${String(stopped.signal)}\n${JSON.stringify(stopped)}\n${restartDsh.logOutput}`)
+          appendText(path.join(config.evidenceDir, 'cleanup-on-failure.log'), JSON.stringify({ step: 'restart-dsh', ...stopped }) + '\n')
+          if (!stopped.exited) throw new Error(`restart-verify DSH process ${stopped.pid} is still registered after cleanup`)
+        },
+      },
     ]
     const cleanupResult = await runCleanupSteps(cleanupSteps)
+    persistHostLog('d06-d07', trashHostLog)
+    persistHostLog('restart-verify', restartHostLog)
     if (cleanupResult.failures.length > 0) {
       appendText(path.join(config.evidenceDir, 'cleanup-on-failure.log'), cleanupResult.failures.join('\n') + '\n')
     }
@@ -1458,7 +2345,7 @@ async function main(): Promise<void> {
         if (!fs.existsSync(path.join(config.evidenceDir, 'cleanup.log'))) writeTextFile(path.join(config.evidenceDir, 'cleanup.log'), '(final cleanup did not complete)\n')
         writeCurrentEnvironment()
         if (!recorder.has('F01')) {
-          const ownedPorts = [environmentData.firstPort, environmentData.coldPort]
+          const ownedPorts = [environmentData.firstPort, environmentData.coldPort, environmentData.trashPort, environmentData.restartPort]
             .filter((value): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0)
           let portsClosed = true
           for (const port of ownedPorts) {

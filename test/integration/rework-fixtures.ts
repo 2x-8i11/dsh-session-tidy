@@ -7,6 +7,7 @@ import zlib from 'node:zlib'
 import { DSH_VERSION, EXPECTED_VERSION, PACKAGE_NAME } from './environment.ts'
 import { writeEvidenceManifest, writeJsonFile } from './evidence.ts'
 import { INFRA_CASES, INFRA_SCENARIOS } from './infra-cases.ts'
+import { REQUIRED_PLATFORM_COMMON_CASES } from './summarize.ts'
 import { REQUIRED_CANDIDATE_FILES, computeSha256 } from './validation.ts'
 
 export interface SummaryFixtureOptions {
@@ -144,9 +145,10 @@ export function makeCandidateEntries(): Record<string, string> {
   return entries
 }
 
-function platformCases(platform: 'windows' | 'linux') {
-  const common = ['A04', 'A05', ...Array.from({ length: 8 }, (_, i) => `C0${i + 1}`),
-    ...Array.from({ length: 5 }, (_, i) => `D0${i + 1}`), 'E01', 'E02', 'E03', 'F01', 'F02', 'F03']
+function platformCases(platform: 'windows' | 'linux', includeD06D07 = true) {
+  const common = includeD06D07
+    ? [...REQUIRED_PLATFORM_COMMON_CASES]
+    : REQUIRED_PLATFORM_COMMON_CASES.filter((id) => id !== 'D06' && id !== 'D07')
   return [platform === 'windows' ? 'A02' : 'A03', ...common].map((id) => ({
     id,
     name: `fixture ${id}`,
@@ -447,7 +449,7 @@ export function makeRealShapedWindowsResults(): Record<string, unknown> {
     platform: 'windows',
     generatedAt: '2026-12-29T14:57:38.823Z',
     overallStatus: 'PASS',
-    cases: platformCases('windows').map((item) => item.id === 'A05'
+    cases: platformCases('windows', false).map((item) => item.id === 'A05'
       ? { ...item, actual: 'pid=37320 port=52017 loopback=true isolatedHome=true credentialKeyCount=0' }
       : item),
   }

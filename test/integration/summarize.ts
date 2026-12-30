@@ -26,7 +26,7 @@ export const REQUIRED_PACKAGE_CASES = ['A01', 'B01', 'B02', 'B03', 'B04', 'B05',
 export const REQUIRED_PLATFORM_COMMON_CASES = [
   'A04', 'A05',
   ...Array.from({ length: 8 }, (_, index) => 'C' + String(index + 1).padStart(2, '0')),
-  ...Array.from({ length: 5 }, (_, index) => 'D' + String(index + 1).padStart(2, '0')),
+  ...Array.from({ length: 7 }, (_, index) => 'D' + String(index + 1).padStart(2, '0')),
   'E01', 'E02', 'E03', 'F01', 'F02', 'F03',
 ]
 export const REQUIRED_PLATFORM_EVIDENCE = [
