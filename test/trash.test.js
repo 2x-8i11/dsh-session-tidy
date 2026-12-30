@@ -3130,11 +3130,14 @@ test.describe('D1 listRestorableBatches', () => {
       files: [{ path: 'a.log', size: 3, extra: 'private file metadata' }],
     })
     fs.writeFileSync(path.join(storedBatch(root, 'private').dir, 'operation.json'), 'private log')
-    assert.deepEqual(inventory(['public'], { abnormal: 1, pending: 1 }), {
+    const result = inventory(['public'], { abnormal: 1, pending: 1 })
+    const { revision } = result.batches[0]
+    assert.match(revision, /^[a-f0-9]{64}$/)
+    assert.deepEqual(result, {
       available: true,
       batches: [{
         batchId: 'public', root, sessionId: 'test-session', createdAt: '2000-01-01T00:00:00.000Z',
-        bytes: 3, files: [{ path: 'a.log', size: 3 }],
+        revision, bytes: 3, files: [{ path: 'a.log', size: 3 }],
       }],
       summary: { batches: 1, files: 1, bytes: 3, abnormal: 1, pending: 1 },
     })

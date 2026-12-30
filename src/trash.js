@@ -581,12 +581,7 @@ export function writeRetention({ maxDays, maxBytes }) {
   }))
 }
 
-function inspectBatchContents(batch) {
-  const names = fs.readdirSync(batch.dir)
-  if (names.length !== 2 || !names.includes('manifest.json') || !names.includes('files')) {
-    throw new Error('unexpected batch contents')
-  }
-
+function inspectBatchTree(batch) {
   const tree = []
   const seen = new Set()
   function visit(dir, prefix) {
@@ -598,9 +593,15 @@ function inspectBatchContents(batch) {
         visit(file, prefix + name + '/')
       } else if (batch.files.has(key) && !seen.has(key)) {
         const { stat: fileStat } = readRegularFile(file, undefined, 'r', batch.dir)
-        if (fileStat.size !== batch.files.get(key).size) throw new Error('trash copy size changed: ' + file)
+        const strong = regularFile(file, batch.dir, true)
+        if (fileStat.size !== batch.files.get(key).size || Number(strong.size) !== fileStat.size) {
+          throw new Error('trash copy size changed: ' + file)
+        }
+        if (Number(strong.dev) !== fileStat.dev || Number(strong.ino) !== fileStat.ino) {
+          throw new Error('trash batch changed')
+        }
         seen.add(key)
-        tree.push({ file, stat: fileStat })
+        tree.push({ file, stat: fileStat, identity: fingerprint(strong) })
       } else {
         throw new Error('unregistered batch entry: ' + file)
       }
@@ -612,6 +613,14 @@ function inspectBatchContents(batch) {
   return tree
 }
 
+function inspectBatchContents(batch) {
+  const names = fs.readdirSync(batch.dir)
+  if (names.length !== 2 || !names.includes('manifest.json') || !names.includes('files')) {
+    throw new Error('unexpected batch contents')
+  }
+  return inspectBatchTree(batch)
+}
+
 function verifiedBatchTree(batch) {
   if (!sameBatch(batch, readBatch(batch.dir))) throw new Error('trash batch changed')
   const tree = inspectBatchContents(batch)
@@ -619,6 +628,29 @@ function verifiedBatchTree(batch) {
     throw new Error('trash batch changed')
   }
   return tree
+}
+
+function batchRevision(batch, tree) {
+  const manifestStrong = fs.lstatSync(batch.manifestFile, { bigint: true })
+  if (!manifestStrong.isFile() || manifestStrong.nlink !== 1n
+      || Number(manifestStrong.dev) !== batch.manifestStat.dev
+      || Number(manifestStrong.ino) !== batch.manifestStat.ino
+      || Number(manifestStrong.size) !== batch.manifestStat.size) {
+    throw new Error('trash batch changed')
+  }
+  const digest = crypto.createHash('sha256')
+  digest.update('session-tidy-trash-revision-v1\0')
+  digest.update(batch.raw)
+  digest.update('\0')
+  digest.update(JSON.stringify(fingerprint(manifestStrong)))
+  const files = tree.filter((entry) => entry.file).map((entry) => ({
+    path: path.relative(path.join(batch.dir, 'files'), entry.file).split(path.sep).join('/'),
+    identity: entry.identity,
+  })).sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0)
+  for (const entry of files) {
+    digest.update('\0' + entry.path + '\0' + JSON.stringify(entry.identity))
+  }
+  return digest.digest('hex')
 }
 
 function canSweep(batch) {
@@ -787,6 +819,36 @@ export function pruneEmptyParents(root, relative) {
     } catch {
       return
     }
+    current = path.dirname(current)
+  }
+}
+
+function pruneEmptyParentsStrict(root, relative, expectedDirs) {
+  const rootResolved = path.resolve(root)
+  let current = path.dirname(path.resolve(rootResolved, relative))
+  while (!samePath(current, rootResolved) && withinRoot(current, rootResolved)) {
+    let stat
+    try {
+      stat = directory(current, false, rootResolved)
+    } catch (error) {
+      if (error.code === 'ENOENT') return
+      throw error
+    }
+    const expected = expectedDirs.get(pathKey(current))
+    if (!expected || !sameEntry(expected, stat)) throw new Error('trash batch changed')
+    try {
+      fs.rmdirSync(current)
+    } catch (error) {
+      if (error.code === 'ENOENT') return
+      try {
+        directory(current, false, rootResolved)
+        if (fs.readdirSync(current).length > 0) return
+      } catch {
+        // The original removal error is more informative than a failed recheck.
+      }
+      throw error
+    }
+    syncDirectory(path.dirname(current))
     current = path.dirname(current)
   }
 }
@@ -1035,6 +1097,12 @@ function validIdentity(value, file = false) {
     && value.ino !== '0' && (!file || /^[a-f0-9]{64}$/.test(value.hash))
 }
 
+function validStatIdentity(value) {
+  const keys = ['dev', 'ino', 'birthtimeNs', 'size', 'mtimeNs', 'ctimeNs', 'mode', 'uid', 'gid']
+  return value && keys.every((key) => typeof value[key] === 'string' && /^-?\d{1,24}$/.test(value[key]))
+    && value.ino !== '0'
+}
+
 function readOperation(batch, metadata = readMetadata(operationPath(batch))) {
   const operation = JSON.parse(metadata.raw)
   validateOperation(batch, operation)
@@ -1045,8 +1113,10 @@ function validateOperation(batch, operation) {
   const id = path.basename(batch.dir)
   const { token, kind, base, before, beforeIdentity, items } = operation
   const validated = validateManifest(base, id)
+  const isDelete = kind === 'delete'
   if (operation.version !== 1 || typeof token !== 'string' || !UUID.test(token) || !validated
-      || !validIdentity(operation.batch) || !validIdentity(operation.workspace) || !validIdentity(operation.files)
+      || !validIdentity(operation.batch) || !validIdentity(operation.files)
+      || (isDelete ? operation.workspace !== null : !validIdentity(operation.workspace))
       || !matchesIdentity(dirIdentity(batch.dir), operation.batch)
       || !Array.isArray(items) || items.length === 0) throw new Error('invalid trash operation')
   if (kind === 'purge') {
@@ -1057,6 +1127,12 @@ function validateOperation(batch, operation) {
     if (!validateManifest(original, id) || JSON.stringify(original) !== JSON.stringify(base)) {
       throw new Error('invalid restore manifest snapshot')
     }
+  } else if (kind === 'delete') {
+    if (typeof before !== 'string' || !validIdentity(beforeIdentity, true)) throw new Error('invalid delete record')
+    const original = JSON.parse(before)
+    if (!validateManifest(original, id) || JSON.stringify(original) !== JSON.stringify(base)) {
+      throw new Error('invalid delete manifest snapshot')
+    }
   } else {
     throw new Error('invalid operation kind')
   }
@@ -1066,8 +1142,9 @@ function validateOperation(batch, operation) {
     const key = relativeKey(item.path)
     const targetKey = storedPathKey(item.target)
     const file = validated.files.get(key)
+    const identityValid = isDelete ? validStatIdentity(item.identity) : validIdentity(item.identity, true)
     if (!file || 'copy' in item || item.path !== file.path || targetKey === null || seen.has(key) || targets.has(targetKey)
-        || !validIdentity(item.identity, true) || item.identity.size !== String(file.size)) {
+        || !identityValid || item.identity.size !== String(file.size)) {
       throw new Error('invalid operation item')
     }
     seen.add(key)
@@ -1076,10 +1153,12 @@ function validateOperation(batch, operation) {
       if (item.target !== item.path) {
         throw new Error('invalid purge target')
       }
-    } else {
+    } else if (kind === 'restore') {
       if (item.target !== item.path && !isRestoreName(item.path, item.target)) {
         throw new Error('invalid restore target')
       }
+    } else if (item.target !== item.path) {
+      throw new Error('invalid delete target')
     }
   }
 }
@@ -1102,14 +1181,14 @@ function splitName(base) {
 function startOperation(batch, kind, base, items) {
   const existing = fs.readdirSync(batch.dir)
   if (operationNames(existing).length || copyReceiptNames(existing).length) throw new Error('trash operation already recorded')
-  const original = kind === 'restore' ? fileIdentity(batch.manifestFile) : null
+  const original = kind === 'restore' || kind === 'delete' ? fileIdentity(batch.manifestFile) : null
   if (original && !sameFile(original.stat, batch.manifestStat)) throw new Error('original manifest changed')
   const operation = {
     version: 1, token: crypto.randomUUID(), kind, base, items,
     before: original ? batch.raw : null,
     beforeIdentity: original?.value ?? null,
     batch: dirIdentity(batch.dir),
-    workspace: dirIdentity(base.root),
+    workspace: kind === 'delete' ? null : dirIdentity(base.root),
     files: dirIdentity(path.join(batch.dir, 'files')),
   }
   const file = path.join(batch.dir, OPERATION)
@@ -1478,7 +1557,11 @@ function recoverStartFailure(batch, logger) {
   try {
     if (recorded) operationPath(batch)
     finishPrewrite(batch)
-    if (recorded) reconcileBatch(batch, readOperation(batch))
+    if (recorded) {
+      const record = readOperation(batch)
+      if (record.operation.kind === 'delete') throw new Error(PENDING)
+      reconcileBatch(batch, record)
+    }
     return false
   } catch {
     reportRecovery(1, logger)
@@ -1524,7 +1607,11 @@ function reconcilePending(verifyGuard) {
         if (!batch.stat) throw new Error('unavailable batch')
         if (batch.recorded) operationPath(batch)
         finishPrewrite(batch)
-        if (batch.recorded) reconcileBatch(batch, readOperation(batch))
+        if (batch.recorded) {
+          const record = readOperation(batch)
+          if (record.operation.kind === 'delete') throw new Error(PENDING)
+          reconcileBatch(batch, record)
+        }
         else if (batch.hasCopies) reconcileOrphanCopyReceipts(batch)
         else discardEmptyUnstartedBatch(batch.dir, root)
       } catch {
@@ -1581,6 +1668,7 @@ function pendingConflicts(strict = false) {
       if (!batch.stat) throw new Error('unavailable batch')
       if (!batch.recorded) throw new Error('orphan copy receipt')
       const { operation: op } = readOperation(batch)
+      if (op.kind === 'delete') continue
       const root = canonicalWorkspace(op.base.root, strict)
       for (const { path: original, target } of op.items) {
         blocked.push(path.resolve(root, original), path.resolve(root, target))
@@ -2270,6 +2358,284 @@ export function restoreTrashBatch({ batchId, root, paths, logger }) {
   return result
 }
 
+function deleteBatchConflict(error) {
+  if (error?.status === 400) return error
+  if (!isRestoreConflict(error)) return restoreBatchError(500, 'operation failed')
+  return restoreBatchError(409, diagnostic(error, 'trash batch changed'))
+}
+
+function validateDeleteSelection(batchId, root, paths, revision) {
+  validateRestoreSelection(batchId, root, paths)
+  if (typeof revision !== 'string' || revision === '' || revision.trim() !== revision) {
+    throw restoreBatchError(400, 'trash batch changed')
+  }
+}
+
+function verifyDeleteOperationDirectories(batch, op) {
+  const filesDir = path.join(batch.dir, 'files')
+  if (!matchesIdentity(dirIdentity(batch.dir), op.batch)
+      || !matchesIdentity(dirIdentity(filesDir), op.files)) {
+    throw new Error('operation directory changed')
+  }
+  return filesDir
+}
+
+function preflightDeleteBatch(batch, paths, expectedRevision, verifyGuard) {
+  const tree = inspectBatchContents(batch)
+  if (batchRevision(batch, tree) !== expectedRevision) throw new Error('trash batch changed')
+  const current = readBatch(batch.dir, true)
+  if (!current || !sameBatch(batch, current) || !sameFile(batch.stat, current.stat)
+      || fs.readdirSync(batch.dir).length !== 2) {
+    throw new Error('trash batch changed')
+  }
+  const selected = paths.map((relative) => {
+    const fileKey = relativeKey(relative)
+    const file = batch.files.get(fileKey)
+    if (file?.path !== relative) throw restoreBatchError(400, 'selected path is not in this trash batch')
+    return { fileKey, file }
+  })
+  const entries = new Map(tree.filter((entry) => entry.file).map((entry) => [pathKey(entry.file), entry]))
+  const plan = selected.map(({ fileKey, file }) => {
+    const copy = path.resolve(batch.dir, 'files', file.path)
+    const entry = entries.get(pathKey(copy))
+    if (!entry || !entry.identity || Number(entry.identity.size) !== file.size) {
+      throw new Error('trash batch changed')
+    }
+    const parentStat = directory(path.dirname(copy), false, batch.dir)
+    return {
+      fileKey,
+      item: { path: file.path, target: file.path, identity: entry.identity },
+      copy,
+      parentStat,
+      size: file.size,
+    }
+  })
+  for (const entry of tree) {
+    if (entry.dir) {
+      if (!sameFile(entry.stat, directory(entry.dir, false, batch.dir))) throw new Error('trash batch changed')
+    } else if (!sameFile(entry.stat, regularFile(entry.file, batch.dir))
+        || JSON.stringify(fingerprint(regularFile(entry.file, batch.dir, true))) !== JSON.stringify(entry.identity)) {
+      throw new Error('trash batch changed')
+    }
+  }
+  const latest = readBatch(batch.dir, true)
+  if (!latest || !sameBatch(batch, latest) || !sameFile(batch.stat, latest.stat)
+      || fs.readdirSync(batch.dir).length !== 2) {
+    throw new Error('trash batch changed')
+  }
+  verifyGuard?.(BUSY)
+  const dirStats = new Map(tree.filter((entry) => entry.dir).map((entry) => [pathKey(entry.dir), entry.stat]))
+  return { plan, dirStats }
+}
+
+function hasDeleteRecordLayout(batch) {
+  const names = fs.readdirSync(batch.dir)
+  if (names.length !== 3) return false
+  const expected = ['files', 'manifest.json', 'operation.json'].sort()
+  return JSON.stringify(names.map((name) => pathKey(name)).sort()) === JSON.stringify(expected)
+}
+
+function removeDeleteJournal(batch, state, journal) {
+  const latest = readMetadata(journal, batch.dir)
+  if (!sameFile(state.stat, latest.stat) || latest.raw !== state.raw) throw new Error(PENDING)
+  fs.unlinkSync(journal)
+  try {
+    syncDirectory(batch.dir)
+  } catch (error) {
+    try {
+      publishMetadata(batch, journal, state.raw, null, PREWRITE)
+    } catch {
+      // Preserve the original synchronization failure.
+    }
+    throw error
+  }
+}
+
+function executeDeleteBatch(batch, plan, dirStats, logger, verifyGuard) {
+  const failed = []
+  let state
+  try {
+    verifyGuard?.(BUSY)
+    state = startOperation(batch, 'delete', batch.manifest, plan.map(({ item }) => item))
+  } catch {
+    recoverStartFailure(batch, logger)
+    throw restoreBatchError(500, 'operation failed')
+  }
+  const op = state.operation
+  const filesDir = path.join(batch.dir, 'files')
+  const journal = operationPath(batch)
+  const unlinked = []
+  const settlePending = () => ({
+    batchId: batch.manifest.id,
+    deleted: [],
+    failed: [],
+    pending: plan.map(({ item }) => ({ path: item.path, error: PENDING })),
+    freedBytes: 0,
+  })
+
+  for (let index = 0; index < plan.length; index += 1) {
+    const entry = plan[index]
+    const expected = entry.copy
+    let attempted = false
+    try {
+      verifyGuard?.(BUSY)
+      verifyDeleteOperationDirectories(batch, op)
+      const latestJournal = readMetadata(journal, batch.dir)
+      if (!sameFile(state.stat, latestJournal.stat) || latestJournal.raw !== state.raw) {
+        throw new Error(PENDING)
+      }
+      checkBatch(batch)
+      if (!batch.files.has(relativeKey(entry.item.path)) || !samePath(expected, path.resolve(filesDir, entry.item.path))
+          || !withinRoot(expected, filesDir)) {
+        throw new Error('trash batch changed')
+      }
+      const parent = directory(path.dirname(expected), false, batch.dir)
+      if (!sameEntry(entry.parentStat, parent)) throw new Error('trash batch changed')
+      if (!matchesIdentity(fingerprint(regularFile(expected, batch.dir, true)), entry.item.identity)) {
+        throw new Error('trash batch changed')
+      }
+      attempted = true
+      fs.unlinkSync(expected)
+      unlinked.push(entry.item)
+    } catch (error) {
+      if (attempted) {
+        let unchanged = false
+        try {
+          unchanged = matchesIdentity(fingerprint(regularFile(expected, batch.dir, true)), entry.item.identity)
+        } catch {
+          unchanged = false
+        }
+        if (unchanged) {
+          const reason = ioErrorReason(error)
+          for (const remaining of plan.slice(index)) {
+            failed.push({ path: remaining.item.path, error: reason })
+          }
+          break
+        }
+      }
+      return settlePending()
+    }
+  }
+
+  if (unlinked.length === 0) {
+    try {
+      verifyGuard?.(BUSY)
+      verifyDeleteOperationDirectories(batch, op)
+      checkBatch(batch)
+      removeDeleteJournal(batch, state, journal)
+    } catch {
+      return settlePending()
+    }
+    return { batchId: batch.manifest.id, deleted: [], failed, pending: [], freedBytes: 0 }
+  }
+
+  const unlinkedKeys = new Set(unlinked.map((item) => relativeKey(item.path)))
+  const remainingFiles = batch.manifest.files.filter((file) => !unlinkedKeys.has(relativeKey(file.path)))
+  if (remainingFiles.length > 0) {
+    const nextRaw = JSON.stringify(manifestFor(batch.manifest, remainingFiles), null, 2)
+    try {
+      verifyGuard?.(BUSY)
+      verifyDeleteOperationDirectories(batch, op)
+      checkBatch(batch)
+      let latestJournal = readMetadata(journal, batch.dir)
+      if (!sameFile(state.stat, latestJournal.stat) || latestJournal.raw !== state.raw) throw new Error(PENDING)
+      for (const item of unlinked) pruneEmptyParentsStrict(filesDir, item.path, dirStats)
+      verifyGuard?.(BUSY)
+      verifyDeleteOperationDirectories(batch, op)
+      checkBatch(batch)
+      latestJournal = readMetadata(journal, batch.dir)
+      if (!sameFile(state.stat, latestJournal.stat) || latestJournal.raw !== state.raw) throw new Error(PENDING)
+      publishManifest(batch, nextRaw, { stat: batch.manifestStat, raw: batch.raw }, stagePrefix(op, 'manifest'))
+      const updated = readBatch(batch.dir, true)
+      if (!updated || !sameEntry(batch.stat, updated.stat) || updated.raw !== nextRaw) {
+        throw new Error('trash batch changed')
+      }
+      if (!hasDeleteRecordLayout(batch)) throw new Error('trash batch changed')
+      inspectBatchTree(updated)
+      verifyDeleteOperationDirectories(batch, op)
+      removeDeleteJournal(batch, state, journal)
+    } catch {
+      return settlePending()
+    }
+    const deleted = unlinked.map((item) => ({ path: item.path, size: Number(item.identity.size) }))
+    return {
+      batchId: batch.manifest.id,
+      deleted,
+      failed,
+      pending: [],
+      freedBytes: deleted.reduce((sum, item) => sum + item.size, 0),
+    }
+  }
+
+  try {
+    verifyGuard?.(BUSY)
+    verifyDeleteOperationDirectories(batch, op)
+    checkBatch(batch)
+    let latestJournal = readMetadata(journal, batch.dir)
+    if (!sameFile(state.stat, latestJournal.stat) || latestJournal.raw !== state.raw) throw new Error(PENDING)
+    for (const item of unlinked) pruneEmptyParentsStrict(filesDir, item.path, dirStats)
+    if (!hasDeleteRecordLayout(batch)) throw new Error('trash batch changed')
+    if (fs.readdirSync(filesDir).length !== 0) throw new Error(PENDING)
+    verifyDeleteOperationDirectories(batch, op)
+    checkBatch(batch)
+    if (!sameEntry(batch.stat, directory(batch.dir))) throw new Error(PENDING)
+    fs.unlinkSync(batch.manifestFile)
+    verifyDeleteOperationDirectories(batch, op)
+    if (fs.readdirSync(filesDir).length !== 0) throw new Error(PENDING)
+    fs.rmdirSync(filesDir)
+    const names = fs.readdirSync(batch.dir)
+    if (names.length !== 1 || pathKey(names[0]) !== pathKey(OPERATION)) throw new Error(PENDING)
+    syncDirectory(batch.dir)
+    removeDeleteJournal(batch, state, journal)
+    fs.rmdirSync(batch.dir)
+  } catch {
+    try {
+      if (sameEntry(batch.stat, directory(batch.dir)) && !lstat(journal)) {
+        publishMetadata(batch, journal, state.raw, null, PREWRITE)
+      }
+    } catch {
+      // Never re-register removed copies without a surviving operation record.
+    }
+    return settlePending()
+  }
+  const deleted = unlinked.map((item) => ({ path: item.path, size: Number(item.identity.size) }))
+  return {
+    batchId: batch.manifest.id,
+    deleted,
+    failed,
+    pending: [],
+    freedBytes: deleted.reduce((sum, item) => sum + item.size, 0),
+  }
+}
+
+export function deleteTrashBatch({ batchId, root, paths, revision, logger } = {}) {
+  validateDeleteSelection(batchId, root, paths, revision)
+  const result = withTrashGuard(false, (verifyGuard) => {
+    let batch
+    try {
+      batch = readBatch(path.join(trashRoot(), batchId), true)
+    } catch (error) {
+      throw deleteBatchConflict(error)
+    }
+    if (!batch || batch.manifest.id !== batchId) throw restoreBatchError(409, 'trash batch is no longer available')
+    if (!samePath(batch.manifest.root, root)) {
+      throw restoreBatchError(409, 'trash batch belongs to a different workspace')
+    }
+    let preflight
+    try {
+      preflight = preflightDeleteBatch(batch, paths, revision, verifyGuard)
+    } catch (error) {
+      throw deleteBatchConflict(error)
+    }
+    return executeDeleteBatch(batch, preflight.plan, preflight.dirStats, logger, verifyGuard)
+  }, (blocked, error) => {
+    if (error && !isRestoreConflict(error)) return restoreBatchError(500, 'operation failed')
+    return restoreBatchError(409, blocked && !error ? BUSY : 'trash batch is no longer available')
+  })
+  if (result instanceof Error) throw result
+  return result
+}
+
 export function restoreFromTrash({ root, paths, logger }) {
   const wanted = dedupePaths(paths)
   return withTrashGuard(false, (verifyGuard) => restoreBatches(path.resolve(root), wanted, logger, verifyGuard), (blocked, error) => {
@@ -2402,13 +2768,14 @@ export function listRestorableBatches() {
   if (!scan.available) return { available: false, error: scan.error }
   return {
     available: true,
-    batches: scan.batches.map(({ manifest }) => ({
+    batches: scan.batches.map(({ manifest, revision }) => ({
       batchId: manifest.id,
       createdAt: manifest.createdAt,
       root: manifest.root,
       sessionId: manifest.sessionId,
       bytes: manifest.bytes,
       files: manifest.files.map((file) => ({ path: file.path, size: file.size })),
+      revision,
     })),
     summary: {
       batches: scan.batches.length,
@@ -2439,8 +2806,20 @@ function scanTrashInventory() {
   for (const entry of candidates) {
     if (pendingNames.has(entry.name) || !entry.isDirectory() || !isSafeSessionId(entry.name)) continue
     const batch = readBatch(path.join(root, entry.name))
-    if (!batch || !canSweep(batch)) continue
-    batches.push(batch)
+    if (!batch || batch.files.size === 0) continue
+    let tree
+    try {
+      tree = verifiedBatchTree(batch)
+    } catch {
+      continue
+    }
+    let revision
+    try {
+      revision = batchRevision(batch, tree)
+    } catch {
+      continue
+    }
+    batches.push({ ...batch, revision })
     files += batch.manifest.files.length
     bytes += BigInt(batch.manifest.bytes)
   }
