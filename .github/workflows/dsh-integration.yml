@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  EXPECTED_VERSION: '0.8.2'
+  EXPECTED_VERSION: '0.9.0'
   EXPECTED_DSH_VERSION: '0.4.0-rc.2'
 
 jobs:
@@ -110,7 +110,7 @@ jobs:
           if-no-files-found: warn
 
   package:
-    name: Package 0.8.2 candidate
+    name: Package 0.9.0 candidate
     needs: infrastructure-test
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -90,7 +90,7 @@ function caseNames(platform: 'windows' | 'linux'): Record<string, string> {
     A04: '数据目录、profile、工作区完全隔离',
     A05: '进程、端口及运行时环境完全隔离',
     C01: '从指定候选包成功安装到隔离 DSH profile',
-    C02: 'DSH 识别正确的插件包名及 0.8.2 版本',
+    C02: 'DSH 识别正确的插件包名及 0.9.0 版本',
     C03: 'session-tidy 宿主 bundle 正常注册且无重复项',
     C04: '真实 DSH 执行插件初始化成功且无加载错误',
     C05: 'cleanup_files 工具在真实宿主中注册成功',
