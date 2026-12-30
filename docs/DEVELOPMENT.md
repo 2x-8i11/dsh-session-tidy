@@ -58,7 +58,7 @@
 
 ### 设置页
 
-- 注册在 `settings.section`（id `dsh-session-tidy`，order 36，label「会话清扫」）与 `settings.section.icon`。顶部是唯一的 `h2` 标题「会话清扫」（16px、600、左对齐），下方 6px 是两行说明，再到「分析」分组隔 14px。
+- 全局设置通过 `settings.section`（id `dsh-session-tidy`，order 36，label「会话清扫」）注册页面，通过 `settings.section.icon` 注册图标。插件详情页通过 `plugins.bundle.config`（key `@2x-8i11/dsh-session-tidy`）复用同一 `SettingsPage`。旧版 DSH 未声明该插槽时仍可使用全局设置，宿主同步拒绝注册时也会保留全局入口。顶部是唯一的 `h2` 标题「会话清扫」（16px、600、左对齐），下方 6px 是两行说明，再到「分析」分组隔 14px。
 - 分组「分析」：`打开面板时自动分析` 开关、`深度分析策略（读取会话内容）` 开关及其就近确认区、`分析模型` 两个单选项（`跟随当前会话（默认）` / `固定模型`）。固定模型在模型目录可用且非空时显示 provider/model 下拉，否则退化为手填文本框；目录不可用时显示警告，固定模型仍可手填。
 - 分组「回收站」：`repeat(auto-fit, minmax(min(240px, 100%), 1fr))` 两列自适应网格，每项各有独立启用开关、数字输入和下方提示（停用时说明在输入框下方）；底部依次是就近确认区、回收站统计和「重新读取」「打开回收站文件夹」。存在异常时，提示打开文件夹，按发生时间和回执中的相对路径定位批次，只读核对两份文件的大小与内容，确认前保留文件和记录。数字输入区使用 `flex: 0 0 auto` 自然撑高。
 - 改动即保存：开关/单选/下拉立即写；数字与手填 provider/model 停输 800ms 或失焦后写；合法但无需确认的待保存输入在离开设置页时立即写，敏感值不会未经确认写入。写入串行排队；在途保存时重新打开设置页会先等队列。
@@ -273,7 +273,7 @@
 
 - 项目采用纯 ESM，零运行时 npm 依赖。当前宿主 JavaScript 入口 `src/index.js` 可直接加载。可按需引入宿主 TypeScript 类型检查以及编译或打包，确保发布产物可在受支持的 Windows、Linux 环境中由相应版本的 DSH 和 Node.js 加载。客户端使用 `esbuild` 打包，独立严格类型检查见 §14。`package.json` 的 `engines.dsh` 为 `>=0.4.0-rc.1 <0.5.0`。Node.js 支持范围依据官方 `@deepseek-ai/dsh` 包的 `engines.node`，为 `^24.22.3 || >=26.13.1`，即 24.x 从 24.22.3 起，或 26.13.1 及以上。
 - 定时工作流 `.github/workflows/check-dsh-node-engine.yml`（每周一 UTC 02:17 定时运行，并支持手动触发）调用零依赖脚本 `scripts/check-dsh-node-engine.mjs` 查询 npm Registry 中 `@deepseek-ai/dsh` 落在 `engines.dsh` 兼容范围内的最新官方版本（排除 `0.5.x` 等范围外预览版）。退出码：`0` 表示一致，`2` 表示检测到变化（写入 Job Summary 并输出警告注释，通过 Actions 失败通知提醒），`1` 表示检测执行失败（网络/HTTP/JSON 异常、配置缺失或无兼容版本）。该任务仅做只读检测与提醒，绝不自动修改文件或升级依赖；收到变化提醒后需人工评估，并同步核对 `package.json`、`package-lock.json`、`docs/DEVELOPMENT.md` 与 `.github/workflows/ci.yml`。
-- 发布工作流 `.github/workflows/publish.yml` 在 GitHub Release `published` 时触发，绑定受限的 GitHub Environment `npm-publish`（仅允许 `v*` 标签部署），通过 npm OIDC Trusted Publishing（`id-token: write`，不使用 `NPM_TOKEN` Secret，`setup-node` 不配置 `registry-url`）执行**分阶段发布（Staged Publishing）**。执行前校验 Release tag 与 `v<package.json.version>` 一致（当前 `package.json.version` 为 `0.9.0`，对应 tag `v0.9.0`），并依次运行 `npm ci`、`npm run typecheck`、`npm run check`、`npm run build:check`、`npm test` 和工作区洁净检查，随后仅执行 `npm stage publish --provenance --access public`（默认 `latest`，预发布 Release 或版本号含 `-` 时附加 `--tag next`）；工作流不得调用 `npm stage approve`，也不得在失败后回退到 `npm publish`。npmjs.com 的 Trusted Publisher 须绑定仓库 `2x-8i11/dsh-session-tidy`、工作流 `publish.yml` 和环境 `npm-publish`，并开启 `Allow staged publishing`、关闭 `Allow direct publishing`。发布状态区分如下：
+- 发布工作流 `.github/workflows/publish.yml` 在 GitHub Release `published` 时触发，绑定受限的 GitHub Environment `npm-publish`（仅允许 `v*` 标签部署），通过 npm OIDC Trusted Publishing（`id-token: write`，不使用 `NPM_TOKEN` Secret，`setup-node` 不配置 `registry-url`）执行**分阶段发布（Staged Publishing）**。执行前校验 Release tag 与 `v<package.json.version>` 一致（当前 `package.json.version` 为 `0.9.1`，对应 tag `v0.9.1`），并依次运行 `npm ci`、`npm run typecheck`、`npm run check`、`npm run build:check`、`npm test` 和工作区洁净检查，随后仅执行 `npm stage publish --provenance --access public`（默认 `latest`，预发布 Release 或版本号含 `-` 时附加 `--tag next`）；工作流不得调用 `npm stage approve`，也不得在失败后回退到 `npm publish`。npmjs.com 的 Trusted Publisher 须绑定仓库 `2x-8i11/dsh-session-tidy`、工作流 `publish.yml` 和环境 `npm-publish`，并开启 `Allow staged publishing`、关闭 `Allow direct publishing`。发布状态区分如下：
   - **已提交待审批**：工作流成功仅表示包已进入 npm 暂存队列，尚未公开；维护者须在 npmjs.com 或通过 `npm stage list` / `npm stage view` / `npm stage approve` 完成 2FA 审批。
   - **已正式发布**：维护者完成 2FA 批准后才会公开可安装。
   - **已拒绝**：通过 `npm stage reject <stage-id>` 移除待审批版本。
@@ -339,7 +339,7 @@ npm test
 | [check-dsh-node-engine.test.js](../test/check-dsh-node-engine.test.js) | DSH 与 Node.js 兼容范围检查脚本 |
 | [typecheck.test.ts](../test/typecheck.test.ts) | 独立类型检查工程回归 TS01–TS22：本地编译器与锁定依赖一致、独立配置与命令、严格诊断（TS2322/TS2741/TS7006/TS18047/TS2345/TS2307）、TS 引用 JS 边界、无额外输出、bundle 哈希不变、CI/发布门禁与 npm test 接入 |
 
-涉及工作区和回收站的测试使用临时数据。当前验收基线（0.9.0）：Windows 下 `npm test` 共 600 项，598 通过、0 失败、2 跳过（保留两项 POSIX 专属路径跳过）。测试数量变化时应重新核对本基线。
+涉及工作区和回收站的测试使用临时数据。当前验收基线（0.9.1）为 Windows 下 `npm test` 共 607 项，605 通过、0 失败、2 跳过。Windows 固定跳过两项 POSIX 路径测试（文件名含冒号、文件名含反斜杠）。无法创建测试链接的环境另有一项 `ledger.test.js` 条件跳过，本次链接测试通过。测试数量变化时应重新核对本基线。
 
 ## 10. 排错
 
@@ -576,7 +576,7 @@ npm test
 
 ### 15.2 工具依赖与配置
 
-- [test/integration/package.json](../test/integration/package.json) 与独立 [package-lock.json](../test/integration/package-lock.json) 精确锁定：`@deepseek-ai/dsh@0.4.0-rc.2`（同一精确版本用于两平台；插件最低兼容宿主仍为 `0.4.0-rc.1`）、`playwright@1.66.1`、`pnpm@11.29.1`（DSH `plugin` 命令转发所需，不全局安装）、`typescript@6.0.3`、`yaml@2.9.1`、`@types/node@24.19.5`。运行时仍为零 npm 依赖。当前安装的 `@deepseek-ai/dsh@0.4.0-rc.2` 与锁文件中的同版本包均声明 `engines.node` 为 `^24.22.3 || >=26.13.1`，与根 `package.json` 及独立 `test/integration/package.json` 的 Node 范围一致；主包、集成包和两份锁文件本轮仅将自身版本更新为 `0.9.0`，不改变依赖、`fflate` 或宿主兼容范围。
+- [test/integration/package.json](../test/integration/package.json) 与独立 [package-lock.json](../test/integration/package-lock.json) 精确锁定：`@deepseek-ai/dsh@0.4.0-rc.2`（同一精确版本用于两平台；插件最低兼容宿主仍为 `0.4.0-rc.1`）、`playwright@1.66.1`、`pnpm@11.29.1`（DSH `plugin` 命令转发所需，不全局安装）、`typescript@6.0.3`、`yaml@2.9.1`、`@types/node@24.19.5`。运行时仍为零 npm 依赖。当前安装的 `@deepseek-ai/dsh@0.4.0-rc.2` 与锁文件中的同版本包均声明 `engines.node` 为 `^24.22.3 || >=26.13.1`，与根 `package.json` 及独立 `test/integration/package.json` 的 Node 范围一致；主包、集成包及两份锁文件的自身版本为 `0.9.1`。
 - [test/integration/tsconfig.json](../test/integration/tsconfig.json) 独立设置 `strict: true`、`noEmit: true`、`types: ["node"]`、`lib: ["ES2023", "DOM"]`（Playwright 类型需要 DOM）、`skipLibCheck: false`、`incremental: false`，只检查 `test/integration/*.ts`，不生成 JS、声明或 `tsbuildinfo`。现有浏览器端 `tsconfig.typecheck.json` 不纳入这些 Node.js 测试脚本。
 - 本地独立工具命令：
 
@@ -594,7 +594,7 @@ npm run validate:workflow
 
 ### 15.3 候选包与真实 DSH 隔离机制
 
-- `prepare-package.ts` 必须从包含 `.git` 的干净独立源码目录运行：校验 `HEAD` 完全等于 `--expected-sha`、版本 `0.9.0`、`git status` 前后干净，依次执行 `npm ci`、`npm run typecheck`、`npm run build:check`、`npm run check`，实际执行一次 `npm pack --json`（不得用 `--dry-run` 代替），把 `.tgz` 输出到源码外并计算 SHA-256。候选包会被解压检查必要文件、导出、宿主运行时依赖、locale、图标及禁止进入发布包的开发/凭据文件。包 Job 通过 Job Output 向下游传递可信的 SHA-256 与源码 SHA；下游必须重新计算 `.tgz` 哈希并严格比较。
+- `prepare-package.ts` 必须从包含 `.git` 的干净独立源码目录运行：校验 `HEAD` 完全等于 `--expected-sha`、版本 `0.9.1`、`git status` 前后干净，依次执行 `npm ci`、`npm run typecheck`、`npm run build:check`、`npm run check`，实际执行一次 `npm pack --json`（不得用 `--dry-run` 代替），把 `.tgz` 输出到源码外并计算 SHA-256。候选包会被解压检查必要文件、导出、宿主运行时依赖、locale、图标及禁止进入发布包的开发/凭据文件。包 Job 通过 Job Output 向下游传递可信的 SHA-256 与源码 SHA；下游必须重新计算 `.tgz` 哈希并严格比较。
 - `run-integration.ts` 只在 OS 临时目录下创建本次运行根，所有 `DSH_HOME`、profile、`HOME`/`USERPROFILE`、`APPDATA`/`LOCALAPPDATA`、工作区、文档目录、临时目录、浏览器数据与进程配置都在该根下；用官方 `workspace-controller.documentsDirectory` 配置 `--patch` 覆盖默认文档目录，避免读写真实用户目录。隔离检查同时保护当前显式 `DSH_HOME`、默认 `~/.dsh` 与捕获的原始 HOME，拒绝相同、包含、被包含或经链接解析重叠的目录；对合成会话、缓存、patch、浏览器临时目录等实际写入/清理路径在操作前复核，拒绝路径穿越与符号链接/目录联接。DSH 与 Chromium 只继承最小环境变量白名单，不传入 GitHub/npm/模型令牌或完整环境变量。PID 登记在本次实例的注册表中，只有确认进程退出后才释放登记；按注册 PID 及进程树清理，单个清理步骤失败不阻止后续独立清理，禁止按进程名全局结束。
 - 首次实例关闭必须同时确认宿主退出、原监听端口释放、Chromium 退出、临时 profile 清理且首个 PID 注册表为空，才能修改合成会话 fixture 或启动冷启动实例；任一条件失败即阻断冷启动并保留失败证据。C07 在 10 秒稳定窗口后除 `retention?policyOnly=1` 外，还同源请求完整 `GET /retention`，校验 policy/defaults/trash/file/sweep 协议，拒绝 failed、incomplete、policy-unavailable、busy、缺失、类型错误及 trash 不可用。`sweep: null` 仅表示未记录异常，不宣称清退函数必然执行成功。`startup.log` 与 `restart.log` 保留 initial、stability/post-verify、pre-stop、post-stop 各阶段带时间戳/PID/端口/清理信息的完整脱敏宿主输出；延迟阶段的插件初始化、清退和真实宿主错误会阻断通过，无关宿主警告不被误判为插件失败。
 - 集成工具链目标为 DSH `0.4.0-rc.2`，通过 `dsh plugin --profile web add <候选.tgz>` 安装并自动启用候选 bundle，另安装仅用于读取真实宿主状态的测试观察插件（不模拟插件、不伪造响应）。Web 用 `--no-open --host 127.0.0.1 --port 0` 启动，一次性 token 只存在于内存并用于浏览器正常换取 Cookie；所有日志、URL 与诊断在写入证据前脱敏。HTTP 验证在已认证 Chromium 同源上下文中发起，检查状态码、JSON 类型、协议形状、无重定向登录页；未认证请求必须被 401/403 拒绝。

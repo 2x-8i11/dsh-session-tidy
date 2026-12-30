@@ -39,7 +39,7 @@ function parseOptions(argv: string[]): Options {
   }
   const source = args.get('source')
   const out = args.get('out')
-  if (!source || !out) throw new Error('usage: prepare-package.ts --source <dir> --out <dir> --expected-sha <sha> --expected-version 0.9.0 [--run-id id --run-attempt n --workflow-sha sha]')
+  if (!source || !out) throw new Error('usage: prepare-package.ts --source <dir> --out <dir> --expected-sha <sha> --expected-version 0.9.1 [--run-id id --run-attempt n --workflow-sha sha]')
   return {
     source: path.resolve(source),
     out: path.resolve(out),

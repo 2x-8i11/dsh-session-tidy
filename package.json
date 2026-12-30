@@ -1,6 +1,6 @@
 {
   "name": "@2x-8i11/dsh-session-tidy",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Reviews the files a session produced, classifies keep / unsure / purge with reasons, and moves only the confirmed selection into a recoverable trash. Analysis runs in the Host and never enters any conversation. | 盘点会话产生的文件，逐条给出保留/待定/清理建议，确认后只移进可恢复的回收站；分析由宿主直调模型，不进入任何会话上下文。",
   "type": "module",
   "license": "MIT",

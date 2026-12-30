@@ -43,7 +43,7 @@ import {
 
 const repoRoot = path.resolve(import.meta.dirname, '..', '..')
 const packageName = '@2x-8i11/dsh-session-tidy'
-const expectedVersion = '0.9.0'
+const expectedVersion = '0.9.1'
 const rc2Target = '0.4.0-rc.2'
 const previousDshVersion = '0.4.0-rc.1'
 const candidateSha = 'a'.repeat(64)
