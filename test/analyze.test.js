@@ -1761,3 +1761,125 @@ test('4A: collectCandidates resolves cold no-baseline sessions from projection c
   }
   await assert.rejects(() => collectCandidates(ctx3, { sessionId: 'cold-blank-3' }), /no known working directory/)
 })
+
+test('issue #5: classifyByRule reports temp/log/backup reason and keeps explicit keep precedence', () => {
+  const structural = { source: 'structural', keep: [], purge: [] }
+  for (const relative of ['foo.tmp', 'foo.TMP', 'foo.temp', 'foo.TeMp', 'notes.log', 'file.bak', 'crash.dmp']) {
+    const result = classifyByRule(relative, 10, structural)
+    assert.equal(result.verdict, 'purge', relative + ' should be purge')
+    assert.equal(result.reason, '临时、日志或备份类文件', relative + ' should carry updated reason')
+  }
+  const explicit = { source: 'cleanup.json', keep: ['foo.tmp'], purge: [] }
+  assert.equal(classifyByRule('foo.tmp', 10, explicit).verdict, 'keep')
+})
+
+test('issue #5: scan -> diff -> analysis classifies .tmp/.temp as purge by rule without calling LLM', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-analyze-issue5-'))
+  const write = (relative, content) => {
+    const target = path.join(root, relative)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, content)
+    return target
+  }
+
+  write('unchanged.tmp', 'stay')
+  write('existing.temp', 'v1')
+  const sessionId = 'session-issue5-e2e'
+  const session = { id: sessionId, header: { cwd: root, createdAt: Date.now() - 60_000 } }
+  await seedBaseline(sessionId, root)
+
+  write('existing.temp', 'v2-modified')
+  write('a.tmp', 'new-a')
+  write('SubDir/Draft.TMP', 'new-draft')
+  write('Mixed/Note.TeMp', 'new-note')
+  write('d1/a.swp', 'swap')
+  write('d2/b.SWP', 'swap')
+  write('d3/c.swo', 'swap')
+  write('d4/d.SwO', 'swap')
+  write('~$document.docx', 'lock')
+  write('sub1/node_modules/ignored.tmp', 'dep')
+  write('sub2/NODE_MODULES/ignored.temp', 'dep')
+  write('d1/Thumbs.db', 'thumbs')
+  write('d2/THUMBS.DB', 'thumbs')
+
+  let prepareCalls = 0
+  const analyzer = createAnalyzer(fakeCtx({
+    sessions: [session],
+    answer: '{"items":[],"note":"should-not-call"}',
+    onPrepare: () => { prepareCalls += 1 },
+  }))
+  const { analysisId } = analyzer.start({ sessionId })
+  const job = await settleJob(analyzer, analysisId)
+  const result = job.result
+
+  assert.deepEqual(
+    result.entries.map((entry) => entry.path),
+    ['a.tmp', 'existing.temp', 'Mixed/Note.TeMp', 'SubDir/Draft.TMP'],
+  )
+  for (const entry of result.entries) {
+    assert.equal(entry.verdict, 'purge')
+    assert.equal(entry.by, 'rule')
+    assert.equal(entry.reason, '临时、日志或备份类文件')
+    assert.equal(entry.approx, false)
+  }
+  assert.equal(prepareCalls, 0, 'rule-classified temp files must not invoke LLM')
+  assert.equal(result.degraded, null)
+  assert.deepEqual(result.counts, { purge: 4, keep: 0, unsure: 0 })
+  assert.match(result.note, /4 条建议清理/)
+})
+
+test('issue #5: workspace keep rules and no-baseline window respect .tmp/.temp boundaries', async () => {
+  const keepRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-analyze-issue5-keep-'))
+  fs.mkdirSync(path.join(keepRoot, '.dsh'), { recursive: true })
+  fs.writeFileSync(path.join(keepRoot, '.dsh', 'cleanup.json'), JSON.stringify({ keep: ['keep-me.tmp', 'keep-dir/*.temp'] }))
+  const keepSessionId = 'session-issue5-keep'
+  const keepSession = { id: keepSessionId, header: { cwd: keepRoot, createdAt: Date.now() - 60_000 } }
+  await seedBaseline(keepSessionId, keepRoot)
+
+  fs.writeFileSync(path.join(keepRoot, 'keep-me.tmp'), 'kept')
+  fs.mkdirSync(path.join(keepRoot, 'keep-dir'), { recursive: true })
+  fs.writeFileSync(path.join(keepRoot, 'keep-dir', 'saved.temp'), 'kept')
+  fs.writeFileSync(path.join(keepRoot, 'drop.TMP'), 'drop')
+
+  let keepPrepareCalls = 0
+  const keepAnalyzer = createAnalyzer(fakeCtx({
+    sessions: [keepSession],
+    answer: '{"items":[],"note":"should-not-call"}',
+    onPrepare: () => { keepPrepareCalls += 1 },
+  }))
+  const { analysisId: keepAnalysisId } = keepAnalyzer.start({ sessionId: keepSessionId })
+  const keepJob = await settleJob(keepAnalyzer, keepAnalysisId)
+  const byPath = new Map(keepJob.result.entries.map((entry) => [entry.path, entry]))
+  assert.equal(byPath.get('keep-me.tmp').verdict, 'keep')
+  assert.equal(byPath.get('keep-dir/saved.temp').verdict, 'keep')
+  assert.equal(byPath.get('drop.TMP').verdict, 'purge')
+  assert.equal(byPath.get('drop.TMP').reason, '临时、日志或备份类文件')
+  assert.equal(keepPrepareCalls, 0)
+
+  const windowRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'session-tidy-analyze-issue5-window-'))
+  const startedAt = Date.now() - 60_000
+  const oldTmp = path.join(windowRoot, 'old.tmp')
+  const recentTmp = path.join(windowRoot, 'recent.TMP')
+  fs.writeFileSync(oldTmp, 'old')
+  fs.writeFileSync(recentTmp, 'recent')
+  const oldTime = new Date(Date.now() - 10 * 60_000)
+  fs.utimesSync(oldTmp, oldTime, oldTime)
+
+  const windowSessionId = 'session-issue5-window'
+  const windowSession = { id: windowSessionId, header: { cwd: windowRoot, createdAt: startedAt } }
+  let windowPrepareCalls = 0
+  const windowAnalyzer = createAnalyzer(fakeCtx({
+    sessions: [windowSession],
+    answer: '{"items":[],"note":"should-not-call"}',
+    onPrepare: () => { windowPrepareCalls += 1 },
+  }))
+  const { analysisId: windowAnalysisId } = windowAnalyzer.start({ sessionId: windowSessionId })
+  const windowJob = await settleJob(windowAnalyzer, windowAnalysisId)
+  assert.deepEqual(windowJob.result.entries.map((entry) => entry.path), ['recent.TMP'])
+  const [recentEntry] = windowJob.result.entries
+  assert.equal(recentEntry.approx, true)
+  assert.equal(recentEntry.verdict, 'purge')
+  assert.equal(recentEntry.by, 'rule')
+  assert.equal(recentEntry.reason, '临时、日志或备份类文件')
+  assert.equal(windowPrepareCalls, 0)
+})

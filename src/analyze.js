@@ -119,7 +119,7 @@ export function classifyByRule(relative, size, rules) {
   const segments = posix.toLowerCase().split('/')
   const scratch = segments.slice(0, -1).find((segment) => SCRATCH_SEGMENTS.has(segment))
   if (scratch) return { verdict: 'purge', reason: '落在临时/产物目录 ' + scratch + '/' }
-  if (/\.(log|bak|tmp|temp|swp|dmp)$/i.test(posix)) return { verdict: 'purge', reason: '日志或备份类文件' }
+  if (/\.(log|bak|tmp|temp|swp|dmp)$/i.test(posix)) return { verdict: 'purge', reason: '临时、日志或备份类文件' }
   if (isRootDocument(posix)) {
     return { verdict: 'keep', reason: '根目录长期文档或工程清单' }
   }

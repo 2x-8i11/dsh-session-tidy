@@ -16,15 +16,17 @@ export const IGNORED_DIRS = new Set([
   '.idea', '.vscode', '$RECYCLE.BIN', 'System Volume Information',
 ])
 
-const IGNORED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini'])
-const IGNORED_FILE_SUFFIXES = ['.tmp', '.temp', '.swp', '.swo']
+const IGNORED_DIRS_LOWER = new Set([...IGNORED_DIRS].map((name) => name.toLowerCase()))
+const IGNORED_FILE_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini'])
+const IGNORED_FILE_SUFFIXES = ['.swp', '.swo']
 const IGNORED_FILE_PREFIXES = ['~$']
 
 export function ignoredEntry(name, isDirectory) {
-  if (isDirectory) return IGNORED_DIRS.has(name)
-  if (IGNORED_FILE_NAMES.has(name)) return true
-  for (const prefix of IGNORED_FILE_PREFIXES) if (name.startsWith(prefix)) return true
-  for (const suffix of IGNORED_FILE_SUFFIXES) if (name.endsWith(suffix)) return true
+  const lower = String(name ?? '').toLowerCase()
+  if (isDirectory) return IGNORED_DIRS_LOWER.has(lower)
+  if (IGNORED_FILE_NAMES.has(lower)) return true
+  for (const prefix of IGNORED_FILE_PREFIXES) if (lower.startsWith(prefix)) return true
+  for (const suffix of IGNORED_FILE_SUFFIXES) if (lower.endsWith(suffix)) return true
   return false
 }
 

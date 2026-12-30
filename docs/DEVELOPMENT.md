@@ -72,7 +72,7 @@
 
 - 宿主在 `session/event` 收到 `turn/start` 时，对每个会话在本进程内只尝试一次（`captured` Set）。基线路径已有条目就跳过扫描，包括损坏的 JSON、JSON `null` 和悬空链接。路径尚无条目时，在当前轮工具写入前调用 `captureBaseline(root)`，先在同目录独占写入并同步唯一临时文件，再用硬链接原子发布 `DSH_HOME/session-tidy/baselines/<sessionId>.json`。并发创建以先发布者为准，临时写入失败仍可重试。文件内容含 `capturedAt`、`root`、`fileCount`、`truncated`、`files`（键为工作区相对路径，值为 `[size, Math.round(mtimeMs)]`）与 `sessionId`。
 - 遍历默认 `maxEntries: 200000`、`budgetMs: 20000`；`rawConfig` 可覆盖这两个值。达到任一上限即 `truncated: true`。遍历不跟随符号链接；跳过真实路径离开根目录的目录联接（Windows junction）；每 512 个文件 `setImmediate` 让出事件循环。
-- 跳过的目录：`node_modules`、`bower_components`、`.git`、`.hg`、`.svn`、`.pnpm`、`.yarn`、`.venv`、`venv`、`__pycache__`、`.mypy_cache`、`.pytest_cache`、`.ruff_cache`、`.next`、`.nuxt`、`.svelte-kit`、`.turbo`、`.parcel-cache`、`.cache`、`.gradle`、`.idea`、`.vscode`、`$RECYCLE.BIN`、`System Volume Information`。跳过的文件：`.DS_Store`、`Thumbs.db`、`desktop.ini`，后缀 `.tmp`、`.temp`、`.swp`、`.swo`，前缀 `~$`。
+- 跳过的目录：`node_modules`、`bower_components`、`.git`、`.hg`、`.svn`、`.pnpm`、`.yarn`、`.venv`、`venv`、`__pycache__`、`.mypy_cache`、`.pytest_cache`、`.ruff_cache`、`.next`、`.nuxt`、`.svelte-kit`、`.turbo`、`.parcel-cache`、`.cache`、`.gradle`、`.idea`、`.vscode`、`$RECYCLE.BIN`、`System Volume Information`。跳过的文件：`.DS_Store`、`Thumbs.db`、`desktop.ini`，后缀 `.swp`、`.swo`，前缀 `~$`。内置忽略规则（目录名、完整文件名、前缀、后缀）在 Windows 和 Linux 下均按不区分大小写匹配，不改变真实文件路径大小写、路径身份比较或工作区自定义 glob 语义；导出常量 `IGNORED_DIRS` 保留原值。`.tmp` 与 `.temp` 正常进入基线、差异扫描与规则分类流程。
 
 ### 3.2 面板候选与时间近似
 
@@ -166,7 +166,7 @@
   1. `rules.keep` 任一 glob 命中 → `keep`；
   2. `rules.purge` 任一 glob 命中 → `purge`；
   3. 路径的**父目录段**（不含文件名）命中 `SCRATCH_SEGMENTS`：`_tmp`、`tmp`、`temp`、`.tmp`、`cache`、`.cache`、`build`、`dist`、`out`、`target`、`__pycache__`、`node_modules` → `purge`；
-  4. 文件名/路径以 `.log`、`.bak`、`.tmp`、`.temp`、`.swp`、`.dmp` 结尾 → `purge`；
+  4. 文件名/路径以 `.log`、`.bak`、`.tmp`、`.temp`、`.swp`、`.dmp` 结尾 → `purge`（理由：`临时、日志或备份类文件`）；
   5. 路径是**根目录**文件（不含 `/`），且文件名精确匹配显式长期文档名单：`README` / `LICENSE` / `CHANGELOG` / `DECISIONS`（可带空扩展名或允许的 `.md` / `.txt` / `.rst`）、`AGENT.md`、`AGENTS.md`、`package.json` → `keep`。不区分大小写，但子目录（如 `docs/README.md`、`sub/LICENSE`）、无边界子串或名称变体（如 `myreadme.txt`、`readme-notes.md`、`license-server.js`、`package.json.bak`、`CHANGELOG-old.txt`、`agents.mdx`）不会命中本条；
   6. 否则 `unsure`。
 - 面板结果里的规则来源：`rules.source === 'cleanup.json'` 时显示 `.dsh/cleanup.json`，否则显示「结构信号」。后者实际也只是上面第 3–5 步的固定名称启发式，不是 git 结构信号。

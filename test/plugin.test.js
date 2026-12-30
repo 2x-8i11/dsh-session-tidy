@@ -2108,3 +2108,52 @@ test.describe('D3 trash HTTP routes', async () => {
     assert.equal(fs.readFileSync(targetB, 'utf8'), 'bbb')
   })
 })
+
+test('issue #5: cleanup_files lists .tmp/.temp with original case, ignores editor/system files, and purges listed temp file', async () => {
+  const { ctx, tools } = fakeContext()
+  apply(ctx, {})
+  const [tool] = tools
+  const root = workspace()
+  const sessionId = 'session-plugin-issue5'
+  const exec = { session: { id: sessionId, header: { cwd: root } } }
+  const write = (relative, content) => {
+    const target = path.join(root, relative)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, content)
+  }
+
+  write('unchanged.tmp', 'stay')
+  const { captureBaseline } = await import('../src/ledger.js')
+  const baseline = await captureBaseline(root)
+  const { baselinesDir } = await import('../src/trash.js')
+  fs.mkdirSync(baselinesDir(), { recursive: true })
+  fs.writeFileSync(path.join(baselinesDir(), sessionId + '.json'), JSON.stringify(baseline))
+
+  write('a.tmp', 'tmp-a')
+  write('SubDir/Draft.TMP', 'draft-tmp')
+  write('c.temp', 'temp-c')
+  write('Mixed/Note.TeMp', 'note-temp')
+  write('d1/a.swp', 'swap')
+  write('d2/b.SWP', 'swap')
+  write('d3/c.swo', 'swap')
+  write('d4/d.SwO', 'swap')
+  write('~$document.docx', 'lock')
+  write('sub/NODE_MODULES/hidden.tmp', 'dep-tmp')
+  write('d1/THUMBS.DB', 'thumbs')
+
+  const listed = await tool.execute({ mode: 'list' }, exec)
+  assert.match(listed, /\+ a\.tmp /)
+  assert.match(listed, /\+ SubDir\/Draft\.TMP /)
+  assert.match(listed, /\+ c\.temp /)
+  assert.match(listed, /\+ Mixed\/Note\.TeMp /)
+  assert.doesNotMatch(listed, /unchanged\.tmp/)
+  assert.doesNotMatch(listed, /\.swp/i)
+  assert.doesNotMatch(listed, /\.swo/i)
+  assert.doesNotMatch(listed, /~\$document\.docx/)
+  assert.doesNotMatch(listed, /NODE_MODULES/i)
+  assert.doesNotMatch(listed, /THUMBS\.DB/i)
+
+  const purged = await tool.execute({ mode: 'purge', paths: ['SubDir/Draft.TMP'] }, exec)
+  assert.match(purged, /moved into trash: 1/)
+  assert.equal(fs.existsSync(path.join(root, 'SubDir', 'Draft.TMP')), false)
+})

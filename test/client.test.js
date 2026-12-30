@@ -743,6 +743,20 @@ test('verdict groups use host semantic tints, and only the purge group is tinted
   assert.deepEqual(summary, { purge: 2, unsure: 1, keep: 1, purgeBytes: 300 })
 })
 
+test('issue #5: temp files with updated rule reason render under 建议清理 with exact casing', () => {
+  const { entryGroups } = factory.__test
+  const entries = [
+    { path: 'SubDir/Draft.TMP', size: 12, verdict: 'purge', approx: false, reason: '临时、日志或备份类文件', by: 'rule' },
+  ]
+  const groups = entryGroups(entries, new Set(), () => {})
+  assert.equal(groups.length, 3)
+  assert.equal(groups[0].props['data-cleanup-group'], 'purge')
+  const text = textOf(groups[0])
+  assert.match(text, /建议清理 · 1 项/)
+  assert.match(text, /SubDir\/Draft\.TMP/)
+  assert.match(text, /临时、日志或备份类文件/)
+})
+
 test('a selected row uses the host ghost-active recipe, not an invented blue', () => {
   const { entryRows } = factory.__test
   const entry = { path: 'a.log', size: 10, verdict: 'purge', approx: false, reason: 'r', by: 'rule' }
