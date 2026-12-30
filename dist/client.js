@@ -388,6 +388,43 @@ var __dshSessionTidyBundle__ = (() => {
     for (const relative of requested) if (!seen.has(relative)) return false;
     return true;
   }
+  function validDeleteReceipt(receipt, batchId, requestedPaths, expectedSizes) {
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
+    if (receipt.batchId !== batchId) return false;
+    if (!Array.isArray(receipt.deleted) || !Array.isArray(receipt.failed) || !Array.isArray(receipt.pending)) return false;
+    const requested = new Set(Array.isArray(requestedPaths) ? requestedPaths : []);
+    if (requested.size === 0) return false;
+    const sizes = expectedSizes instanceof Map ? expectedSizes : null;
+    if (!sizes || sizes.size !== requested.size) return false;
+    const seen = /* @__PURE__ */ new Set();
+    const claim = (item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+      if (typeof item.path !== "string" || displayRelativePath(item.path) === null) return false;
+      if (!requested.has(item.path) || seen.has(item.path)) return false;
+      seen.add(item.path);
+      return true;
+    };
+    let freed = 0;
+    for (const item of receipt.deleted) {
+      if (!claim(item)) return false;
+      if (!Number.isSafeInteger(item.size) || item.size < 0) return false;
+      if (sizes.get(item.path) !== item.size) return false;
+      freed += item.size;
+      if (!Number.isSafeInteger(freed)) return false;
+    }
+    for (const item of receipt.failed) {
+      if (!claim(item)) return false;
+      if (typeof item.error !== "string" || item.error.trim() === "") return false;
+    }
+    for (const item of receipt.pending) {
+      if (!claim(item)) return false;
+      if (typeof item.error !== "string" || item.error.trim() === "") return false;
+    }
+    if (seen.size !== requested.size) return false;
+    for (const relative of requested) if (!seen.has(relative)) return false;
+    if (!Number.isSafeInteger(receipt.freedBytes) || receipt.freedBytes < 0) return false;
+    return receipt.freedBytes === freed;
+  }
   var progressLabel = (progress, modelStartedAt, modelStage) => {
     const elapsed = (from) => {
       if (!from) return "";
@@ -638,6 +675,9 @@ var __dshSessionTidyBundle__ = (() => {
   };
   var restoreTrashBatchRequest = async ({ batchId, root, paths }) => {
     return postJSON("/restore", { batchId, root, paths });
+  };
+  var deleteTrashBatchRequest = async ({ batchId, root, paths, revision }) => {
+    return postJSON("/trash-delete", { batchId, root, paths, revision });
   };
   var readJob = async (analysisId) => {
     const response = await fetch(API + "/analysis?id=" + encodeURIComponent(analysisId), { credentials: "same-origin", cache: "no-store" });
@@ -1288,6 +1328,13 @@ var __dshSessionTidyBundle__ = (() => {
   };
 
   // src/client/panel/dialogs.js
+  var dangerButton = (size, disabled) => Object.assign({}, BTN[size], {
+    background: T.danger,
+    color: T.onAccent,
+    fontWeight: 500,
+    cursor: disabled ? "not-allowed" : "pointer",
+    opacity: disabled ? 0.4 : 1
+  });
   function trapTwoButtonFocus(event, cancelRef, confirmRef, isBusy) {
     if (event.preventDefault) event.preventDefault();
     if (event.stopPropagation) event.stopPropagation();
@@ -1742,6 +1789,152 @@ var __dshSessionTidyBundle__ = (() => {
       )
     );
   }
+  function renderDeleteConfirmDialog({
+    deleteConfirm,
+    deleteInFlight,
+    deleteDialogRef,
+    deleteCancelRef,
+    deleteConfirmButtonRef,
+    isSubmitting,
+    onCancel,
+    onConfirm,
+    onKeyDown
+  }) {
+    const busy = Boolean(deleteInFlight);
+    return react_default.createElement(
+      "div",
+      {
+        key: "delete-confirm",
+        "data-cleanup-delete-mask": "true",
+        onMouseDown: (event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.preventDefault) event.preventDefault();
+          if (event.stopPropagation) event.stopPropagation();
+          if (isSubmitting && isSubmitting()) return;
+          onCancel();
+        },
+        onClick: (event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.stopPropagation) event.stopPropagation();
+        },
+        style: {
+          position: "fixed",
+          inset: 0,
+          zIndex: 1100,
+          background: T.mask,
+          backdropFilter: T.maskBlur,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          padding: "24px",
+          boxSizing: "border-box"
+        }
+      },
+      react_default.createElement(
+        "div",
+        {
+          "data-cleanup-delete-dialog": "true",
+          role: "alertdialog",
+          "aria-modal": "true",
+          "aria-labelledby": "cleanup-delete-title",
+          "aria-describedby": "cleanup-delete-description",
+          tabIndex: -1,
+          ref: deleteDialogRef,
+          onKeyDown,
+          onMouseDown: (event) => {
+            if (event.stopPropagation) event.stopPropagation();
+          },
+          style: {
+            boxSizing: "border-box",
+            width: "min(520px, 100%)",
+            maxHeight: "100%",
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+            padding: 24,
+            background: T.surface,
+            color: T.text,
+            border: 0,
+            borderRadius: T.radiusLg,
+            boxShadow: T.elevation,
+            fontSize: 14,
+            lineHeight: "22px"
+          }
+        },
+        react_default.createElement("div", {
+          id: "cleanup-delete-title",
+          style: { fontSize: 16, lineHeight: "24px", fontWeight: 600, color: T.text }
+        }, "确认永久删除所选回收站副本？"),
+        react_default.createElement(
+          "div",
+          {
+            style: { display: "flex", flexDirection: "column", gap: 8, padding: "10px 12px", borderRadius: T.radiusMd, background: T.layer }
+          },
+          react_default.createElement(
+            "div",
+            { style: { display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap" } },
+            react_default.createElement("span", { style: { flex: "0 0 auto", color: T.dim, fontSize: 12 } }, "批次工作区"),
+            react_default.createElement("span", {
+              "data-cleanup-delete-root": "true",
+              style: { color: T.text, fontWeight: 500, overflowWrap: "anywhere", minWidth: 0 }
+            }, deleteConfirm.root)
+          ),
+          react_default.createElement(
+            "div",
+            { style: { display: "flex", gap: 8, alignItems: "baseline", flexWrap: "wrap" } },
+            react_default.createElement("span", { style: { flex: "0 0 auto", color: T.dim, fontSize: 12 } }, "批次时间"),
+            react_default.createElement("span", {
+              "data-cleanup-delete-time": "true",
+              style: { color: T.text, fontSize: 12, lineHeight: "18px" }
+            }, formatTrashTime(deleteConfirm.createdAt))
+          ),
+          react_default.createElement("div", {
+            "data-cleanup-delete-summary": "true",
+            style: { color: T.text, fontWeight: 500 }
+          }, "永久删除 " + deleteConfirm.count + " 个文件（" + fmtBytes(deleteConfirm.bytes) + "）")
+        ),
+        react_default.createElement(
+          "div",
+          {
+            id: "cleanup-delete-description",
+            style: { display: "flex", flexDirection: "column", gap: 8, fontSize: 13, lineHeight: "20px", color: T.text }
+          },
+          react_default.createElement("div", {
+            style: { padding: "10px 12px", borderRadius: T.radiusMd, background: tint(T.danger, 10) }
+          }, "永久删除后不可恢复：这些回收站副本将被直接移除，无法通过回收站恢复。工作区中的原文件不受影响。"),
+          react_default.createElement(
+            "div",
+            { style: { color: T.dim } },
+            "取消不会删除任何文件。"
+          )
+        ),
+        react_default.createElement(
+          "div",
+          { style: { display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2, flexWrap: "wrap" } },
+          react_default.createElement("button", {
+            type: "button",
+            "data-cleanup-delete-cancel": "true",
+            ref: deleteCancelRef,
+            autoFocus: true,
+            disabled: busy,
+            onClick: onCancel,
+            style: outlineButton("md", busy)
+          }, "取消"),
+          react_default.createElement("button", {
+            type: "button",
+            "data-cleanup-delete-confirm": "true",
+            ref: deleteConfirmButtonRef,
+            disabled: busy,
+            onClick: () => {
+              void onConfirm(deleteConfirm);
+            },
+            style: dangerButton("md", busy)
+          }, busy ? "删除中…" : "确认永久删除")
+        )
+      )
+    );
+  }
 
   // src/client/panel/useHandoff.js
   function useHandoff({
@@ -2077,7 +2270,7 @@ var __dshSessionTidyBundle__ = (() => {
   // src/client/panel/restoreSelection.ts
   var RESTORE_REQUEST_LIMIT = 64 * 1024;
   function createRestoreSizeCache() {
-    return { emptyBodies: /* @__PURE__ */ new Map(), serializedPaths: /* @__PURE__ */ new Map() };
+    return { emptyBodies: /* @__PURE__ */ new Map(), emptyDeleteBodies: /* @__PURE__ */ new Map(), serializedPaths: /* @__PURE__ */ new Map() };
   }
   var encoder = new TextEncoder();
   var defaultCache = createRestoreSizeCache();
@@ -2091,6 +2284,12 @@ var __dshSessionTidyBundle__ = (() => {
     const bytes = utf8Length(JSON.stringify(path));
     store.set(path, bytes);
     return bytes;
+  }
+  function resetRestoreSizeCache(cache) {
+    const target = cache || defaultCache;
+    target.emptyBodies.clear();
+    target.emptyDeleteBodies.clear();
+    target.serializedPaths.clear();
   }
   function emptyRequestBodyBytes(batchId, root, cache) {
     const store = cache ? cache.emptyBodies : defaultCache.emptyBodies;
@@ -2106,6 +2305,26 @@ var __dshSessionTidyBundle__ = (() => {
   }
   function selectionRequestBytes(batchId, root, paths, cache) {
     const empty = emptyRequestBodyBytes(batchId, root, cache);
+    if (paths.length === 0) return empty;
+    let bytes = empty;
+    for (const path of paths) bytes += serializedPathBytes(path, cache);
+    return bytes + (paths.length - 1);
+  }
+  var TRASH_REVISION_PATTERN = /^[0-9a-f]{64}$/;
+  function isTrashRevision(value) {
+    return typeof value === "string" && TRASH_REVISION_PATTERN.test(value);
+  }
+  function emptyDeleteRequestBodyBytes(batchId, root, revision, cache) {
+    const store = cache ? cache.emptyDeleteBodies : defaultCache.emptyDeleteBodies;
+    const key = JSON.stringify([batchId, root, revision]);
+    const hit = store.get(key);
+    if (hit !== void 0) return hit;
+    const bytes = utf8Length(JSON.stringify({ batchId, root, paths: [], revision }));
+    store.set(key, bytes);
+    return bytes;
+  }
+  function selectionDeleteRequestBytes(batchId, root, paths, revision, cache) {
+    const empty = emptyDeleteRequestBodyBytes(batchId, root, revision, cache);
     if (paths.length === 0) return empty;
     let bytes = empty;
     for (const path of paths) bytes += serializedPathBytes(path, cache);
@@ -2228,15 +2447,22 @@ var __dshSessionTidyBundle__ = (() => {
     }
     const selectedBatchState = selectedBatch ? states.get(selectedBatch.batchId) || null : null;
     const selectedBytes = selectedFiles.reduce((total, file) => total + (Number(file.size) || 0), 0);
+    const selectedRevision = selectedBatch && typeof selectedBatch.revision === "string" ? selectedBatch.revision : null;
+    const revisionValid = isTrashRevision(selectedRevision);
+    const deleteRequestBytes = selectedBatch && revisionValid && selectedRevision !== null ? selectionDeleteRequestBytes(selectedBatch.batchId, selectedBatch.root, selectedPaths, selectedRevision, cache) : 0;
     return {
       selectedBatchId: input.selectedBatchId,
       selectedBatch,
+      selectedRevision,
       selectedPaths,
       selectedCount: selectedPaths.length,
       selectedBytes,
       requestBytes: metrics.bytes,
       requestLimit: RESTORE_REQUEST_LIMIT,
       requestAllowed: metrics.allowed,
+      revisionValid,
+      deleteRequestBytes,
+      deleteRequestAllowed: revisionValid && selectedPaths.length > 0 && deleteRequestBytes <= RESTORE_REQUEST_LIMIT,
       batches: states,
       selectedBatchState,
       summaryLimitHint: Boolean(selectedBatchState && selectedBatchState.hasLimitBlockedUnselected)
@@ -2312,6 +2538,55 @@ var __dshSessionTidyBundle__ = (() => {
       return "当前选择包含路径无法安全显示的文件，无法提交恢复；未恢复或移动任何文件。请重新选择。";
     }
     return "当前选择与恢复确认不一致或已发生变化，之前的确认已失效；未恢复或移动任何文件。请重新选择并点击「恢复所选」。";
+  }
+  var DELETE_TOO_LARGE_NOTICE = "永久删除请求内容过大，未删除任何文件。\n请减少勾选数量后重试。";
+  function validateDeleteSubmission(input) {
+    const request = input.request;
+    const requestPaths = request && Array.isArray(request.paths) ? request.paths : [];
+    const rawBytes = request && typeof request.batchId === "string" && typeof request.root === "string" ? typeof request.revision === "string" ? utf8Length(JSON.stringify({ batchId: request.batchId, root: request.root, paths: requestPaths, revision: request.revision })) : requestBodyBytes({ batchId: request.batchId, root: request.root, paths: requestPaths }) : 0;
+    if (!input.batchId || !input.root || input.selectionBatchId !== input.batchId || !request || request.batchId !== input.batchId || request.root !== input.root) {
+      return { ok: false, reason: "batch-mismatch", bytes: rawBytes };
+    }
+    if (!isTrashRevision(input.revision) || !isTrashRevision(request.revision) || request.revision !== input.revision) {
+      return { ok: false, reason: "revision-mismatch", bytes: rawBytes };
+    }
+    const selectionPaths = Array.isArray(input.selectionPaths) ? input.selectionPaths : [];
+    if (selectionPaths.length === 0 || requestPaths.length === 0) return { ok: false, reason: "empty", bytes: rawBytes };
+    const selectedSet = new Set(selectionPaths);
+    const requestSet = new Set(requestPaths);
+    if (selectedSet.size !== selectionPaths.length || requestSet.size !== requestPaths.length) {
+      return { ok: false, reason: "duplicate-path", bytes: rawBytes };
+    }
+    if (input.snapshot) {
+      const snapshot2 = input.snapshot;
+      const snapshotPaths = Array.isArray(snapshot2.paths) ? snapshot2.paths : [];
+      if (snapshot2.batchId !== request.batchId || snapshot2.root !== request.root || snapshot2.revision !== request.revision || snapshotPaths.length !== requestPaths.length || !snapshotPaths.every((path, index) => path === requestPaths[index])) {
+        return { ok: false, reason: "snapshot-mismatch", bytes: rawBytes };
+      }
+    }
+    if (selectedSet.size !== requestSet.size || !requestPaths.every((path) => selectedSet.has(path))) {
+      return { ok: false, reason: "selection-mismatch", bytes: rawBytes };
+    }
+    const batchFiles = Array.isArray(input.batchFiles) ? input.batchFiles : [];
+    const batchPathSet = new Set(batchFiles.filter((file) => Boolean(file) && typeof file === "object" && typeof file.path === "string").map((file) => file.path));
+    for (const path of requestPaths) {
+      if (typeof path !== "string" || !isRestorePathDisplayable(path)) return { ok: false, reason: "path-unavailable", bytes: rawBytes };
+      if (!batchPathSet.has(path)) return { ok: false, reason: "path-not-in-batch", bytes: rawBytes };
+    }
+    if (rawBytes > RESTORE_REQUEST_LIMIT) return { ok: false, reason: "too-large", bytes: rawBytes };
+    return { ok: true, reason: null, bytes: rawBytes };
+  }
+  function deleteValidationNotice(reason) {
+    if (reason === "too-large") {
+      return "当前选择超过单次永久删除请求的大小限制（64 KiB），无法提交永久删除；未删除任何文件。请减少勾选数量后重试。";
+    }
+    if (reason === "path-unavailable") {
+      return "当前选择包含路径无法安全显示的文件，无法提交永久删除；未删除任何文件。请重新选择。";
+    }
+    if (reason === "revision-mismatch") {
+      return "回收站批次版本缺失或已失效，无法提交永久删除；未删除任何文件。请刷新后重新选择并点击「永久删除所选」。";
+    }
+    return "当前选择或回收站列表已变化，之前的永久删除确认已失效；未删除任何文件。请重新选择并点击「永久删除所选」。";
   }
 
   // src/client/panel/restoreTooltip.ts
@@ -2393,6 +2668,7 @@ var __dshSessionTidyBundle__ = (() => {
     return String(right && right.batchId || "").localeCompare(String(left && left.batchId || ""));
   });
   var restoreInvalidNotice = "选择或回收站列表已变化，之前的恢复确认已失效；未恢复或移动任何文件。请重新选择并点击「恢复所选」。";
+  var deleteInvalidNotice = "选择或回收站列表已变化，之前的永久删除确认已失效；未删除任何文件。请重新选择并点击「永久删除所选」。";
   var RESTORE_HINT_CLOSE_DELAY_MS = 150;
   var RESTORE_HINT_SWITCH_DELAY_MS = 150;
   function readHintViewport(previous) {
@@ -2441,15 +2717,18 @@ var __dshSessionTidyBundle__ = (() => {
     const [expanded, setExpanded] = react_default.useState(() => /* @__PURE__ */ new Set());
     const [selection, setSelection] = react_default.useState(() => ({ batchId: null, paths: /* @__PURE__ */ new Set() }));
     const [restoreConfirm, setRestoreConfirm] = react_default.useState(null);
-    const [restoreInFlight, setRestoreInFlight] = react_default.useState(false);
+    const [deleteConfirm, setDeleteConfirm] = react_default.useState(null);
+    const [operationInFlight, setOperationInFlight] = react_default.useState(false);
     const [restoreReceipt, setRestoreReceipt] = react_default.useState(null);
     const [restoreNotice, setRestoreNotice] = react_default.useState(null);
+    const [deleteNotice, setDeleteNotice] = react_default.useState(null);
     const [restoreRefreshWarning, setRestoreRefreshWarning] = react_default.useState(null);
     const [restoreHint, setRestoreHint] = react_default.useState(null);
     const trashRun = react_default.useRef(0);
     const lifecycle = react_default.useRef({ open: false, opening: null, tab: "current" });
     const restoreConfirmRef = react_default.useRef(null);
-    const restoreSubmittingRef = react_default.useRef(false);
+    const deleteConfirmRef = react_default.useRef(null);
+    const trashSubmittingRef = react_default.useRef(false);
     const restoreCancelRef = react_default.useRef(null);
     const restoreConfirmButtonRef = react_default.useRef(null);
     const restoreEntryRef = react_default.useRef(null);
@@ -2457,8 +2736,14 @@ var __dshSessionTidyBundle__ = (() => {
     const restoreDialogRef = react_default.useRef(null);
     const restoreWasOpenRef = react_default.useRef(false);
     const restoreFocusRef = react_default.useRef(null);
+    const deleteCancelRef = react_default.useRef(null);
+    const deleteConfirmButtonRef = react_default.useRef(null);
+    const deleteEntryRef = react_default.useRef(null);
+    const deleteDialogRef = react_default.useRef(null);
+    const deleteWasOpenRef = react_default.useRef(false);
+    const deleteFocusRef = react_default.useRef(null);
     const restoreSeq = react_default.useRef(0);
-    const restoreAttemptSeq = react_default.useRef(0);
+    const trashAttemptSeq = react_default.useRef(0);
     const listRef = react_default.useRef(list);
     listRef.current = list;
     const selectionRef = react_default.useRef(selection);
@@ -2490,18 +2775,24 @@ var __dshSessionTidyBundle__ = (() => {
       batchId: selection.batchId,
       root: selectedBatch ? selectedBatch.root : null,
       createdAt: selectedBatch ? selectedBatch.createdAt : null,
+      revision: selectedBatch && typeof selectedBatch.revision === "string" ? selectedBatch.revision : null,
+      revisionValid: selectionView.revisionValid,
       paths: selectedPathsList,
       selectionKey: restoreSelectionFingerprint(selection.batchId, selectedBatch ? selectedBatch.root : null, selectedPathsList),
       generation: Number.isFinite(list.generation) ? list.generation : 0,
       count: selectedPathsList.length,
       bytes: selectedBytes,
-      requestBytes
+      requestBytes,
+      deleteRequestBytes: selectionView.deleteRequestBytes
     };
     const snapshotRef = react_default.useRef(snapshot2);
     snapshotRef.current = snapshot2;
-    const restoreSubmitting = Boolean(restoreConfirm && restoreConfirmRef.current && restoreConfirm.id === restoreConfirmRef.current.id && restoreSubmittingRef.current);
+    const restoreSubmitting = Boolean(restoreConfirm && restoreConfirmRef.current && restoreConfirm.id === restoreConfirmRef.current.id && trashSubmittingRef.current);
     const restoreLive = Boolean(restoreConfirm && restoreConfirmRef.current && restoreConfirm.id === restoreConfirmRef.current.id && panelState.open && panelState.opening === restoreConfirm.opening && open && opening === restoreConfirm.opening && tab === "trash" && (restoreSubmitting || snapshot2.batchId === restoreConfirm.batchId && snapshot2.root === restoreConfirm.root && snapshot2.createdAt === restoreConfirm.createdAt && snapshot2.selectionKey === restoreConfirm.selectionKey && snapshot2.generation === restoreConfirm.generation && snapshot2.count === restoreConfirm.count && snapshot2.bytes === restoreConfirm.bytes && snapshot2.requestBytes === restoreConfirm.requestBytes && snapshot2.paths.join("\n") === restoreConfirm.paths.join("\n")));
     const restoreConfirmId = restoreLive ? restoreConfirm.id : null;
+    const deleteSubmitting = Boolean(deleteConfirm && deleteConfirmRef.current && deleteConfirm.id === deleteConfirmRef.current.id && trashSubmittingRef.current);
+    const deleteLive = Boolean(deleteConfirm && deleteConfirmRef.current && deleteConfirm.id === deleteConfirmRef.current.id && panelState.open && panelState.opening === deleteConfirm.opening && open && opening === deleteConfirm.opening && tab === "trash" && (deleteSubmitting || snapshot2.batchId === deleteConfirm.batchId && snapshot2.root === deleteConfirm.root && snapshot2.createdAt === deleteConfirm.createdAt && snapshot2.revision === deleteConfirm.revision && snapshot2.selectionKey === deleteConfirm.selectionKey && snapshot2.generation === deleteConfirm.generation && snapshot2.count === deleteConfirm.count && snapshot2.bytes === deleteConfirm.bytes && snapshot2.requestBytes === deleteConfirm.requestBytes && snapshot2.deleteRequestBytes === deleteConfirm.deleteRequestBytes && snapshot2.paths.join("\n") === deleteConfirm.paths.join("\n")));
+    const deleteConfirmId = deleteLive ? deleteConfirm.id : null;
     const restoreHintHasMeasuredHeight = Boolean(restoreHint && restoreHint.measuredHeight !== null && restoreHint.measuredHeight !== void 0);
     const restoreHintPlacement = restoreHint ? positionRestoreTooltip({
       trigger: restoreHint.trigger,
@@ -2692,10 +2983,7 @@ var __dshSessionTidyBundle__ = (() => {
       setRestoreRefreshWarning(null);
       dismissRestoreHint();
       const cache = restoreSizeCacheRef.current;
-      if (cache) {
-        cache.emptyBodies.clear();
-        cache.serializedPaths.clear();
-      }
+      if (cache) resetRestoreSizeCache(cache);
       setList((previous) => ({
         ...emptyTrashList(),
         status: "loading",
@@ -2736,10 +3024,7 @@ var __dshSessionTidyBundle__ = (() => {
       const run = ++trashRun.current;
       dismissRestoreHint();
       const cache = restoreSizeCacheRef.current;
-      if (cache) {
-        cache.emptyBodies.clear();
-        cache.serializedPaths.clear();
-      }
+      if (cache) resetRestoreSizeCache(cache);
       try {
         const data = await fetchTrashBatches();
         if (trashRun.current !== run) return;
@@ -2809,7 +3094,7 @@ var __dshSessionTidyBundle__ = (() => {
     }, [dismissRestoreHint]);
     const openRestore = react_default.useCallback(() => {
       if (!panelState.open) return;
-      if (restoreConfirmRef.current || restoreSubmittingRef.current) return;
+      if (restoreConfirmRef.current || deleteConfirmRef.current || trashSubmittingRef.current) return;
       const current = snapshotRef.current;
       if (!current.open || current.tab !== "trash" || current.opening !== panelState.opening) return;
       if (!current.batchId || current.count === 0 || !current.root || typeof current.createdAt !== "string") return;
@@ -2848,18 +3133,20 @@ var __dshSessionTidyBundle__ = (() => {
       restoreConfirmRef.current = descriptor;
       setRestoreConfirm(descriptor);
       setRestoreNotice(null);
+      setDeleteNotice(null);
       restoreFocusRef.current = null;
     }, [dismissRestoreHint]);
     const cancelRestoreConfirm = react_default.useCallback(() => {
-      if (!restoreConfirmRef.current || restoreSubmittingRef.current) return;
+      if (!restoreConfirmRef.current || trashSubmittingRef.current) return;
       restoreFocusRef.current = "restore";
       restoreConfirmRef.current = null;
       setRestoreConfirm(null);
     }, []);
-    const isRestoreSubmitting = react_default.useCallback(() => Boolean(restoreSubmittingRef.current), []);
+    const isTrashSubmitting = react_default.useCallback(() => Boolean(trashSubmittingRef.current), []);
+    const isRestoreSubmitting = isTrashSubmitting;
     const onRestoreKeyDown = react_default.useCallback((event) => {
       if (!event || !restoreConfirmRef.current) return;
-      const busy = Boolean(restoreSubmittingRef.current);
+      const busy = Boolean(trashSubmittingRef.current);
       if (event.key === "Escape") {
         if (event.preventDefault) event.preventDefault();
         if (event.stopPropagation) event.stopPropagation();
@@ -2870,10 +3157,84 @@ var __dshSessionTidyBundle__ = (() => {
         trapTwoButtonFocus(event, restoreCancelRef, restoreConfirmButtonRef, busy);
       }
     }, [cancelRestoreConfirm]);
+    const openDeleteConfirm = react_default.useCallback(() => {
+      if (!panelState.open) return;
+      if (restoreConfirmRef.current || deleteConfirmRef.current || trashSubmittingRef.current) return;
+      const current = snapshotRef.current;
+      if (!current.open || current.tab !== "trash" || current.opening !== panelState.opening) return;
+      if (!current.batchId || current.count === 0 || !current.root || typeof current.createdAt !== "string") return;
+      dismissRestoreHint();
+      const currentBatches = listRef.current && Array.isArray(listRef.current.batches) ? listRef.current.batches : [];
+      const batch = currentBatches.find((item) => Boolean(item) && item.batchId === current.batchId) || null;
+      const revision = batch && typeof batch.revision === "string" ? batch.revision : null;
+      const requestRevision = typeof current.revision === "string" ? current.revision : "";
+      const validation = validateDeleteSubmission({
+        selectionBatchId: selectionRef.current.batchId,
+        selectionPaths: Array.from(selectionRef.current.paths),
+        batchId: batch ? batch.batchId : null,
+        root: batch ? batch.root : null,
+        revision,
+        batchFiles: batch && Array.isArray(batch.files) ? batch.files : [],
+        request: { batchId: current.batchId, root: current.root, paths: current.paths, revision: requestRevision },
+        snapshot: { batchId: current.batchId, root: current.root, paths: current.paths, revision: requestRevision }
+      });
+      if (!validation.ok) {
+        deleteConfirmRef.current = null;
+        setDeleteConfirm(null);
+        setDeleteNotice(deleteValidationNotice(validation.reason));
+        return;
+      }
+      const batchFiles = batch && Array.isArray(batch.files) ? batch.files : [];
+      const sizeByPath = /* @__PURE__ */ new Map();
+      for (const file of batchFiles) {
+        if (file && typeof file.path === "string") sizeByPath.set(file.path, Number(file.size) || 0);
+      }
+      restoreSeq.current += 1;
+      const descriptor = {
+        id: restoreSeq.current,
+        opening: current.opening,
+        batchId: current.batchId,
+        root: current.root,
+        createdAt: current.createdAt,
+        revision,
+        paths: [...current.paths],
+        sizes: current.paths.map((path) => sizeByPath.get(path) || 0),
+        selectionKey: current.selectionKey,
+        generation: current.generation,
+        count: current.count,
+        bytes: current.bytes,
+        requestBytes: current.requestBytes,
+        deleteRequestBytes: current.deleteRequestBytes
+      };
+      deleteConfirmRef.current = descriptor;
+      setDeleteConfirm(descriptor);
+      setDeleteNotice(null);
+      setRestoreNotice(null);
+      deleteFocusRef.current = null;
+    }, [dismissRestoreHint]);
+    const cancelDeleteConfirm = react_default.useCallback(() => {
+      if (!deleteConfirmRef.current || trashSubmittingRef.current) return;
+      deleteFocusRef.current = "delete";
+      deleteConfirmRef.current = null;
+      setDeleteConfirm(null);
+    }, []);
+    const onDeleteKeyDown = react_default.useCallback((event) => {
+      if (!event || !deleteConfirmRef.current) return;
+      const busy = Boolean(trashSubmittingRef.current);
+      if (event.key === "Escape") {
+        if (event.preventDefault) event.preventDefault();
+        if (event.stopPropagation) event.stopPropagation();
+        if (!busy) cancelDeleteConfirm();
+        return;
+      }
+      if (event.key === "Tab") {
+        trapTwoButtonFocus(event, deleteCancelRef, deleteConfirmButtonRef, busy);
+      }
+    }, [cancelDeleteConfirm]);
     const confirmRestore = react_default.useCallback(async (descriptor) => {
       const current = restoreConfirmRef.current;
       if (!descriptor || !current || current.id !== descriptor.id) return;
-      if (restoreSubmittingRef.current) return;
+      if (trashSubmittingRef.current) return;
       const live = snapshotRef.current;
       const matches = panelState.open && live.open && live.opening === descriptor.opening && descriptor.opening === panelState.opening && live.tab === "trash" && live.batchId === descriptor.batchId && live.root === descriptor.root && live.createdAt === descriptor.createdAt && live.selectionKey === descriptor.selectionKey && live.generation === descriptor.generation && live.count === descriptor.count && live.bytes === descriptor.bytes && live.requestBytes === descriptor.requestBytes && live.paths.length === descriptor.paths.length && live.paths.every((relative, index) => relative === descriptor.paths[index]);
       if (!matches) {
@@ -2899,12 +3260,13 @@ var __dshSessionTidyBundle__ = (() => {
         setRestoreNotice(restoreValidationNotice(validation.reason));
         return;
       }
-      restoreSubmittingRef.current = true;
-      const attempt = ++restoreAttemptSeq.current;
-      setRestoreInFlight(true);
+      trashSubmittingRef.current = true;
+      const attempt = ++trashAttemptSeq.current;
+      setOperationInFlight(true);
       setRestoreReceipt(null);
       setRestoreRefreshWarning(null);
-      const isCurrentAttempt = () => panelState.open && panelState.opening === descriptor.opening && restoreAttemptSeq.current === attempt && snapshotRef.current.open === true && snapshotRef.current.opening === descriptor.opening && snapshotRef.current.tab === "trash";
+      setDeleteNotice(null);
+      const isCurrentAttempt = () => panelState.open && panelState.opening === descriptor.opening && trashAttemptSeq.current === attempt && snapshotRef.current.open === true && snapshotRef.current.opening === descriptor.opening && snapshotRef.current.tab === "trash";
       try {
         let nextReceipt;
         try {
@@ -2917,6 +3279,7 @@ var __dshSessionTidyBundle__ = (() => {
           if (validRestoreReceipt(data, descriptor.batchId, descriptor.paths)) {
             const state = data.pending === true ? "pending" : data.restored.length > 0 ? data.failed.length === 0 ? "success" : "partial" : "failed";
             nextReceipt = {
+              kind: "restore",
               state,
               batchId: descriptor.batchId,
               restored: data.restored.map(({ path: p, to }) => ({ path: p, to })),
@@ -2924,6 +3287,7 @@ var __dshSessionTidyBundle__ = (() => {
             };
           } else {
             nextReceipt = {
+              kind: "restore",
               state: "unknown",
               batchId: descriptor.batchId,
               restored: [],
@@ -2935,6 +3299,7 @@ var __dshSessionTidyBundle__ = (() => {
           if (!isCurrentAttempt()) return;
           if (error && error.status === 413) {
             nextReceipt = {
+              kind: "restore",
               state: "rejected",
               tooLarge: true,
               batchId: descriptor.batchId,
@@ -2944,6 +3309,7 @@ var __dshSessionTidyBundle__ = (() => {
             };
           } else if (error && (error.status === 400 || error.status === 409)) {
             nextReceipt = {
+              kind: "restore",
               state: "rejected",
               batchId: descriptor.batchId,
               restored: [],
@@ -2952,6 +3318,7 @@ var __dshSessionTidyBundle__ = (() => {
             };
           } else {
             nextReceipt = {
+              kind: "restore",
               state: "unknown",
               batchId: descriptor.batchId,
               restored: [],
@@ -2964,17 +3331,163 @@ var __dshSessionTidyBundle__ = (() => {
         restoreFocusRef.current = "refresh";
         setRestoreConfirm(null);
         setRestoreNotice(null);
+        setDeleteNotice(null);
         setRestoreReceipt(nextReceipt);
         setRestoreRefreshWarning(null);
         setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
         void refreshAfterRestore();
       } finally {
-        if (restoreAttemptSeq.current === attempt) {
-          restoreSubmittingRef.current = false;
-          setRestoreInFlight(false);
+        if (trashAttemptSeq.current === attempt) {
+          trashSubmittingRef.current = false;
+          setOperationInFlight(false);
           if (restoreConfirmRef.current && restoreConfirmRef.current.id === descriptor.id) {
             restoreConfirmRef.current = null;
             setRestoreConfirm(null);
+          }
+        }
+      }
+    }, [refreshAfterRestore]);
+    const confirmDelete = react_default.useCallback(async (descriptor) => {
+      const current = deleteConfirmRef.current;
+      if (!descriptor || !current || current.id !== descriptor.id) return;
+      if (trashSubmittingRef.current) return;
+      const live = snapshotRef.current;
+      const matches = panelState.open && live.open && live.opening === descriptor.opening && descriptor.opening === panelState.opening && live.tab === "trash" && live.batchId === descriptor.batchId && live.root === descriptor.root && live.createdAt === descriptor.createdAt && live.revision === descriptor.revision && live.selectionKey === descriptor.selectionKey && live.generation === descriptor.generation && live.count === descriptor.count && live.bytes === descriptor.bytes && live.requestBytes === descriptor.requestBytes && live.deleteRequestBytes === descriptor.deleteRequestBytes && live.paths.length === descriptor.paths.length && live.paths.every((relative, index) => relative === descriptor.paths[index]);
+      if (!matches) {
+        deleteConfirmRef.current = null;
+        setDeleteConfirm(null);
+        setDeleteNotice(deleteInvalidNotice);
+        return;
+      }
+      const currentBatches = listRef.current && Array.isArray(listRef.current.batches) ? listRef.current.batches : [];
+      const batch = currentBatches.find((item) => Boolean(item) && item.batchId === descriptor.batchId) || null;
+      const batchRevision = batch && typeof batch.revision === "string" ? batch.revision : null;
+      const validation = validateDeleteSubmission({
+        selectionBatchId: selectionRef.current.batchId,
+        selectionPaths: Array.from(selectionRef.current.paths),
+        batchId: batch ? batch.batchId : null,
+        root: batch ? batch.root : null,
+        revision: batchRevision,
+        batchFiles: batch && Array.isArray(batch.files) ? batch.files : [],
+        request: { batchId: descriptor.batchId, root: descriptor.root, paths: descriptor.paths, revision: descriptor.revision },
+        snapshot: { batchId: live.batchId, root: live.root, paths: live.paths, revision: live.revision }
+      });
+      if (!validation.ok) {
+        deleteConfirmRef.current = null;
+        setDeleteConfirm(null);
+        setDeleteNotice(deleteValidationNotice(validation.reason));
+        return;
+      }
+      const batchFiles = batch && Array.isArray(batch.files) ? batch.files : [];
+      const sizeByPath = /* @__PURE__ */ new Map();
+      for (const file of batchFiles) {
+        if (file && typeof file.path === "string") sizeByPath.set(file.path, Number(file.size) || 0);
+      }
+      if (!descriptor.paths.every((path, index) => sizeByPath.get(path) === descriptor.sizes[index])) {
+        deleteConfirmRef.current = null;
+        setDeleteConfirm(null);
+        setDeleteNotice(deleteValidationNotice("snapshot-mismatch"));
+        return;
+      }
+      trashSubmittingRef.current = true;
+      const attempt = ++trashAttemptSeq.current;
+      setOperationInFlight(true);
+      setRestoreReceipt(null);
+      setRestoreRefreshWarning(null);
+      setRestoreNotice(null);
+      const isCurrentAttempt = () => panelState.open && panelState.opening === descriptor.opening && trashAttemptSeq.current === attempt && snapshotRef.current.open === true && snapshotRef.current.opening === descriptor.opening && snapshotRef.current.tab === "trash";
+      try {
+        let nextReceipt;
+        try {
+          const data = await deleteTrashBatchRequest({
+            batchId: descriptor.batchId,
+            root: descriptor.root,
+            paths: descriptor.paths,
+            revision: descriptor.revision
+          });
+          if (!isCurrentAttempt()) return;
+          const expectedSizes = new Map(descriptor.paths.map((path, index) => [path, descriptor.sizes[index]]));
+          if (validDeleteReceipt(data, descriptor.batchId, descriptor.paths, expectedSizes)) {
+            const deleted = data.deleted.map(({ path: p, size }) => ({ path: p, size }));
+            const failed = data.failed.map(({ path: p, error }) => ({ path: p, error }));
+            const pending = data.pending.map(({ path: p, error }) => ({ path: p, error }));
+            const state = pending.length > 0 ? "pending" : deleted.length === descriptor.paths.length && failed.length === 0 ? "success" : deleted.length > 0 ? "partial" : "failed";
+            nextReceipt = {
+              kind: "delete",
+              state,
+              batchId: descriptor.batchId,
+              deleted,
+              failed,
+              pending,
+              freedBytes: data.freedBytes
+            };
+          } else {
+            nextReceipt = {
+              kind: "delete",
+              state: "unknown",
+              batchId: descriptor.batchId,
+              deleted: [],
+              failed: [],
+              pending: [],
+              freedBytes: 0,
+              error: "invalid response"
+            };
+          }
+        } catch (error) {
+          if (!isCurrentAttempt()) return;
+          const message = error && typeof error.message === "string" ? error.message : String(error);
+          if (error && error.status === 413) {
+            nextReceipt = {
+              kind: "delete",
+              state: "rejected",
+              tooLarge: true,
+              batchId: descriptor.batchId,
+              deleted: [],
+              failed: [],
+              pending: [],
+              freedBytes: 0,
+              error: message
+            };
+          } else if (error && (error.status === 400 || error.status === 409)) {
+            nextReceipt = {
+              kind: "delete",
+              state: "rejected",
+              batchId: descriptor.batchId,
+              deleted: [],
+              failed: [],
+              pending: [],
+              freedBytes: 0,
+              error: message
+            };
+          } else {
+            nextReceipt = {
+              kind: "delete",
+              state: "unknown",
+              batchId: descriptor.batchId,
+              deleted: [],
+              failed: [],
+              pending: [],
+              freedBytes: 0,
+              error: message
+            };
+          }
+        }
+        deleteConfirmRef.current = null;
+        deleteFocusRef.current = "refresh";
+        setDeleteConfirm(null);
+        setDeleteNotice(null);
+        setRestoreNotice(null);
+        setRestoreReceipt(nextReceipt);
+        setRestoreRefreshWarning(null);
+        setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
+        void refreshAfterRestore();
+      } finally {
+        if (trashAttemptSeq.current === attempt) {
+          trashSubmittingRef.current = false;
+          setOperationInFlight(false);
+          if (deleteConfirmRef.current && deleteConfirmRef.current.id === descriptor.id) {
+            deleteConfirmRef.current = null;
+            setDeleteConfirm(null);
           }
         }
       }
@@ -2987,19 +3500,20 @@ var __dshSessionTidyBundle__ = (() => {
       if (changed) {
         trashRun.current += 1;
         const cache = restoreSizeCacheRef.current;
-        if (cache) {
-          cache.emptyBodies.clear();
-          cache.serializedPaths.clear();
-        }
+        if (cache) resetRestoreSizeCache(cache);
         setList(emptyTrashList());
         setExpanded(/* @__PURE__ */ new Set());
         setSelection({ batchId: null, paths: /* @__PURE__ */ new Set() });
         restoreConfirmRef.current = null;
         setRestoreConfirm(null);
+        deleteConfirmRef.current = null;
+        setDeleteConfirm(null);
         setRestoreReceipt(null);
         setRestoreNotice(null);
+        setDeleteNotice(null);
         setRestoreRefreshWarning(null);
         restoreFocusRef.current = null;
+        deleteFocusRef.current = null;
       }
       if (!open) return;
       if (tab === "trash" && (changed || previous.tab !== "trash")) void refresh();
@@ -3007,13 +3521,23 @@ var __dshSessionTidyBundle__ = (() => {
     react_default.useEffect(() => {
       if (!restoreConfirm || restoreLive) return;
       if (restoreConfirmRef.current && restoreConfirmRef.current.id !== restoreConfirm.id) return;
-      if (restoreSubmittingRef.current) return;
+      if (trashSubmittingRef.current) return;
       if (!open || panelState.opening !== restoreConfirm.opening) return;
       restoreFocusRef.current = tab === "trash" ? "restore" : null;
       restoreConfirmRef.current = null;
       setRestoreConfirm(null);
       setRestoreNotice(restoreInvalidNotice);
     }, [restoreConfirmId, restoreLive, open, tab, restoreConfirm]);
+    react_default.useEffect(() => {
+      if (!deleteConfirm || deleteLive) return;
+      if (deleteConfirmRef.current && deleteConfirmRef.current.id !== deleteConfirm.id) return;
+      if (trashSubmittingRef.current) return;
+      if (!open || panelState.opening !== deleteConfirm.opening) return;
+      deleteFocusRef.current = tab === "trash" ? "delete" : null;
+      deleteConfirmRef.current = null;
+      setDeleteConfirm(null);
+      setDeleteNotice(deleteInvalidNotice);
+    }, [deleteConfirmId, deleteLive, open, tab, deleteConfirm]);
     react_default.useEffect(() => {
       if (restoreConfirmId) {
         restoreWasOpenRef.current = true;
@@ -3037,6 +3561,29 @@ var __dshSessionTidyBundle__ = (() => {
         if (node && typeof node.focus === "function") node.focus();
       }
     }, [restoreConfirmId]);
+    react_default.useEffect(() => {
+      if (deleteConfirmId) {
+        deleteWasOpenRef.current = true;
+        const node = deleteCancelRef.current;
+        if (node && typeof node.focus === "function") node.focus();
+        return;
+      }
+      if (!deleteWasOpenRef.current) return;
+      deleteWasOpenRef.current = false;
+      const target = deleteFocusRef.current;
+      deleteFocusRef.current = null;
+      if (target === "refresh") {
+        if (open && tab === "trash") {
+          const node = restoreRefreshRef.current;
+          if (node && typeof node.focus === "function") node.focus();
+        }
+        return;
+      }
+      if (target === "delete") {
+        const node = deleteEntryRef.current;
+        if (node && typeof node.focus === "function") node.focus();
+      }
+    }, [deleteConfirmId]);
     return {
       list,
       expanded,
@@ -3052,9 +3599,14 @@ var __dshSessionTidyBundle__ = (() => {
       restoreConfirm,
       restoreConfirmId,
       restoreConfirmBusy: restoreSubmitting,
-      restoreInFlight,
+      deleteConfirm,
+      deleteConfirmId,
+      deleteConfirmBusy: deleteSubmitting,
+      trashInFlight: operationInFlight,
+      restoreInFlight: operationInFlight,
       restoreReceipt,
       restoreNotice,
+      deleteNotice,
       restoreRefreshWarning,
       restoreHint: restoreHintView,
       restoreHintRef,
@@ -3065,20 +3617,64 @@ var __dshSessionTidyBundle__ = (() => {
       onHintEnter: cancelRestoreHintTimers,
       onRestoreHintKeyDown,
       restoreConfirmRef,
+      deleteConfirmRef,
       restoreCancelRef,
       restoreConfirmButtonRef,
       restoreEntryRef,
       restoreRefreshRef,
       restoreDialogRef,
+      deleteCancelRef,
+      deleteConfirmButtonRef,
+      deleteEntryRef,
+      deleteDialogRef,
       openRestore,
       cancelRestoreConfirm,
       confirmRestore,
       onRestoreKeyDown,
+      openDeleteConfirm,
+      cancelDeleteConfirm,
+      confirmDelete,
+      onDeleteKeyDown,
+      isTrashSubmitting,
       isRestoreSubmitting
     };
   }
 
   // src/client/panel/trashView.js
+  var dangerButton2 = (size, disabled) => Object.assign({}, BTN[size], {
+    background: T.danger,
+    color: T.onAccent,
+    fontWeight: 500,
+    cursor: disabled ? "not-allowed" : "pointer",
+    opacity: disabled ? 0.4 : 1
+  });
+  var deleteTrashIcon = () => react_default.createElement(
+    "svg",
+    {
+      width: 12,
+      height: 12,
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      strokeWidth: 2,
+      strokeLinecap: "round",
+      strokeLinejoin: "round",
+      "aria-hidden": "true",
+      focusable: "false",
+      style: { flex: "0 0 auto" }
+    },
+    react_default.createElement("path", { d: "M3 6h18" }),
+    react_default.createElement("path", { d: "M8 6V4h8v2" }),
+    react_default.createElement("path", { d: "M19 6l-1 14H6L5 6" }),
+    react_default.createElement("path", { d: "M10 11v6M14 11v6" })
+  );
+  var deleteItemReason = (error) => {
+    if (error === "trash manifest update is awaiting verification") {
+      return "回收站清单待核实，请先核对回收站中的文件";
+    }
+    const text = diagnosticText(error, "未知原因");
+    return text.includes(verifyCopies) ? "回收站状态待核实，请先核对工作区和回收站中的文件" : text;
+  };
   function renderTrashView({
     list,
     expanded,
@@ -3091,10 +3687,13 @@ var __dshSessionTidyBundle__ = (() => {
     onToggleBatchSelectAll,
     onClearSelection,
     onRestore,
+    onDelete,
     restoreEntryRef,
+    deleteEntryRef,
     restoreRefreshRef,
-    restoreInFlight,
+    trashInFlight,
     restoreNotice,
+    deleteNotice,
     restoreReceipt,
     restoreRefreshWarning,
     restoreHint,
@@ -3328,7 +3927,8 @@ var __dshSessionTidyBundle__ = (() => {
         excludedNode
       );
     }) : null;
-    const noticeNode = restoreNotice ? react_default.createElement("div", {
+    const noticeText = restoreNotice || deleteNotice;
+    const noticeNode = noticeText ? react_default.createElement("div", {
       key: "notice",
       "data-cleanup-trash-notice": "true",
       style: {
@@ -3339,43 +3939,82 @@ var __dshSessionTidyBundle__ = (() => {
         fontSize: 12,
         lineHeight: "18px"
       }
-    }, restoreNotice) : null;
+    }, noticeText) : null;
     let receiptNode = null;
     if (restoreReceipt && typeof restoreReceipt === "object") {
       const state = restoreReceipt.state;
-      const restored = Array.isArray(restoreReceipt.restored) ? restoreReceipt.restored : [];
-      const failedItems = Array.isArray(restoreReceipt.failed) ? restoreReceipt.failed : [];
       const receiptColor = state === "success" ? T.success : state === "failed" || state === "rejected" ? T.danger : T.warn;
-      const itemNodes = [
-        ...restored.map((item) => react_default.createElement("div", {
-          key: "restored:" + item.path,
-          "data-cleanup-trash-receipt-item": "restored",
-          style: { color: T.text, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
-        }, (() => {
-          const source = displayRelativePath(item.path) ?? "（路径未显示）";
-          const target = displayRelativePath(item.to) ?? "（路径未显示）";
-          return item.to && item.to !== item.path ? source + " → " + target : source;
-        })())),
-        ...failedItems.map((item) => react_default.createElement("div", {
-          key: "failed:" + item.path,
-          "data-cleanup-trash-receipt-item": "failed",
-          style: { color: T.danger, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
-        }, (displayRelativePath(item.path) ?? "（路径未显示）") + "：" + diagnosticText(item.error)))
-      ];
+      let itemNodes = [];
       let message = "";
-      if (state === "pending") {
-        const failedSuffix = failedItems.length > 0 ? "，失败 " + failedItems.length + " 项" : "";
-        message = restored.length > 0 ? "待核实：已报告恢复 " + restored.length + " 个文件" + failedSuffix + "，回收站状态待核实。" + verifyCopies : "待核实：没有确认恢复的文件" + failedSuffix + "，回收站存在待核实记录。" + verifyCopies;
-      } else if (state === "success") {
-        message = "恢复成功：已恢复 " + restored.length + " 个文件。";
-      } else if (state === "partial") {
-        message = "部分成功：已恢复 " + restored.length + " 个文件，" + failedItems.length + " 项失败。";
-      } else if (state === "failed") {
-        message = "恢复失败：所选文件均未恢复。";
-      } else if (state === "rejected") {
-        message = restoreReceipt.tooLarge === true ? RESTORE_TOO_LARGE_NOTICE : "恢复请求被拒绝：" + diagnosticText(restoreReceipt.error, "未知原因") + "。未移动或恢复任何文件。";
-      } else if (state === "unknown") {
-        message = "未收到有效恢复回执（" + diagnosticText(restoreReceipt.error, "未知原因") + "），结果未知，不会自动重试，已刷新列表供核对。" + verifyCopies;
+      if (restoreReceipt.kind === "delete") {
+        const deletedItems = Array.isArray(restoreReceipt.deleted) ? restoreReceipt.deleted : [];
+        const failedItems = Array.isArray(restoreReceipt.failed) ? restoreReceipt.failed : [];
+        const pendingItems = Array.isArray(restoreReceipt.pending) ? restoreReceipt.pending : [];
+        const freedBytes = Number.isSafeInteger(restoreReceipt.freedBytes) ? restoreReceipt.freedBytes : 0;
+        itemNodes = [
+          ...deletedItems.map((item) => react_default.createElement("div", {
+            key: "deleted:" + item.path,
+            "data-cleanup-trash-receipt-item": "deleted",
+            style: { color: T.text, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
+          }, (displayRelativePath(item.path) ?? "（路径未显示）") + "：已删除（释放 " + fmtBytes(item.size) + "）")),
+          ...failedItems.map((item) => react_default.createElement("div", {
+            key: "failed:" + item.path,
+            "data-cleanup-trash-receipt-item": "failed",
+            style: { color: T.danger, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
+          }, (displayRelativePath(item.path) ?? "（路径未显示）") + "：" + deleteItemReason(item.error))),
+          ...pendingItems.map((item) => react_default.createElement("div", {
+            key: "pending:" + item.path,
+            "data-cleanup-trash-receipt-item": "pending",
+            style: { color: T.warn, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
+          }, (displayRelativePath(item.path) ?? "（路径未显示）") + "：待核实（" + deleteItemReason(item.error) + "）"))
+        ];
+        if (state === "pending") {
+          const failedSuffix = failedItems.length > 0 ? "，失败 " + failedItems.length + " 项" : "";
+          message = deletedItems.length > 0 ? "待核实：已确认删除 " + deletedItems.length + " 个文件（释放 " + fmtBytes(freedBytes) + "）" + failedSuffix + "，回收站状态待核实，请先核对工作区和回收站。" : "待核实：没有确认删除的文件" + failedSuffix + "，回收站状态待核实，请先核对工作区和回收站。";
+        } else if (state === "success") {
+          message = "永久删除成功：已确认删除 " + deletedItems.length + " 个文件（释放 " + fmtBytes(freedBytes) + "）。";
+        } else if (state === "partial") {
+          message = "部分成功：已确认删除 " + deletedItems.length + " 个文件（释放 " + fmtBytes(freedBytes) + "），失败 " + failedItems.length + " 项。";
+        } else if (state === "failed") {
+          message = "永久删除失败：所选文件均未删除。";
+        } else if (state === "rejected") {
+          message = restoreReceipt.tooLarge === true ? DELETE_TOO_LARGE_NOTICE : "永久删除请求被拒绝：" + diagnosticText(restoreReceipt.error, "未知原因") + "。未删除任何文件。";
+        } else if (state === "unknown") {
+          message = "未收到有效永久删除回执（" + diagnosticText(restoreReceipt.error, "未知原因") + "），结果未知，请先核对工作区和回收站中的文件情况。不会自动重试，已刷新列表供核对。";
+        }
+      } else {
+        const restored = Array.isArray(restoreReceipt.restored) ? restoreReceipt.restored : [];
+        const failedItems = Array.isArray(restoreReceipt.failed) ? restoreReceipt.failed : [];
+        itemNodes = [
+          ...restored.map((item) => react_default.createElement("div", {
+            key: "restored:" + item.path,
+            "data-cleanup-trash-receipt-item": "restored",
+            style: { color: T.text, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
+          }, (() => {
+            const source = displayRelativePath(item.path) ?? "（路径未显示）";
+            const target = displayRelativePath(item.to) ?? "（路径未显示）";
+            return item.to && item.to !== item.path ? source + " → " + target : source;
+          })())),
+          ...failedItems.map((item) => react_default.createElement("div", {
+            key: "failed:" + item.path,
+            "data-cleanup-trash-receipt-item": "failed",
+            style: { color: T.danger, fontSize: 12, lineHeight: "18px", wordBreak: "break-all" }
+          }, (displayRelativePath(item.path) ?? "（路径未显示）") + "：" + diagnosticText(item.error)))
+        ];
+        if (state === "pending") {
+          const failedSuffix = failedItems.length > 0 ? "，失败 " + failedItems.length + " 项" : "";
+          message = restored.length > 0 ? "待核实：已报告恢复 " + restored.length + " 个文件" + failedSuffix + "，回收站状态待核实。" + verifyCopies : "待核实：没有确认恢复的文件" + failedSuffix + "，回收站存在待核实记录。" + verifyCopies;
+        } else if (state === "success") {
+          message = "恢复成功：已恢复 " + restored.length + " 个文件。";
+        } else if (state === "partial") {
+          message = "部分成功：已恢复 " + restored.length + " 个文件，" + failedItems.length + " 项失败。";
+        } else if (state === "failed") {
+          message = "恢复失败：所选文件均未恢复。";
+        } else if (state === "rejected") {
+          message = restoreReceipt.tooLarge === true ? RESTORE_TOO_LARGE_NOTICE : "恢复请求被拒绝：" + diagnosticText(restoreReceipt.error, "未知原因") + "。未移动或恢复任何文件。";
+        } else if (state === "unknown") {
+          message = "未收到有效恢复回执（" + diagnosticText(restoreReceipt.error, "未知原因") + "），结果未知，不会自动重试，已刷新列表供核对。" + verifyCopies;
+        }
       }
       const receiptChildren = [
         react_default.createElement("div", { key: "message", style: { color: T.text, fontWeight: 500 } }, message)
@@ -3425,7 +4064,7 @@ var __dshSessionTidyBundle__ = (() => {
       react_default.createElement(
         "span",
         { style: { flex: 1, minWidth: 0 } },
-        "刷新回收站列表失败：" + diagnosticText(restoreRefreshWarning, "未知原因") + "。本次恢复回执已保留。"
+        "刷新回收站列表失败：" + diagnosticText(restoreRefreshWarning, "未知原因") + "。" + (restoreReceipt && restoreReceipt.kind === "delete" ? "本次删除回执已保留。" : "本次恢复回执已保留。")
       ),
       react_default.createElement("button", {
         type: "button",
@@ -3434,7 +4073,8 @@ var __dshSessionTidyBundle__ = (() => {
         style: outlineButton("sm", false)
       }, "重试刷新")
     ) : null;
-    const restoreDisabled = selectedCount === 0 || Boolean(restoreInFlight);
+    const restoreDisabled = selectedCount === 0 || Boolean(trashInFlight);
+    const deleteDisabled = selectedCount === 0 || Boolean(trashInFlight) || effectiveSelection.deleteRequestAllowed !== true;
     const selectionColumn = react_default.createElement(
       "div",
       {
@@ -3451,6 +4091,7 @@ var __dshSessionTidyBundle__ = (() => {
     );
     const clearStyle = Object.assign({}, outlineButton("sm", selectedCount === 0), { flex: "0 0 auto" });
     const restoreStyle = Object.assign({}, primaryButton("sm", restoreDisabled), { flex: "0 0 auto" });
+    const deleteStyle = Object.assign({}, dangerButton2("sm", deleteDisabled), { flex: "0 0 auto" });
     const footer = react_default.createElement(
       "div",
       {
@@ -3480,7 +4121,15 @@ var __dshSessionTidyBundle__ = (() => {
         disabled: restoreDisabled,
         onClick: restoreDisabled || typeof onRestore !== "function" ? void 0 : () => onRestore(),
         style: restoreStyle
-      }, "恢复所选")
+      }, "恢复所选"),
+      react_default.createElement("button", {
+        type: "button",
+        "data-cleanup-trash-delete": "true",
+        ref: deleteEntryRef,
+        disabled: deleteDisabled,
+        onClick: deleteDisabled || typeof onDelete !== "function" ? void 0 : () => onDelete(),
+        style: deleteStyle
+      }, deleteTrashIcon(), "永久删除所选")
     );
     const body = react_default.createElement("div", {
       key: "body",
@@ -4231,7 +4880,7 @@ var __dshSessionTidyBundle__ = (() => {
     sharedHandoffRef.current = handoffState.handoffRef.current;
     const { handoffId } = handoffState;
     const { purgeConfirmId } = purge;
-    const { restoreConfirmId } = trash;
+    const { restoreConfirmId, deleteConfirmId } = trash;
     react_default.useEffect(() => {
       if (!open || !job || job.state !== "running") return void 0;
       const timer = setInterval(() => setTick((value) => value + 1), 1e3);
@@ -4468,6 +5117,10 @@ var __dshSessionTidyBundle__ = (() => {
           if (event.key === "Escape" || event.key === "Tab") trash.onRestoreKeyDown(event);
           return;
         }
+        if (trash.deleteConfirmRef.current) {
+          if (event.key === "Escape" || event.key === "Tab") trash.onDeleteKeyDown(event);
+          return;
+        }
         if (purge.purgeConfirmRef.current) {
           if (event.key === "Escape" || event.key === "Tab") purge.onPurgeConfirmKeyDown(event);
           return;
@@ -4497,7 +5150,7 @@ var __dshSessionTidyBundle__ = (() => {
       };
       window.addEventListener("keydown", onKey);
       return () => window.removeEventListener("keydown", onKey);
-    }, [open, filterOpen, sortOpen, handoffId, purgeConfirmId, restoreConfirmId]);
+    }, [open, filterOpen, sortOpen, handoffId, purgeConfirmId, restoreConfirmId, deleteConfirmId]);
     react_default.useEffect(() => {
       if (tab !== "sessions") {
         if (filterOpen) setFilterOpen(false);
@@ -4726,7 +5379,7 @@ var __dshSessionTidyBundle__ = (() => {
       retry,
       startAnalysis,
       openPurgeConfirm: () => {
-        if (trash.restoreConfirmRef.current || handoffState.handoffRef.current) return;
+        if (trash.restoreConfirmRef.current || trash.deleteConfirmRef.current || handoffState.handoffRef.current) return;
         purge.openPurgeConfirm();
       },
       purgeEntryRef: purge.purgeEntryRef,
@@ -4774,13 +5427,19 @@ var __dshSessionTidyBundle__ = (() => {
       onToggleBatchSelectAll: trash.toggleBatchSelectAll,
       onClearSelection: trash.clearSelection,
       onRestore: () => {
-        if (handoffState.handoffRef.current || purge.purgeConfirmRef.current) return;
+        if (handoffState.handoffRef.current || purge.purgeConfirmRef.current || trash.deleteConfirmRef.current) return;
         trash.openRestore();
       },
+      onDelete: () => {
+        if (handoffState.handoffRef.current || purge.purgeConfirmRef.current || trash.restoreConfirmRef.current) return;
+        trash.openDeleteConfirm();
+      },
       restoreEntryRef: trash.restoreEntryRef,
+      deleteEntryRef: trash.deleteEntryRef,
       restoreRefreshRef: trash.restoreRefreshRef,
-      restoreInFlight: trash.restoreInFlight,
+      trashInFlight: trash.trashInFlight,
       restoreNotice: trash.restoreNotice,
+      deleteNotice: trash.deleteNotice,
       restoreReceipt: trash.restoreReceipt,
       restoreRefreshWarning: trash.restoreRefreshWarning,
       restoreHint: trash.restoreHint,
@@ -4873,7 +5532,7 @@ var __dshSessionTidyBundle__ = (() => {
             type: "button",
             ref: handoffState.handoffEntryRef,
             onClick: () => {
-              if (trash.restoreConfirmRef.current || purge.purgeConfirmRef.current) return;
+              if (trash.restoreConfirmRef.current || trash.deleteConfirmRef.current || purge.purgeConfirmRef.current) return;
               handoffState.openHandoff();
             },
             "data-cleanup-send-to-session": "true",
@@ -4914,10 +5573,21 @@ var __dshSessionTidyBundle__ = (() => {
         restoreDialogRef: trash.restoreDialogRef,
         restoreCancelRef: trash.restoreCancelRef,
         restoreConfirmButtonRef: trash.restoreConfirmButtonRef,
-        isSubmitting: trash.isRestoreSubmitting,
+        isSubmitting: trash.isTrashSubmitting,
         onCancel: trash.cancelRestoreConfirm,
         onConfirm: trash.confirmRestore,
         onKeyDown: trash.onRestoreKeyDown
+      }) : null,
+      deleteConfirmId ? renderDeleteConfirmDialog({
+        deleteConfirm: trash.deleteConfirm,
+        deleteInFlight: trash.deleteConfirmBusy,
+        deleteDialogRef: trash.deleteDialogRef,
+        deleteCancelRef: trash.deleteCancelRef,
+        deleteConfirmButtonRef: trash.deleteConfirmButtonRef,
+        isSubmitting: trash.isTrashSubmitting,
+        onCancel: trash.cancelDeleteConfirm,
+        onConfirm: trash.confirmDelete,
+        onKeyDown: trash.onDeleteKeyDown
       }) : null
     );
   }

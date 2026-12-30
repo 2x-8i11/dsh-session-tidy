@@ -22,7 +22,7 @@ import {
   sessionListKey,
   sessionSortDirection,
 } from './sessions.js'
-import { renderHandoffDialog, renderPurgeConfirmDialog, renderRestoreConfirmDialog } from './dialogs.js'
+import { renderDeleteConfirmDialog, renderHandoffDialog, renderPurgeConfirmDialog, renderRestoreConfirmDialog } from './dialogs.js'
 import { useHandoff } from './useHandoff.js'
 import { usePurgeConfirm } from './usePurgeConfirm.js'
 import { useTrash } from './useTrash.js'
@@ -152,7 +152,7 @@ export function Panel(props) {
 
   const { handoffId } = handoffState
   const { purgeConfirmId } = purge
-  const { restoreConfirmId } = trash
+  const { restoreConfirmId, deleteConfirmId } = trash
 
   // While a job runs, tick once a second so the elapsed time is visible:
   // "模型复核中 42s" tells the user it is alive, not that it is stuck.
@@ -433,6 +433,10 @@ export function Panel(props) {
         if (event.key === 'Escape' || event.key === 'Tab') trash.onRestoreKeyDown(event)
         return
       }
+      if (trash.deleteConfirmRef.current) {
+        if (event.key === 'Escape' || event.key === 'Tab') trash.onDeleteKeyDown(event)
+        return
+      }
       if (purge.purgeConfirmRef.current) {
         if (event.key === 'Escape' || event.key === 'Tab') purge.onPurgeConfirmKeyDown(event)
         return
@@ -465,7 +469,7 @@ export function Panel(props) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [open, filterOpen, sortOpen, handoffId, purgeConfirmId, restoreConfirmId])
+  }, [open, filterOpen, sortOpen, handoffId, purgeConfirmId, restoreConfirmId, deleteConfirmId])
 
   // Leaving the sessions tab drops either open menu so it cannot swallow
   // Escape on the detail tab or linger into the next visit.
@@ -743,7 +747,7 @@ export function Panel(props) {
       retry,
       startAnalysis,
       openPurgeConfirm: () => {
-        if (trash.restoreConfirmRef.current || handoffState.handoffRef.current) return
+        if (trash.restoreConfirmRef.current || trash.deleteConfirmRef.current || handoffState.handoffRef.current) return
         purge.openPurgeConfirm()
       },
       purgeEntryRef: purge.purgeEntryRef,
@@ -795,13 +799,19 @@ export function Panel(props) {
       onToggleBatchSelectAll: trash.toggleBatchSelectAll,
       onClearSelection: trash.clearSelection,
       onRestore: () => {
-        if (handoffState.handoffRef.current || purge.purgeConfirmRef.current) return
+        if (handoffState.handoffRef.current || purge.purgeConfirmRef.current || trash.deleteConfirmRef.current) return
         trash.openRestore()
       },
+      onDelete: () => {
+        if (handoffState.handoffRef.current || purge.purgeConfirmRef.current || trash.restoreConfirmRef.current) return
+        trash.openDeleteConfirm()
+      },
       restoreEntryRef: trash.restoreEntryRef,
+      deleteEntryRef: trash.deleteEntryRef,
       restoreRefreshRef: trash.restoreRefreshRef,
-      restoreInFlight: trash.restoreInFlight,
+      trashInFlight: trash.trashInFlight,
       restoreNotice: trash.restoreNotice,
+      deleteNotice: trash.deleteNotice,
       restoreReceipt: trash.restoreReceipt,
       restoreRefreshWarning: trash.restoreRefreshWarning,
       restoreHint: trash.restoreHint,
@@ -867,7 +877,7 @@ export function Panel(props) {
         React.createElement('button', {
           type: 'button', ref: handoffState.handoffEntryRef,
           onClick: () => {
-            if (trash.restoreConfirmRef.current || purge.purgeConfirmRef.current) return
+            if (trash.restoreConfirmRef.current || trash.deleteConfirmRef.current || purge.purgeConfirmRef.current) return
             handoffState.openHandoff()
           },
           'data-cleanup-send-to-session': 'true',
@@ -910,10 +920,23 @@ export function Panel(props) {
         restoreDialogRef: trash.restoreDialogRef,
         restoreCancelRef: trash.restoreCancelRef,
         restoreConfirmButtonRef: trash.restoreConfirmButtonRef,
-        isSubmitting: trash.isRestoreSubmitting,
+        isSubmitting: trash.isTrashSubmitting,
         onCancel: trash.cancelRestoreConfirm,
         onConfirm: trash.confirmRestore,
         onKeyDown: trash.onRestoreKeyDown,
+      })
+      : null,
+    deleteConfirmId
+      ? renderDeleteConfirmDialog({
+        deleteConfirm: trash.deleteConfirm,
+        deleteInFlight: trash.deleteConfirmBusy,
+        deleteDialogRef: trash.deleteDialogRef,
+        deleteCancelRef: trash.deleteCancelRef,
+        deleteConfirmButtonRef: trash.deleteConfirmButtonRef,
+        isSubmitting: trash.isTrashSubmitting,
+        onCancel: trash.cancelDeleteConfirm,
+        onConfirm: trash.confirmDelete,
+        onKeyDown: trash.onDeleteKeyDown,
       })
       : null)
 }

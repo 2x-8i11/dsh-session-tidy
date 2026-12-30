@@ -1,15 +1,18 @@
 import React from 'react'
-import { fetchTrashBatches, restoreTrashBatchRequest } from '../api.js'
+import { deleteTrashBatchRequest, fetchTrashBatches, restoreTrashBatchRequest } from '../api.js'
 import { panelState } from '../store.js'
 import { trapTwoButtonFocus } from './dialogs.js'
-import { restoreSelectionFingerprint, validRestoreReceipt } from './format.js'
+import { restoreSelectionFingerprint, validDeleteReceipt, validRestoreReceipt } from './format.js'
 import {
   buildTrashSelectionView,
   createRestoreSizeCache,
+  deleteValidationNotice,
+  resetRestoreSizeCache,
   restoreHintText,
   restoreValidationNotice,
   toggleRestoreFileSelection,
   toggleRestoreSelectAll,
+  validateDeleteSubmission,
   validateRestoreSubmission,
 } from './restoreSelection.ts'
 import { positionRestoreTooltip, restoreTooltipWidth } from './restoreTooltip.ts'
@@ -31,6 +34,7 @@ export const sortTrashBatches = (batches) => [...(Array.isArray(batches) ? batch
 })
 
 const restoreInvalidNotice = '选择或回收站列表已变化，之前的恢复确认已失效；未恢复或移动任何文件。请重新选择并点击「恢复所选」。'
+const deleteInvalidNotice = '选择或回收站列表已变化，之前的永久删除确认已失效；未删除任何文件。请重新选择并点击「永久删除所选」。'
 const RESTORE_HINT_CLOSE_DELAY_MS = 150
 const RESTORE_HINT_SWITCH_DELAY_MS = 150
 
@@ -88,16 +92,19 @@ export function useTrash({ open, opening, tab }) {
   const [expanded, setExpanded] = React.useState(() => new Set())
   const [selection, setSelection] = React.useState(() => ({ batchId: null, paths: new Set() }))
   const [restoreConfirm, setRestoreConfirm] = React.useState(null)
-  const [restoreInFlight, setRestoreInFlight] = React.useState(false)
+  const [deleteConfirm, setDeleteConfirm] = React.useState(null)
+  const [operationInFlight, setOperationInFlight] = React.useState(false)
   const [restoreReceipt, setRestoreReceipt] = React.useState(null)
   const [restoreNotice, setRestoreNotice] = React.useState(null)
+  const [deleteNotice, setDeleteNotice] = React.useState(null)
   const [restoreRefreshWarning, setRestoreRefreshWarning] = React.useState(null)
   const [restoreHint, setRestoreHint] = React.useState(null)
 
   const trashRun = React.useRef(0)
   const lifecycle = React.useRef({ open: false, opening: null, tab: 'current' })
   const restoreConfirmRef = React.useRef(null)
-  const restoreSubmittingRef = React.useRef(false)
+  const deleteConfirmRef = React.useRef(null)
+  const trashSubmittingRef = React.useRef(false)
   const restoreCancelRef = React.useRef(null)
   const restoreConfirmButtonRef = React.useRef(null)
   const restoreEntryRef = React.useRef(null)
@@ -105,8 +112,14 @@ export function useTrash({ open, opening, tab }) {
   const restoreDialogRef = React.useRef(null)
   const restoreWasOpenRef = React.useRef(false)
   const restoreFocusRef = React.useRef(null)
+  const deleteCancelRef = React.useRef(null)
+  const deleteConfirmButtonRef = React.useRef(null)
+  const deleteEntryRef = React.useRef(null)
+  const deleteDialogRef = React.useRef(null)
+  const deleteWasOpenRef = React.useRef(false)
+  const deleteFocusRef = React.useRef(null)
   const restoreSeq = React.useRef(0)
-  const restoreAttemptSeq = React.useRef(0)
+  const trashAttemptSeq = React.useRef(0)
   const listRef = React.useRef(list)
   listRef.current = list
   const selectionRef = React.useRef(selection)
@@ -139,18 +152,21 @@ export function useTrash({ open, opening, tab }) {
     batchId: selection.batchId,
     root: selectedBatch ? selectedBatch.root : null,
     createdAt: selectedBatch ? selectedBatch.createdAt : null,
+    revision: selectedBatch && typeof selectedBatch.revision === 'string' ? selectedBatch.revision : null,
+    revisionValid: selectionView.revisionValid,
     paths: selectedPathsList,
     selectionKey: restoreSelectionFingerprint(selection.batchId, selectedBatch ? selectedBatch.root : null, selectedPathsList),
     generation: Number.isFinite(list.generation) ? list.generation : 0,
     count: selectedPathsList.length,
     bytes: selectedBytes,
     requestBytes,
+    deleteRequestBytes: selectionView.deleteRequestBytes,
   }
   const snapshotRef = React.useRef(snapshot)
   snapshotRef.current = snapshot
 
   const restoreSubmitting = Boolean(restoreConfirm && restoreConfirmRef.current
-    && restoreConfirm.id === restoreConfirmRef.current.id && restoreSubmittingRef.current)
+    && restoreConfirm.id === restoreConfirmRef.current.id && trashSubmittingRef.current)
   const restoreLive = Boolean(restoreConfirm && restoreConfirmRef.current
     && restoreConfirm.id === restoreConfirmRef.current.id
     && panelState.open && panelState.opening === restoreConfirm.opening
@@ -167,6 +183,26 @@ export function useTrash({ open, opening, tab }) {
       && snapshot.paths.join('\n') === restoreConfirm.paths.join('\n')
     )))
   const restoreConfirmId = restoreLive ? restoreConfirm.id : null
+  const deleteSubmitting = Boolean(deleteConfirm && deleteConfirmRef.current
+    && deleteConfirm.id === deleteConfirmRef.current.id && trashSubmittingRef.current)
+  const deleteLive = Boolean(deleteConfirm && deleteConfirmRef.current
+    && deleteConfirm.id === deleteConfirmRef.current.id
+    && panelState.open && panelState.opening === deleteConfirm.opening
+    && open && opening === deleteConfirm.opening && tab === 'trash'
+    && (deleteSubmitting || (
+      snapshot.batchId === deleteConfirm.batchId
+      && snapshot.root === deleteConfirm.root
+      && snapshot.createdAt === deleteConfirm.createdAt
+      && snapshot.revision === deleteConfirm.revision
+      && snapshot.selectionKey === deleteConfirm.selectionKey
+      && snapshot.generation === deleteConfirm.generation
+      && snapshot.count === deleteConfirm.count
+      && snapshot.bytes === deleteConfirm.bytes
+      && snapshot.requestBytes === deleteConfirm.requestBytes
+      && snapshot.deleteRequestBytes === deleteConfirm.deleteRequestBytes
+      && snapshot.paths.join('\n') === deleteConfirm.paths.join('\n')
+    )))
+  const deleteConfirmId = deleteLive ? deleteConfirm.id : null
   const restoreHintHasMeasuredHeight = Boolean(restoreHint
     && restoreHint.measuredHeight !== null && restoreHint.measuredHeight !== undefined)
   const restoreHintPlacement = restoreHint
@@ -389,10 +425,7 @@ export function useTrash({ open, opening, tab }) {
     setRestoreRefreshWarning(null)
     dismissRestoreHint()
     const cache = restoreSizeCacheRef.current
-    if (cache) {
-      cache.emptyBodies.clear()
-      cache.serializedPaths.clear()
-    }
+    if (cache) resetRestoreSizeCache(cache)
     setList((previous) => ({
       ...emptyTrashList(),
       status: 'loading',
@@ -434,10 +467,7 @@ export function useTrash({ open, opening, tab }) {
     const run = ++trashRun.current
     dismissRestoreHint()
     const cache = restoreSizeCacheRef.current
-    if (cache) {
-      cache.emptyBodies.clear()
-      cache.serializedPaths.clear()
-    }
+    if (cache) resetRestoreSizeCache(cache)
     try {
       const data = await fetchTrashBatches()
       if (trashRun.current !== run) return
@@ -513,7 +543,7 @@ export function useTrash({ open, opening, tab }) {
 
   const openRestore = React.useCallback(() => {
     if (!panelState.open) return
-    if (restoreConfirmRef.current || restoreSubmittingRef.current) return
+    if (restoreConfirmRef.current || deleteConfirmRef.current || trashSubmittingRef.current) return
     const current = snapshotRef.current
     if (!current.open || current.tab !== 'trash' || current.opening !== panelState.opening) return
     if (!current.batchId || current.count === 0 || !current.root || typeof current.createdAt !== 'string') return
@@ -552,21 +582,23 @@ export function useTrash({ open, opening, tab }) {
     restoreConfirmRef.current = descriptor
     setRestoreConfirm(descriptor)
     setRestoreNotice(null)
+    setDeleteNotice(null)
     restoreFocusRef.current = null
   }, [dismissRestoreHint])
 
   const cancelRestoreConfirm = React.useCallback(() => {
-    if (!restoreConfirmRef.current || restoreSubmittingRef.current) return
+    if (!restoreConfirmRef.current || trashSubmittingRef.current) return
     restoreFocusRef.current = 'restore'
     restoreConfirmRef.current = null
     setRestoreConfirm(null)
   }, [])
 
-  const isRestoreSubmitting = React.useCallback(() => Boolean(restoreSubmittingRef.current), [])
+  const isTrashSubmitting = React.useCallback(() => Boolean(trashSubmittingRef.current), [])
+  const isRestoreSubmitting = isTrashSubmitting
 
   const onRestoreKeyDown = React.useCallback((event) => {
     if (!event || !restoreConfirmRef.current) return
-    const busy = Boolean(restoreSubmittingRef.current)
+    const busy = Boolean(trashSubmittingRef.current)
     if (event.key === 'Escape') {
       if (event.preventDefault) event.preventDefault()
       if (event.stopPropagation) event.stopPropagation()
@@ -578,10 +610,87 @@ export function useTrash({ open, opening, tab }) {
     }
   }, [cancelRestoreConfirm])
 
+  const openDeleteConfirm = React.useCallback(() => {
+    if (!panelState.open) return
+    if (restoreConfirmRef.current || deleteConfirmRef.current || trashSubmittingRef.current) return
+    const current = snapshotRef.current
+    if (!current.open || current.tab !== 'trash' || current.opening !== panelState.opening) return
+    if (!current.batchId || current.count === 0 || !current.root || typeof current.createdAt !== 'string') return
+    dismissRestoreHint()
+    const currentBatches = listRef.current && Array.isArray(listRef.current.batches) ? listRef.current.batches : []
+    const batch = currentBatches.find((item) => Boolean(item) && item.batchId === current.batchId) || null
+    const revision = batch && typeof batch.revision === 'string' ? batch.revision : null
+    const requestRevision = typeof current.revision === 'string' ? current.revision : ''
+    const validation = validateDeleteSubmission({
+      selectionBatchId: selectionRef.current.batchId,
+      selectionPaths: Array.from(selectionRef.current.paths),
+      batchId: batch ? batch.batchId : null,
+      root: batch ? batch.root : null,
+      revision,
+      batchFiles: batch && Array.isArray(batch.files) ? batch.files : [],
+      request: { batchId: current.batchId, root: current.root, paths: current.paths, revision: requestRevision },
+      snapshot: { batchId: current.batchId, root: current.root, paths: current.paths, revision: requestRevision },
+    })
+    if (!validation.ok) {
+      deleteConfirmRef.current = null
+      setDeleteConfirm(null)
+      setDeleteNotice(deleteValidationNotice(validation.reason))
+      return
+    }
+    const batchFiles = batch && Array.isArray(batch.files) ? batch.files : []
+    const sizeByPath = new Map()
+    for (const file of batchFiles) {
+      if (file && typeof file.path === 'string') sizeByPath.set(file.path, Number(file.size) || 0)
+    }
+    restoreSeq.current += 1
+    const descriptor = {
+      id: restoreSeq.current,
+      opening: current.opening,
+      batchId: current.batchId,
+      root: current.root,
+      createdAt: current.createdAt,
+      revision,
+      paths: [...current.paths],
+      sizes: current.paths.map((path) => sizeByPath.get(path) || 0),
+      selectionKey: current.selectionKey,
+      generation: current.generation,
+      count: current.count,
+      bytes: current.bytes,
+      requestBytes: current.requestBytes,
+      deleteRequestBytes: current.deleteRequestBytes,
+    }
+    deleteConfirmRef.current = descriptor
+    setDeleteConfirm(descriptor)
+    setDeleteNotice(null)
+    setRestoreNotice(null)
+    deleteFocusRef.current = null
+  }, [dismissRestoreHint])
+
+  const cancelDeleteConfirm = React.useCallback(() => {
+    if (!deleteConfirmRef.current || trashSubmittingRef.current) return
+    deleteFocusRef.current = 'delete'
+    deleteConfirmRef.current = null
+    setDeleteConfirm(null)
+  }, [])
+
+  const onDeleteKeyDown = React.useCallback((event) => {
+    if (!event || !deleteConfirmRef.current) return
+    const busy = Boolean(trashSubmittingRef.current)
+    if (event.key === 'Escape') {
+      if (event.preventDefault) event.preventDefault()
+      if (event.stopPropagation) event.stopPropagation()
+      if (!busy) cancelDeleteConfirm()
+      return
+    }
+    if (event.key === 'Tab') {
+      trapTwoButtonFocus(event, deleteCancelRef, deleteConfirmButtonRef, busy)
+    }
+  }, [cancelDeleteConfirm])
+
   const confirmRestore = React.useCallback(async (descriptor) => {
     const current = restoreConfirmRef.current
     if (!descriptor || !current || current.id !== descriptor.id) return
-    if (restoreSubmittingRef.current) return
+    if (trashSubmittingRef.current) return
     const live = snapshotRef.current
     const matches = panelState.open && live.open && live.opening === descriptor.opening
       && descriptor.opening === panelState.opening && live.tab === 'trash'
@@ -614,14 +723,15 @@ export function useTrash({ open, opening, tab }) {
       setRestoreNotice(restoreValidationNotice(validation.reason))
       return
     }
-    restoreSubmittingRef.current = true
-    const attempt = ++restoreAttemptSeq.current
-    setRestoreInFlight(true)
+    trashSubmittingRef.current = true
+    const attempt = ++trashAttemptSeq.current
+    setOperationInFlight(true)
     setRestoreReceipt(null)
     setRestoreRefreshWarning(null)
+    setDeleteNotice(null)
     const isCurrentAttempt = () => panelState.open
       && panelState.opening === descriptor.opening
-      && restoreAttemptSeq.current === attempt
+      && trashAttemptSeq.current === attempt
       && snapshotRef.current.open === true
       && snapshotRef.current.opening === descriptor.opening
       && snapshotRef.current.tab === 'trash'
@@ -638,6 +748,7 @@ export function useTrash({ open, opening, tab }) {
           const state = data.pending === true ? 'pending'
             : data.restored.length > 0 ? (data.failed.length === 0 ? 'success' : 'partial') : 'failed'
           nextReceipt = {
+            kind: 'restore',
             state,
             batchId: descriptor.batchId,
             restored: data.restored.map(({ path: p, to }) => ({ path: p, to })),
@@ -645,6 +756,7 @@ export function useTrash({ open, opening, tab }) {
           }
         } else {
           nextReceipt = {
+            kind: 'restore',
             state: 'unknown',
             batchId: descriptor.batchId,
             restored: [],
@@ -656,6 +768,7 @@ export function useTrash({ open, opening, tab }) {
         if (!isCurrentAttempt()) return
         if (error && error.status === 413) {
           nextReceipt = {
+            kind: 'restore',
             state: 'rejected',
             tooLarge: true,
             batchId: descriptor.batchId,
@@ -665,6 +778,7 @@ export function useTrash({ open, opening, tab }) {
           }
         } else if (error && (error.status === 400 || error.status === 409)) {
           nextReceipt = {
+            kind: 'restore',
             state: 'rejected',
             batchId: descriptor.batchId,
             restored: [],
@@ -673,6 +787,7 @@ export function useTrash({ open, opening, tab }) {
           }
         } else {
           nextReceipt = {
+            kind: 'restore',
             state: 'unknown',
             batchId: descriptor.batchId,
             restored: [],
@@ -685,17 +800,180 @@ export function useTrash({ open, opening, tab }) {
       restoreFocusRef.current = 'refresh'
       setRestoreConfirm(null)
       setRestoreNotice(null)
+      setDeleteNotice(null)
       setRestoreReceipt(nextReceipt)
       setRestoreRefreshWarning(null)
       setSelection({ batchId: null, paths: new Set() })
       void refreshAfterRestore()
     } finally {
-      if (restoreAttemptSeq.current === attempt) {
-        restoreSubmittingRef.current = false
-        setRestoreInFlight(false)
+      if (trashAttemptSeq.current === attempt) {
+        trashSubmittingRef.current = false
+        setOperationInFlight(false)
         if (restoreConfirmRef.current && restoreConfirmRef.current.id === descriptor.id) {
           restoreConfirmRef.current = null
           setRestoreConfirm(null)
+        }
+      }
+    }
+  }, [refreshAfterRestore])
+
+  const confirmDelete = React.useCallback(async (descriptor) => {
+    const current = deleteConfirmRef.current
+    if (!descriptor || !current || current.id !== descriptor.id) return
+    if (trashSubmittingRef.current) return
+    const live = snapshotRef.current
+    const matches = panelState.open && live.open && live.opening === descriptor.opening
+      && descriptor.opening === panelState.opening && live.tab === 'trash'
+      && live.batchId === descriptor.batchId && live.root === descriptor.root
+      && live.createdAt === descriptor.createdAt && live.revision === descriptor.revision
+      && live.selectionKey === descriptor.selectionKey
+      && live.generation === descriptor.generation && live.count === descriptor.count
+      && live.bytes === descriptor.bytes && live.requestBytes === descriptor.requestBytes
+      && live.deleteRequestBytes === descriptor.deleteRequestBytes
+      && live.paths.length === descriptor.paths.length
+      && live.paths.every((relative, index) => relative === descriptor.paths[index])
+    if (!matches) {
+      deleteConfirmRef.current = null
+      setDeleteConfirm(null)
+      setDeleteNotice(deleteInvalidNotice)
+      return
+    }
+    const currentBatches = listRef.current && Array.isArray(listRef.current.batches) ? listRef.current.batches : []
+    const batch = currentBatches.find((item) => Boolean(item) && item.batchId === descriptor.batchId) || null
+    const batchRevision = batch && typeof batch.revision === 'string' ? batch.revision : null
+    const validation = validateDeleteSubmission({
+      selectionBatchId: selectionRef.current.batchId,
+      selectionPaths: Array.from(selectionRef.current.paths),
+      batchId: batch ? batch.batchId : null,
+      root: batch ? batch.root : null,
+      revision: batchRevision,
+      batchFiles: batch && Array.isArray(batch.files) ? batch.files : [],
+      request: { batchId: descriptor.batchId, root: descriptor.root, paths: descriptor.paths, revision: descriptor.revision },
+      snapshot: { batchId: live.batchId, root: live.root, paths: live.paths, revision: live.revision },
+    })
+    if (!validation.ok) {
+      deleteConfirmRef.current = null
+      setDeleteConfirm(null)
+      setDeleteNotice(deleteValidationNotice(validation.reason))
+      return
+    }
+    const batchFiles = batch && Array.isArray(batch.files) ? batch.files : []
+    const sizeByPath = new Map()
+    for (const file of batchFiles) {
+      if (file && typeof file.path === 'string') sizeByPath.set(file.path, Number(file.size) || 0)
+    }
+    if (!descriptor.paths.every((path, index) => sizeByPath.get(path) === descriptor.sizes[index])) {
+      deleteConfirmRef.current = null
+      setDeleteConfirm(null)
+      setDeleteNotice(deleteValidationNotice('snapshot-mismatch'))
+      return
+    }
+    trashSubmittingRef.current = true
+    const attempt = ++trashAttemptSeq.current
+    setOperationInFlight(true)
+    setRestoreReceipt(null)
+    setRestoreRefreshWarning(null)
+    setRestoreNotice(null)
+    const isCurrentAttempt = () => panelState.open
+      && panelState.opening === descriptor.opening
+      && trashAttemptSeq.current === attempt
+      && snapshotRef.current.open === true
+      && snapshotRef.current.opening === descriptor.opening
+      && snapshotRef.current.tab === 'trash'
+    try {
+      let nextReceipt
+      try {
+        const data = await deleteTrashBatchRequest({
+          batchId: descriptor.batchId,
+          root: descriptor.root,
+          paths: descriptor.paths,
+          revision: descriptor.revision,
+        })
+        if (!isCurrentAttempt()) return
+        const expectedSizes = new Map(descriptor.paths.map((path, index) => [path, descriptor.sizes[index]]))
+        if (validDeleteReceipt(data, descriptor.batchId, descriptor.paths, expectedSizes)) {
+          const deleted = data.deleted.map(({ path: p, size }) => ({ path: p, size }))
+          const failed = data.failed.map(({ path: p, error }) => ({ path: p, error }))
+          const pending = data.pending.map(({ path: p, error }) => ({ path: p, error }))
+          const state = pending.length > 0 ? 'pending'
+            : deleted.length === descriptor.paths.length && failed.length === 0 ? 'success'
+              : deleted.length > 0 ? 'partial' : 'failed'
+          nextReceipt = {
+            kind: 'delete',
+            state,
+            batchId: descriptor.batchId,
+            deleted,
+            failed,
+            pending,
+            freedBytes: data.freedBytes,
+          }
+        } else {
+          nextReceipt = {
+            kind: 'delete',
+            state: 'unknown',
+            batchId: descriptor.batchId,
+            deleted: [],
+            failed: [],
+            pending: [],
+            freedBytes: 0,
+            error: 'invalid response',
+          }
+        }
+      } catch (error) {
+        if (!isCurrentAttempt()) return
+        const message = error && typeof error.message === 'string' ? error.message : String(error)
+        if (error && error.status === 413) {
+          nextReceipt = {
+            kind: 'delete',
+            state: 'rejected',
+            tooLarge: true,
+            batchId: descriptor.batchId,
+            deleted: [],
+            failed: [],
+            pending: [],
+            freedBytes: 0,
+            error: message,
+          }
+        } else if (error && (error.status === 400 || error.status === 409)) {
+          nextReceipt = {
+            kind: 'delete',
+            state: 'rejected',
+            batchId: descriptor.batchId,
+            deleted: [],
+            failed: [],
+            pending: [],
+            freedBytes: 0,
+            error: message,
+          }
+        } else {
+          nextReceipt = {
+            kind: 'delete',
+            state: 'unknown',
+            batchId: descriptor.batchId,
+            deleted: [],
+            failed: [],
+            pending: [],
+            freedBytes: 0,
+            error: message,
+          }
+        }
+      }
+      deleteConfirmRef.current = null
+      deleteFocusRef.current = 'refresh'
+      setDeleteConfirm(null)
+      setDeleteNotice(null)
+      setRestoreNotice(null)
+      setRestoreReceipt(nextReceipt)
+      setRestoreRefreshWarning(null)
+      setSelection({ batchId: null, paths: new Set() })
+      void refreshAfterRestore()
+    } finally {
+      if (trashAttemptSeq.current === attempt) {
+        trashSubmittingRef.current = false
+        setOperationInFlight(false)
+        if (deleteConfirmRef.current && deleteConfirmRef.current.id === descriptor.id) {
+          deleteConfirmRef.current = null
+          setDeleteConfirm(null)
         }
       }
     }
@@ -709,19 +987,20 @@ export function useTrash({ open, opening, tab }) {
     if (changed) {
       trashRun.current += 1
       const cache = restoreSizeCacheRef.current
-      if (cache) {
-        cache.emptyBodies.clear()
-        cache.serializedPaths.clear()
-      }
+      if (cache) resetRestoreSizeCache(cache)
       setList(emptyTrashList())
       setExpanded(new Set())
       setSelection({ batchId: null, paths: new Set() })
       restoreConfirmRef.current = null
       setRestoreConfirm(null)
+      deleteConfirmRef.current = null
+      setDeleteConfirm(null)
       setRestoreReceipt(null)
       setRestoreNotice(null)
+      setDeleteNotice(null)
       setRestoreRefreshWarning(null)
       restoreFocusRef.current = null
+      deleteFocusRef.current = null
     }
     if (!open) return
     if (tab === 'trash' && (changed || previous.tab !== 'trash')) void refresh()
@@ -730,13 +1009,24 @@ export function useTrash({ open, opening, tab }) {
   React.useEffect(() => {
     if (!restoreConfirm || restoreLive) return
     if (restoreConfirmRef.current && restoreConfirmRef.current.id !== restoreConfirm.id) return
-    if (restoreSubmittingRef.current) return
+    if (trashSubmittingRef.current) return
     if (!open || panelState.opening !== restoreConfirm.opening) return
     restoreFocusRef.current = tab === 'trash' ? 'restore' : null
     restoreConfirmRef.current = null
     setRestoreConfirm(null)
     setRestoreNotice(restoreInvalidNotice)
   }, [restoreConfirmId, restoreLive, open, tab, restoreConfirm])
+
+  React.useEffect(() => {
+    if (!deleteConfirm || deleteLive) return
+    if (deleteConfirmRef.current && deleteConfirmRef.current.id !== deleteConfirm.id) return
+    if (trashSubmittingRef.current) return
+    if (!open || panelState.opening !== deleteConfirm.opening) return
+    deleteFocusRef.current = tab === 'trash' ? 'delete' : null
+    deleteConfirmRef.current = null
+    setDeleteConfirm(null)
+    setDeleteNotice(deleteInvalidNotice)
+  }, [deleteConfirmId, deleteLive, open, tab, deleteConfirm])
 
   React.useEffect(() => {
     if (restoreConfirmId) {
@@ -762,6 +1052,30 @@ export function useTrash({ open, opening, tab }) {
     }
   }, [restoreConfirmId])
 
+  React.useEffect(() => {
+    if (deleteConfirmId) {
+      deleteWasOpenRef.current = true
+      const node = deleteCancelRef.current
+      if (node && typeof node.focus === 'function') node.focus()
+      return
+    }
+    if (!deleteWasOpenRef.current) return
+    deleteWasOpenRef.current = false
+    const target = deleteFocusRef.current
+    deleteFocusRef.current = null
+    if (target === 'refresh') {
+      if (open && tab === 'trash') {
+        const node = restoreRefreshRef.current
+        if (node && typeof node.focus === 'function') node.focus()
+      }
+      return
+    }
+    if (target === 'delete') {
+      const node = deleteEntryRef.current
+      if (node && typeof node.focus === 'function') node.focus()
+    }
+  }, [deleteConfirmId])
+
   return {
     list,
     expanded,
@@ -777,9 +1091,14 @@ export function useTrash({ open, opening, tab }) {
     restoreConfirm,
     restoreConfirmId,
     restoreConfirmBusy: restoreSubmitting,
-    restoreInFlight,
+    deleteConfirm,
+    deleteConfirmId,
+    deleteConfirmBusy: deleteSubmitting,
+    trashInFlight: operationInFlight,
+    restoreInFlight: operationInFlight,
     restoreReceipt,
     restoreNotice,
+    deleteNotice,
     restoreRefreshWarning,
     restoreHint: restoreHintView,
     restoreHintRef,
@@ -790,15 +1109,25 @@ export function useTrash({ open, opening, tab }) {
     onHintEnter: cancelRestoreHintTimers,
     onRestoreHintKeyDown,
     restoreConfirmRef,
+    deleteConfirmRef,
     restoreCancelRef,
     restoreConfirmButtonRef,
     restoreEntryRef,
     restoreRefreshRef,
     restoreDialogRef,
+    deleteCancelRef,
+    deleteConfirmButtonRef,
+    deleteEntryRef,
+    deleteDialogRef,
     openRestore,
     cancelRestoreConfirm,
     confirmRestore,
     onRestoreKeyDown,
+    openDeleteConfirm,
+    cancelDeleteConfirm,
+    confirmDelete,
+    onDeleteKeyDown,
+    isTrashSubmitting,
     isRestoreSubmitting,
   }
 }

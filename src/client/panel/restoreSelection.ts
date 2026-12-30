@@ -11,6 +11,7 @@ export interface TrashBatchInput {
   readonly batchId: string
   readonly root: string
   readonly createdAt?: string
+  readonly revision?: string
   readonly files?: readonly TrashFile[]
 }
 
@@ -20,6 +21,10 @@ export interface RestoreRequest {
   readonly paths: readonly string[]
 }
 
+export interface DeleteRequest extends RestoreRequest {
+  readonly revision: string
+}
+
 export interface RestoreSelectionState {
   readonly batchId: string | null
   readonly paths: ReadonlySet<string>
@@ -27,11 +32,12 @@ export interface RestoreSelectionState {
 
 export interface RestoreSizeCache {
   readonly emptyBodies: Map<string, number>
+  readonly emptyDeleteBodies: Map<string, number>
   readonly serializedPaths: Map<string, number>
 }
 
 export function createRestoreSizeCache(): RestoreSizeCache {
-  return { emptyBodies: new Map(), serializedPaths: new Map() }
+  return { emptyBodies: new Map(), emptyDeleteBodies: new Map(), serializedPaths: new Map() }
 }
 
 const encoder = new TextEncoder()
@@ -53,6 +59,7 @@ export function serializedPathBytes(path: string, cache?: RestoreSizeCache): num
 export function resetRestoreSizeCache(cache?: RestoreSizeCache): void {
   const target = cache || defaultCache
   target.emptyBodies.clear()
+  target.emptyDeleteBodies.clear()
   target.serializedPaths.clear()
 }
 
@@ -72,6 +79,36 @@ export function requestBodyBytes(request: RestoreRequest): number {
 
 export function selectionRequestBytes(batchId: string, root: string, paths: readonly string[], cache?: RestoreSizeCache): number {
   const empty = emptyRequestBodyBytes(batchId, root, cache)
+  if (paths.length === 0) return empty
+  let bytes = empty
+  for (const path of paths) bytes += serializedPathBytes(path, cache)
+  return bytes + (paths.length - 1)
+}
+
+export const TRASH_REVISION_PATTERN = /^[0-9a-f]{64}$/
+
+export function isTrashRevision(value: unknown): value is string {
+  return typeof value === 'string' && TRASH_REVISION_PATTERN.test(value)
+}
+
+export function emptyDeleteRequestBodyBytes(batchId: string, root: string, revision: string, cache?: RestoreSizeCache): number {
+  const store = cache ? cache.emptyDeleteBodies : defaultCache.emptyDeleteBodies
+  const key = JSON.stringify([batchId, root, revision])
+  const hit = store.get(key)
+  if (hit !== undefined) return hit
+  const bytes = utf8Length(JSON.stringify({ batchId, root, paths: [], revision }))
+  store.set(key, bytes)
+  return bytes
+}
+
+export function selectionDeleteRequestBytes(
+  batchId: string,
+  root: string,
+  paths: readonly string[],
+  revision: string,
+  cache?: RestoreSizeCache,
+): number {
+  const empty = emptyDeleteRequestBodyBytes(batchId, root, revision, cache)
   if (paths.length === 0) return empty
   let bytes = empty
   for (const path of paths) bytes += serializedPathBytes(path, cache)
@@ -172,12 +209,16 @@ export interface BatchSelectionState {
 export interface TrashSelectionView {
   readonly selectedBatchId: string | null
   readonly selectedBatch: TrashBatchInput | null
+  readonly selectedRevision: string | null
   readonly selectedPaths: readonly string[]
   readonly selectedCount: number
   readonly selectedBytes: number
   readonly requestBytes: number
   readonly requestLimit: number
   readonly requestAllowed: boolean
+  readonly revisionValid: boolean
+  readonly deleteRequestBytes: number
+  readonly deleteRequestAllowed: boolean
   readonly batches: ReadonlyMap<string, BatchSelectionState>
   readonly selectedBatchState: BatchSelectionState | null
   readonly summaryLimitHint: boolean
@@ -277,15 +318,24 @@ export function buildTrashSelectionView(input: TrashSelectionViewInput): TrashSe
   }
   const selectedBatchState = selectedBatch ? states.get(selectedBatch.batchId) || null : null
   const selectedBytes = selectedFiles.reduce((total, file) => total + (Number(file.size) || 0), 0)
+  const selectedRevision = selectedBatch && typeof selectedBatch.revision === 'string' ? selectedBatch.revision : null
+  const revisionValid = isTrashRevision(selectedRevision)
+  const deleteRequestBytes = selectedBatch && revisionValid && selectedRevision !== null
+    ? selectionDeleteRequestBytes(selectedBatch.batchId, selectedBatch.root, selectedPaths, selectedRevision, cache)
+    : 0
   return {
     selectedBatchId: input.selectedBatchId,
     selectedBatch,
+    selectedRevision,
     selectedPaths,
     selectedCount: selectedPaths.length,
     selectedBytes,
     requestBytes: metrics.bytes,
     requestLimit: RESTORE_REQUEST_LIMIT,
     requestAllowed: metrics.allowed,
+    revisionValid,
+    deleteRequestBytes,
+    deleteRequestAllowed: revisionValid && selectedPaths.length > 0 && deleteRequestBytes <= RESTORE_REQUEST_LIMIT,
     batches: states,
     selectedBatchState,
     summaryLimitHint: Boolean(selectedBatchState && selectedBatchState.hasLimitBlockedUnselected),
@@ -415,4 +465,94 @@ export function restoreValidationNotice(reason: RestoreValidationReason | null):
     return '当前选择包含路径无法安全显示的文件，无法提交恢复；未恢复或移动任何文件。请重新选择。'
   }
   return '当前选择与恢复确认不一致或已发生变化，之前的确认已失效；未恢复或移动任何文件。请重新选择并点击「恢复所选」。'
+}
+
+export type DeleteValidationReason =
+  | 'empty'
+  | 'batch-mismatch'
+  | 'revision-mismatch'
+  | 'selection-mismatch'
+  | 'snapshot-mismatch'
+  | 'path-not-in-batch'
+  | 'path-unavailable'
+  | 'duplicate-path'
+  | 'too-large'
+
+export interface DeleteSubmissionValidationInput {
+  readonly selectionBatchId: string | null
+  readonly selectionPaths: readonly string[]
+  readonly batchId: string | null
+  readonly root: string | null
+  readonly revision: string | null
+  readonly batchFiles: readonly TrashFile[]
+  readonly request: DeleteRequest | null | undefined
+  readonly snapshot?: DeleteRequest | null
+}
+
+export interface DeleteSubmissionValidation {
+  readonly ok: boolean
+  readonly reason: DeleteValidationReason | null
+  readonly bytes: number
+}
+
+export const DELETE_TOO_LARGE_NOTICE = '永久删除请求内容过大，未删除任何文件。\n请减少勾选数量后重试。'
+
+export function validateDeleteSubmission(input: DeleteSubmissionValidationInput): DeleteSubmissionValidation {
+  const request = input.request
+  const requestPaths = request && Array.isArray(request.paths) ? request.paths : []
+  const rawBytes = request && typeof request.batchId === 'string' && typeof request.root === 'string'
+    ? (typeof request.revision === 'string'
+      ? utf8Length(JSON.stringify({ batchId: request.batchId, root: request.root, paths: requestPaths, revision: request.revision }))
+      : requestBodyBytes({ batchId: request.batchId, root: request.root, paths: requestPaths }))
+    : 0
+  if (!input.batchId || !input.root || input.selectionBatchId !== input.batchId
+    || !request || request.batchId !== input.batchId || request.root !== input.root) {
+    return { ok: false, reason: 'batch-mismatch', bytes: rawBytes }
+  }
+  if (!isTrashRevision(input.revision) || !isTrashRevision(request.revision) || request.revision !== input.revision) {
+    return { ok: false, reason: 'revision-mismatch', bytes: rawBytes }
+  }
+  const selectionPaths = Array.isArray(input.selectionPaths) ? input.selectionPaths : []
+  if (selectionPaths.length === 0 || requestPaths.length === 0) return { ok: false, reason: 'empty', bytes: rawBytes }
+  const selectedSet = new Set(selectionPaths)
+  const requestSet = new Set(requestPaths)
+  if (selectedSet.size !== selectionPaths.length || requestSet.size !== requestPaths.length) {
+    return { ok: false, reason: 'duplicate-path', bytes: rawBytes }
+  }
+  if (input.snapshot) {
+    const snapshot = input.snapshot
+    const snapshotPaths = Array.isArray(snapshot.paths) ? snapshot.paths : []
+    if (snapshot.batchId !== request.batchId || snapshot.root !== request.root
+      || snapshot.revision !== request.revision
+      || snapshotPaths.length !== requestPaths.length
+      || !snapshotPaths.every((path, index) => path === requestPaths[index])) {
+      return { ok: false, reason: 'snapshot-mismatch', bytes: rawBytes }
+    }
+  }
+  if (selectedSet.size !== requestSet.size || !requestPaths.every((path) => selectedSet.has(path))) {
+    return { ok: false, reason: 'selection-mismatch', bytes: rawBytes }
+  }
+  const batchFiles = Array.isArray(input.batchFiles) ? input.batchFiles : []
+  const batchPathSet = new Set(batchFiles
+    .filter((file) => Boolean(file) && typeof file === 'object' && typeof file.path === 'string')
+    .map((file) => file.path))
+  for (const path of requestPaths) {
+    if (typeof path !== 'string' || !isRestorePathDisplayable(path)) return { ok: false, reason: 'path-unavailable', bytes: rawBytes }
+    if (!batchPathSet.has(path)) return { ok: false, reason: 'path-not-in-batch', bytes: rawBytes }
+  }
+  if (rawBytes > RESTORE_REQUEST_LIMIT) return { ok: false, reason: 'too-large', bytes: rawBytes }
+  return { ok: true, reason: null, bytes: rawBytes }
+}
+
+export function deleteValidationNotice(reason: DeleteValidationReason | null): string {
+  if (reason === 'too-large') {
+    return '当前选择超过单次永久删除请求的大小限制（64 KiB），无法提交永久删除；未删除任何文件。请减少勾选数量后重试。'
+  }
+  if (reason === 'path-unavailable') {
+    return '当前选择包含路径无法安全显示的文件，无法提交永久删除；未删除任何文件。请重新选择。'
+  }
+  if (reason === 'revision-mismatch') {
+    return '回收站批次版本缺失或已失效，无法提交永久删除；未删除任何文件。请刷新后重新选择并点击「永久删除所选」。'
+  }
+  return '当前选择或回收站列表已变化，之前的永久删除确认已失效；未删除任何文件。请重新选择并点击「永久删除所选」。'
 }

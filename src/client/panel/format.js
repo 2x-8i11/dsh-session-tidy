@@ -48,6 +48,44 @@ export function validRestoreReceipt(receipt, batchId, requestedPaths) {
   return true
 }
 
+export function validDeleteReceipt(receipt, batchId, requestedPaths, expectedSizes) {
+  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return false
+  if (receipt.batchId !== batchId) return false
+  if (!Array.isArray(receipt.deleted) || !Array.isArray(receipt.failed) || !Array.isArray(receipt.pending)) return false
+  const requested = new Set(Array.isArray(requestedPaths) ? requestedPaths : [])
+  if (requested.size === 0) return false
+  const sizes = expectedSizes instanceof Map ? expectedSizes : null
+  if (!sizes || sizes.size !== requested.size) return false
+  const seen = new Set()
+  const claim = (item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+    if (typeof item.path !== 'string' || displayRelativePath(item.path) === null) return false
+    if (!requested.has(item.path) || seen.has(item.path)) return false
+    seen.add(item.path)
+    return true
+  }
+  let freed = 0
+  for (const item of receipt.deleted) {
+    if (!claim(item)) return false
+    if (!Number.isSafeInteger(item.size) || item.size < 0) return false
+    if (sizes.get(item.path) !== item.size) return false
+    freed += item.size
+    if (!Number.isSafeInteger(freed)) return false
+  }
+  for (const item of receipt.failed) {
+    if (!claim(item)) return false
+    if (typeof item.error !== 'string' || item.error.trim() === '') return false
+  }
+  for (const item of receipt.pending) {
+    if (!claim(item)) return false
+    if (typeof item.error !== 'string' || item.error.trim() === '') return false
+  }
+  if (seen.size !== requested.size) return false
+  for (const relative of requested) if (!seen.has(relative)) return false
+  if (!Number.isSafeInteger(receipt.freedBytes) || receipt.freedBytes < 0) return false
+  return receipt.freedBytes === freed
+}
+
 export const progressLabel = (progress, modelStartedAt, modelStage) => {
   const elapsed = (from) => {
     if (!from) return ''

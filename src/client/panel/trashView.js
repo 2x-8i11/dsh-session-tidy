@@ -1,15 +1,39 @@
 import React from 'react'
 import { diagnosticText, displayRelativePath, verifyCopies } from '../../diagnostics.js'
-import { T, outlineButton, primaryButton, tint } from '../theme.js'
+import { BTN, T, outlineButton, primaryButton, tint } from '../theme.js'
 import { batchChevronIcon } from '../icons.js'
 import { fmtBytes, formatTrashTime } from './format.js'
 import {
   buildTrashSelectionView,
+  DELETE_TOO_LARGE_NOTICE,
   restoreExcludedNotice,
   restoreHintText,
   RESTORE_SUMMARY_LIMIT_HINT,
   RESTORE_TOO_LARGE_NOTICE,
 } from './restoreSelection.ts'
+
+const dangerButton = (size, disabled) => Object.assign({}, BTN[size], {
+  background: T.danger, color: T.onAccent, fontWeight: 500,
+  cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.4 : 1,
+})
+
+const deleteTrashIcon = () => React.createElement('svg', {
+  width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none',
+  stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round',
+  'aria-hidden': 'true', focusable: 'false', style: { flex: '0 0 auto' },
+},
+React.createElement('path', { d: 'M3 6h18' }),
+React.createElement('path', { d: 'M8 6V4h8v2' }),
+React.createElement('path', { d: 'M19 6l-1 14H6L5 6' }),
+React.createElement('path', { d: 'M10 11v6M14 11v6' }))
+
+const deleteItemReason = (error) => {
+  if (error === 'trash manifest update is awaiting verification') {
+    return '回收站清单待核实，请先核对回收站中的文件'
+  }
+  const text = diagnosticText(error, '未知原因')
+  return text.includes(verifyCopies) ? '回收站状态待核实，请先核对工作区和回收站中的文件' : text
+}
 
 export function renderTrashView({
   list,
@@ -23,10 +47,13 @@ export function renderTrashView({
   onToggleBatchSelectAll,
   onClearSelection,
   onRestore,
+  onDelete,
   restoreEntryRef,
+  deleteEntryRef,
   restoreRefreshRef,
-  restoreInFlight,
+  trashInFlight,
   restoreNotice,
+  deleteNotice,
   restoreReceipt,
   restoreRefreshWarning,
   restoreHint,
@@ -243,7 +270,8 @@ export function renderTrashView({
     })
     : null
 
-  const noticeNode = restoreNotice
+  const noticeText = restoreNotice || deleteNotice
+  const noticeNode = noticeText
     ? React.createElement('div', {
       key: 'notice',
       'data-cleanup-trash-notice': 'true',
@@ -252,52 +280,97 @@ export function renderTrashView({
         background: tint(T.warn, 10), color: T.text,
         fontSize: 12, lineHeight: '18px',
       },
-    }, restoreNotice)
+    }, noticeText)
     : null
 
   let receiptNode = null
   if (restoreReceipt && typeof restoreReceipt === 'object') {
     const state = restoreReceipt.state
-    const restored = Array.isArray(restoreReceipt.restored) ? restoreReceipt.restored : []
-    const failedItems = Array.isArray(restoreReceipt.failed) ? restoreReceipt.failed : []
     const receiptColor = state === 'success' ? T.success
       : state === 'failed' || state === 'rejected' ? T.danger
         : T.warn
-    const itemNodes = [
-      ...restored.map((item) => React.createElement('div', {
-        key: 'restored:' + item.path,
-        'data-cleanup-trash-receipt-item': 'restored',
-        style: { color: T.text, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
-      }, (() => {
-        const source = displayRelativePath(item.path) ?? '（路径未显示）'
-        const target = displayRelativePath(item.to) ?? '（路径未显示）'
-        return item.to && item.to !== item.path ? source + ' → ' + target : source
-      })())),
-      ...failedItems.map((item) => React.createElement('div', {
-        key: 'failed:' + item.path,
-        'data-cleanup-trash-receipt-item': 'failed',
-        style: { color: T.danger, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
-      }, (displayRelativePath(item.path) ?? '（路径未显示）') + '：' + diagnosticText(item.error)))
-    ]
+    let itemNodes = []
     let message = ''
-    if (state === 'pending') {
-      const failedSuffix = failedItems.length > 0 ? '，失败 ' + failedItems.length + ' 项' : ''
-      message = restored.length > 0
-        ? '待核实：已报告恢复 ' + restored.length + ' 个文件' + failedSuffix + '，回收站状态待核实。' + verifyCopies
-        : '待核实：没有确认恢复的文件' + failedSuffix + '，回收站存在待核实记录。' + verifyCopies
-    } else if (state === 'success') {
-      message = '恢复成功：已恢复 ' + restored.length + ' 个文件。'
-    } else if (state === 'partial') {
-      message = '部分成功：已恢复 ' + restored.length + ' 个文件，' + failedItems.length + ' 项失败。'
-    } else if (state === 'failed') {
-      message = '恢复失败：所选文件均未恢复。'
-    } else if (state === 'rejected') {
-      message = restoreReceipt.tooLarge === true
-        ? RESTORE_TOO_LARGE_NOTICE
-        : '恢复请求被拒绝：' + diagnosticText(restoreReceipt.error, '未知原因') + '。未移动或恢复任何文件。'
-    } else if (state === 'unknown') {
-      message = '未收到有效恢复回执（' + diagnosticText(restoreReceipt.error, '未知原因')
-        + '），结果未知，不会自动重试，已刷新列表供核对。' + verifyCopies
+    if (restoreReceipt.kind === 'delete') {
+      const deletedItems = Array.isArray(restoreReceipt.deleted) ? restoreReceipt.deleted : []
+      const failedItems = Array.isArray(restoreReceipt.failed) ? restoreReceipt.failed : []
+      const pendingItems = Array.isArray(restoreReceipt.pending) ? restoreReceipt.pending : []
+      const freedBytes = Number.isSafeInteger(restoreReceipt.freedBytes) ? restoreReceipt.freedBytes : 0
+      itemNodes = [
+        ...deletedItems.map((item) => React.createElement('div', {
+          key: 'deleted:' + item.path,
+          'data-cleanup-trash-receipt-item': 'deleted',
+          style: { color: T.text, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
+        }, (displayRelativePath(item.path) ?? '（路径未显示）') + '：已删除（释放 ' + fmtBytes(item.size) + '）')),
+        ...failedItems.map((item) => React.createElement('div', {
+          key: 'failed:' + item.path,
+          'data-cleanup-trash-receipt-item': 'failed',
+          style: { color: T.danger, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
+        }, (displayRelativePath(item.path) ?? '（路径未显示）') + '：' + deleteItemReason(item.error))),
+        ...pendingItems.map((item) => React.createElement('div', {
+          key: 'pending:' + item.path,
+          'data-cleanup-trash-receipt-item': 'pending',
+          style: { color: T.warn, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
+        }, (displayRelativePath(item.path) ?? '（路径未显示）') + '：待核实（' + deleteItemReason(item.error) + '）'))
+      ]
+      if (state === 'pending') {
+        const failedSuffix = failedItems.length > 0 ? '，失败 ' + failedItems.length + ' 项' : ''
+        message = deletedItems.length > 0
+          ? '待核实：已确认删除 ' + deletedItems.length + ' 个文件（释放 ' + fmtBytes(freedBytes) + '）' + failedSuffix + '，回收站状态待核实，请先核对工作区和回收站。'
+          : '待核实：没有确认删除的文件' + failedSuffix + '，回收站状态待核实，请先核对工作区和回收站。'
+      } else if (state === 'success') {
+        message = '永久删除成功：已确认删除 ' + deletedItems.length + ' 个文件（释放 ' + fmtBytes(freedBytes) + '）。'
+      } else if (state === 'partial') {
+        message = '部分成功：已确认删除 ' + deletedItems.length + ' 个文件（释放 ' + fmtBytes(freedBytes)
+          + '），失败 ' + failedItems.length + ' 项。'
+      } else if (state === 'failed') {
+        message = '永久删除失败：所选文件均未删除。'
+      } else if (state === 'rejected') {
+        message = restoreReceipt.tooLarge === true
+          ? DELETE_TOO_LARGE_NOTICE
+          : '永久删除请求被拒绝：' + diagnosticText(restoreReceipt.error, '未知原因') + '。未删除任何文件。'
+      } else if (state === 'unknown') {
+        message = '未收到有效永久删除回执（' + diagnosticText(restoreReceipt.error, '未知原因')
+          + '），结果未知，请先核对工作区和回收站中的文件情况。不会自动重试，已刷新列表供核对。'
+      }
+    } else {
+      const restored = Array.isArray(restoreReceipt.restored) ? restoreReceipt.restored : []
+      const failedItems = Array.isArray(restoreReceipt.failed) ? restoreReceipt.failed : []
+      itemNodes = [
+        ...restored.map((item) => React.createElement('div', {
+          key: 'restored:' + item.path,
+          'data-cleanup-trash-receipt-item': 'restored',
+          style: { color: T.text, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
+        }, (() => {
+          const source = displayRelativePath(item.path) ?? '（路径未显示）'
+          const target = displayRelativePath(item.to) ?? '（路径未显示）'
+          return item.to && item.to !== item.path ? source + ' → ' + target : source
+        })())),
+        ...failedItems.map((item) => React.createElement('div', {
+          key: 'failed:' + item.path,
+          'data-cleanup-trash-receipt-item': 'failed',
+          style: { color: T.danger, fontSize: 12, lineHeight: '18px', wordBreak: 'break-all' },
+        }, (displayRelativePath(item.path) ?? '（路径未显示）') + '：' + diagnosticText(item.error)))
+      ]
+      if (state === 'pending') {
+        const failedSuffix = failedItems.length > 0 ? '，失败 ' + failedItems.length + ' 项' : ''
+        message = restored.length > 0
+          ? '待核实：已报告恢复 ' + restored.length + ' 个文件' + failedSuffix + '，回收站状态待核实。' + verifyCopies
+          : '待核实：没有确认恢复的文件' + failedSuffix + '，回收站存在待核实记录。' + verifyCopies
+      } else if (state === 'success') {
+        message = '恢复成功：已恢复 ' + restored.length + ' 个文件。'
+      } else if (state === 'partial') {
+        message = '部分成功：已恢复 ' + restored.length + ' 个文件，' + failedItems.length + ' 项失败。'
+      } else if (state === 'failed') {
+        message = '恢复失败：所选文件均未恢复。'
+      } else if (state === 'rejected') {
+        message = restoreReceipt.tooLarge === true
+          ? RESTORE_TOO_LARGE_NOTICE
+          : '恢复请求被拒绝：' + diagnosticText(restoreReceipt.error, '未知原因') + '。未移动或恢复任何文件。'
+      } else if (state === 'unknown') {
+        message = '未收到有效恢复回执（' + diagnosticText(restoreReceipt.error, '未知原因')
+          + '），结果未知，不会自动重试，已刷新列表供核对。' + verifyCopies
+      }
     }
     const receiptChildren = [
       React.createElement('div', { key: 'message', style: { color: T.text, fontWeight: 500 } }, message),
@@ -333,7 +406,8 @@ export function renderTrashView({
       },
     },
     React.createElement('span', { style: { flex: 1, minWidth: 0 } },
-      '刷新回收站列表失败：' + diagnosticText(restoreRefreshWarning, '未知原因') + '。本次恢复回执已保留。'),
+      '刷新回收站列表失败：' + diagnosticText(restoreRefreshWarning, '未知原因') + '。'
+      + (restoreReceipt && restoreReceipt.kind === 'delete' ? '本次删除回执已保留。' : '本次恢复回执已保留。')),
     React.createElement('button', {
       type: 'button',
       'data-cleanup-trash-refresh-retry': 'true',
@@ -342,7 +416,9 @@ export function renderTrashView({
     }, '重试刷新'))
     : null
 
-  const restoreDisabled = selectedCount === 0 || Boolean(restoreInFlight)
+  const restoreDisabled = selectedCount === 0 || Boolean(trashInFlight)
+  const deleteDisabled = selectedCount === 0 || Boolean(trashInFlight)
+    || effectiveSelection.deleteRequestAllowed !== true
   const selectionColumn = React.createElement('div', {
     style: { display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0, flex: '1 1 180px' },
   },
@@ -358,6 +434,7 @@ export function renderTrashView({
     : null)
   const clearStyle = Object.assign({}, outlineButton('sm', selectedCount === 0), { flex: '0 0 auto' })
   const restoreStyle = Object.assign({}, primaryButton('sm', restoreDisabled), { flex: '0 0 auto' })
+  const deleteStyle = Object.assign({}, dangerButton('sm', deleteDisabled), { flex: '0 0 auto' })
   const footer = React.createElement('div', {
     key: 'footer',
     style: {
@@ -381,7 +458,15 @@ export function renderTrashView({
     disabled: restoreDisabled,
     onClick: restoreDisabled || typeof onRestore !== 'function' ? undefined : () => onRestore(),
     style: restoreStyle,
-  }, '恢复所选'))
+  }, '恢复所选'),
+  React.createElement('button', {
+    type: 'button',
+    'data-cleanup-trash-delete': 'true',
+    ref: deleteEntryRef,
+    disabled: deleteDisabled,
+    onClick: deleteDisabled || typeof onDelete !== 'function' ? undefined : () => onDelete(),
+    style: deleteStyle,
+  }, deleteTrashIcon(), '永久删除所选'))
 
   const body = React.createElement('div', {
     key: 'body',

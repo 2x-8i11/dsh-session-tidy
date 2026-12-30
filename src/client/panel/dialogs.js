@@ -1,6 +1,11 @@
 import React from 'react'
-import { T, outlineButton, primaryButton, tagStyle, tint } from '../theme.js'
+import { BTN, T, outlineButton, primaryButton, tagStyle, tint } from '../theme.js'
 import { fmtBytes, formatTrashTime, retentionPolicyText } from './format.js'
+
+const dangerButton = (size, disabled) => Object.assign({}, BTN[size], {
+  background: T.danger, color: T.onAccent, fontWeight: 500,
+  cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.4 : 1,
+})
 
 export function trapTwoButtonFocus(event, cancelRef, confirmRef, isBusy) {
   if (event.preventDefault) event.preventDefault()
@@ -314,4 +319,103 @@ export function renderRestoreConfirmDialog({
         onClick: () => { void onConfirm(restoreConfirm) },
         style: primaryButton('md', busy),
       }, busy ? '恢复中…' : '确认恢复'))))
+}
+
+export function renderDeleteConfirmDialog({
+  deleteConfirm,
+  deleteInFlight,
+  deleteDialogRef,
+  deleteCancelRef,
+  deleteConfirmButtonRef,
+  isSubmitting,
+  onCancel,
+  onConfirm,
+  onKeyDown,
+}) {
+  const busy = Boolean(deleteInFlight)
+  return React.createElement('div', {
+    key: 'delete-confirm',
+    'data-cleanup-delete-mask': 'true',
+    onMouseDown: (event) => {
+      if (event.target !== event.currentTarget) return
+      if (event.preventDefault) event.preventDefault()
+      if (event.stopPropagation) event.stopPropagation()
+      if (isSubmitting && isSubmitting()) return
+      onCancel()
+    },
+    onClick: (event) => {
+      if (event.target !== event.currentTarget) return
+      if (event.stopPropagation) event.stopPropagation()
+    },
+    style: {
+      position: 'fixed', inset: 0, zIndex: 1100, background: T.mask, backdropFilter: T.maskBlur,
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      padding: '24px', boxSizing: 'border-box',
+    },
+  },
+  React.createElement('div', {
+    'data-cleanup-delete-dialog': 'true',
+    role: 'alertdialog', 'aria-modal': 'true',
+    'aria-labelledby': 'cleanup-delete-title', 'aria-describedby': 'cleanup-delete-description',
+    tabIndex: -1,
+    ref: deleteDialogRef,
+    onKeyDown,
+    onMouseDown: (event) => { if (event.stopPropagation) event.stopPropagation() },
+    style: {
+      boxSizing: 'border-box', width: 'min(520px, 100%)', maxHeight: '100%', overflowY: 'auto',
+      display: 'flex', flexDirection: 'column', gap: 14, padding: 24,
+      background: T.surface, color: T.text, border: 0, borderRadius: T.radiusLg,
+      boxShadow: T.elevation, fontSize: 14, lineHeight: '22px',
+    },
+  },
+    React.createElement('div', {
+      id: 'cleanup-delete-title',
+      style: { fontSize: 16, lineHeight: '24px', fontWeight: 600, color: T.text },
+    }, '确认永久删除所选回收站副本？'),
+    React.createElement('div', {
+      style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px', borderRadius: T.radiusMd, background: T.layer },
+    },
+      React.createElement('div', { style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } },
+        React.createElement('span', { style: { flex: '0 0 auto', color: T.dim, fontSize: 12 } }, '批次工作区'),
+        React.createElement('span', {
+          'data-cleanup-delete-root': 'true',
+          style: { color: T.text, fontWeight: 500, overflowWrap: 'anywhere', minWidth: 0 },
+        }, deleteConfirm.root)),
+      React.createElement('div', { style: { display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' } },
+        React.createElement('span', { style: { flex: '0 0 auto', color: T.dim, fontSize: 12 } }, '批次时间'),
+        React.createElement('span', {
+          'data-cleanup-delete-time': 'true',
+          style: { color: T.text, fontSize: 12, lineHeight: '18px' },
+        }, formatTrashTime(deleteConfirm.createdAt))),
+      React.createElement('div', {
+        'data-cleanup-delete-summary': 'true',
+        style: { color: T.text, fontWeight: 500 },
+      }, '永久删除 ' + deleteConfirm.count + ' 个文件（' + fmtBytes(deleteConfirm.bytes) + '）')),
+    React.createElement('div', {
+      id: 'cleanup-delete-description',
+      style: { display: 'flex', flexDirection: 'column', gap: 8, fontSize: 13, lineHeight: '20px', color: T.text },
+    },
+      React.createElement('div', {
+        style: { padding: '10px 12px', borderRadius: T.radiusMd, background: tint(T.danger, 10) },
+      }, '永久删除后不可恢复：这些回收站副本将被直接移除，无法通过回收站恢复。工作区中的原文件不受影响。'),
+      React.createElement('div', { style: { color: T.dim } },
+        '取消不会删除任何文件。')),
+    React.createElement('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 2, flexWrap: 'wrap' } },
+      React.createElement('button', {
+        type: 'button',
+        'data-cleanup-delete-cancel': 'true',
+        ref: deleteCancelRef,
+        autoFocus: true,
+        disabled: busy,
+        onClick: onCancel,
+        style: outlineButton('md', busy),
+      }, '取消'),
+      React.createElement('button', {
+        type: 'button',
+        'data-cleanup-delete-confirm': 'true',
+        ref: deleteConfirmButtonRef,
+        disabled: busy,
+        onClick: () => { void onConfirm(deleteConfirm) },
+        style: dangerButton('md', busy),
+      }, busy ? '删除中…' : '确认永久删除'))))
 }
