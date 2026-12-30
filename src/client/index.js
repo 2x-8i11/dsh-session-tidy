@@ -87,6 +87,16 @@ function apply(ctx) {
     id: PLUGIN_ID,
   }, SettingsIcon))
 
+  const bundleConfigSlot = 'plugins.bundle.config'
+  try {
+    ctx.slots.inject(bundleConfigSlot, () => ctx.slots.register({
+      name: bundleConfigSlot,
+      key: '@2x-8i11/dsh-session-tidy',
+    }, SettingsPage))
+  } catch {
+    // Older hosts may reject the bundle settings slot synchronously.
+  }
+
   // Sidebar session menu entry (R-63). slots.inject waits for the slot's
   // declaration and simply never runs when an older Host does not declare
   // it; the guard also keeps a synchronous unknown-slot refusal from

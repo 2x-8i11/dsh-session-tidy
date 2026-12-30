@@ -109,7 +109,7 @@ const ctx = {
   inject(_names, callback) { callback({ remote: { session: { prompt: async () => ({ ok: true }) } } }) },
   slots: {
     inject(name, callback) { callback() },
-    register(definition, component) { slots.set(definition.name + ':' + definition.id, { definition, component }); return () => {} },
+    register(definition, component) { slots.set(definition.name + ':' + (definition.id ?? definition.key), { definition, component }); return () => {} },
   },
 }
 factory.apply(ctx)
@@ -119,12 +119,18 @@ beforeEach(() => {
   factory.__test.resetRetentionMemory()
 })
 
-test('the bundle registers the header button, the panel overlay and the settings page', () => {
+test('the bundle registers the header button, the panel overlay and both settings entries', () => {
   const names = [...slots.keys()]
   assert.ok(names.includes('conversation.session.header.actions:session-tidy'))
   assert.ok(names.includes('shell.overlay:session-tidy'))
   assert.ok(names.includes('settings.section:dsh-session-tidy'))
   assert.ok(names.includes('settings.section.icon:dsh-session-tidy'))
+  const bundleSettings = slots.get('plugins.bundle.config:@2x-8i11/dsh-session-tidy')
+  assert.deepEqual(bundleSettings?.definition, {
+    name: 'plugins.bundle.config',
+    key: '@2x-8i11/dsh-session-tidy',
+  })
+  assert.equal(bundleSettings.component, slots.get('settings.section:dsh-session-tidy').component)
 })
 
 /** The overlay is wrapped in the error boundary; render what the boundary shows. */
@@ -5297,27 +5303,41 @@ test('R-63: a sidebar-opened analysis keeps title, retry and cleanup bound to th
   }
 })
 
-test('R-63: the sidebar slot is optional and a missing slot never breaks the existing entries', () => {
-  const registered = new Map()
-  const localCtx = {
-    inject(_names, callback) { callback({ remote: { session: { prompt: async () => ({ ok: true }) } } }) },
-    slots: {
-      inject(name, callback) {
-        if (name === 'sidebar.workspaces.session.menu.item') throw new Error('slot not declared')
-        callback()
+test('R-63: missing optional slots leave the other entries available', () => {
+  const sidebarSlot = 'sidebar.workspaces.session.menu.item'
+  const bundleConfigSlot = 'plugins.bundle.config'
+  const cases = [
+    { missing: sidebarSlot, rejects: true, available: bundleConfigSlot },
+    { missing: bundleConfigSlot, rejects: false, available: sidebarSlot },
+    { missing: bundleConfigSlot, rejects: true, available: sidebarSlot },
+  ]
+  for (const { missing, rejects, available } of cases) {
+    const registered = new Set()
+    const localCtx = {
+      ...ctx,
+      slots: {
+        inject(name, callback) {
+          if (name === missing) {
+            if (rejects) throw new Error('slot not declared')
+            return
+          }
+          callback()
+        },
+        register({ name }) {
+          registered.add(name)
+          return () => {}
+        },
       },
-      register(definition, component) {
-        registered.set(definition.name + ':' + definition.id, { definition, component })
-        return () => {}
-      },
-    },
+    }
+    assert.doesNotThrow(() => factory.apply(localCtx))
+    assert.deepEqual(registered, new Set([
+      'conversation.session.header.actions',
+      'shell.overlay',
+      'settings.section',
+      'settings.section.icon',
+      available,
+    ]), `${missing} missing (synchronous refusal: ${rejects})`)
   }
-  assert.doesNotThrow(() => factory.apply(localCtx))
-  assert.ok(registered.has('conversation.session.header.actions:session-tidy'))
-  assert.ok(registered.has('shell.overlay:session-tidy'))
-  assert.ok(registered.has('settings.section:dsh-session-tidy'))
-  assert.ok(registered.has('settings.section.icon:dsh-session-tidy'))
-  assert.equal([...registered.keys()].filter((key) => key.startsWith('sidebar.')).length, 0)
 })
 
 // ── R-64: explicit confirmation before handing off to the analysed session ───

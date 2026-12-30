@@ -6830,6 +6830,14 @@ var __dshSessionTidyBundle__ = (() => {
       name: SETTINGS_ICON_SLOT,
       id: PLUGIN_ID
     }, SettingsIcon));
+    const bundleConfigSlot = "plugins.bundle.config";
+    try {
+      ctx.slots.inject(bundleConfigSlot, () => ctx.slots.register({
+        name: bundleConfigSlot,
+        key: "@2x-8i11/dsh-session-tidy"
+      }, SettingsPage));
+    } catch {
+    }
     try {
       ctx.slots.inject(SESSION_MENU_SLOT, () => ctx.slots.register({
         name: SESSION_MENU_SLOT,
