@@ -7,7 +7,7 @@ on:
         description: 'Plugin source commit SHA to pack and load in real DSH'
         required: true
         type: string
-        default: 'd51dbf8ec5819479f911b5c485fc623121855006'
+        default: '239e6d32346a6b1ac406482351756d92bf2916dc'
 
 permissions:
   contents: read
