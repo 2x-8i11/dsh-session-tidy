@@ -7488,6 +7488,233 @@ test.describe('D5 trash restore confirm, receipt and refresh', () => {
     }
   }
 
+  test.describe('#6 permanent deletion', () => {
+    const batchId = 'delete-batch'
+    const root = 'E:\\work\\清理'
+    const revision = 'a'.repeat(64)
+    const success = { batchId, deleted: [{ path: 'a.log', size: 1024 }], failed: [], pending: [], freedBytes: 1024 }
+    const receipt = (tree, state) => byData(tree, 'data-cleanup-trash-receipt', state)
+    const dialog = tree => findElement(tree, node => node.props?.role === 'alertdialog' && textOf(node).includes('永久删除'))
+    const button = (tree, label) => findElement(tree, node => node.type === 'button' && textOf(node).trim() === label)
+
+    async function panel(t, { paths = ['a.log'], files = ['a.log', 'b.log'], handle } = {}) {
+      const batch = makeTrashBatch(batchId, '2026-12-28T02:00:00.000Z', root, files.map(path => ({ path, size: 1024 })))
+      batch.revision = revision
+      const server = makePanelServer({ trashBatches: makeTrashPayload([batch]), handle })
+      const original = globalThis.fetch
+      globalThis.fetch = server.fetch
+      const app = makeInteractivePanel()
+      t.after(() => { app.mounted.unmount(); globalThis.fetch = original })
+      app.openWithoutSession()
+      await openTrashAndSelect(app, batchId, paths)
+      const entry = () => button(app.tree(), '永久删除所选')
+      const restore = () => byData(app.tree(), 'data-cleanup-trash-restore', 'true')
+      const calls = () => server.calls.filter(c => c.method === 'POST' && c.url.endsWith('/trash-delete'))
+      const click = node => {
+        assert.ok(node && !node.props.disabled, 'expected enabled control')
+        node.props.onClick()
+        app.mounted.flush()
+      }
+      const open = () => {
+        click(entry())
+        const alert = dialog(app.tree())
+        assert.ok(alert, 'independent permanent deletion confirmation')
+        return alert
+      }
+      const submit = () => click(button(open(), '确认永久删除'))
+      assert.ok(entry(), 'missing 永久删除所选')
+      return { app, server, entry, restore, calls, click, open, submit }
+    }
+
+    test('D3-01 disable empty selection, enable batch selection and clear safely', async t => {
+      const { app, entry, click, calls } = await panel(t, { paths: [] })
+      assert.equal(entry().props.disabled, true)
+      byData(app.tree(), 'data-cleanup-trash-select-batch', batchId).props.onChange()
+      app.mounted.flush()
+      assert.deepEqual(checkedTrashPaths(app.tree()), ['a.log', 'b.log'])
+      assert.equal(entry().props.disabled, false)
+      click(byData(app.tree(), 'data-cleanup-trash-clear', 'true'))
+      assert.equal(entry().props.disabled, true)
+      assert.equal(calls().length, 0)
+    })
+
+    test('D3-02 independent irreversible warning identifies workspace, batch time, count and bytes', async t => {
+      const { open, calls } = await panel(t, { paths: ['a.log', 'b.log'] })
+      const alert = open()
+      assert.equal(alert.props['aria-modal'], 'true')
+      assert.deepEqual(collectStyleViolations(alert), [])
+      const text = textOf(alert)
+      assert.ok(text.includes(root))
+      for (const expected of [/2026/, /2 个文件/, /2\.0 KB/, /不可恢复|无法恢复|无法通过回收站恢复/]) assert.match(text, expected)
+      assert.ok(button(alert, '确认永久删除'))
+      assert.equal(calls().length, 0)
+    })
+
+    test('D3-03 focus cancel, Escape and cancel preserve selection without submission', async t => {
+      const { app, open, click, calls, server } = await panel(t)
+      const alert = open()
+      assert.equal(button(alert, '取消').props.autoFocus, true)
+      assert.notEqual(button(alert, '确认永久删除').props.autoFocus, true)
+      click(button(alert, '取消'))
+      assert.ok(!dialog(app.tree()))
+      open().props.onKeyDown(menuKey('Escape'))
+      app.mounted.flush()
+      assert.ok(!dialog(app.tree()))
+      assert.deepEqual(checkedTrashPaths(app.tree()), ['a.log'])
+      assert.equal(calls().length + restoreCalls(server).length, 0)
+      assert.equal(listCalls(server).length, 1)
+    })
+
+    for (const bytes of [65535, 65536, 65537]) {
+      test('D3-04 exact UTF-8 deletion body including revision: ' + bytes, async t => {
+        const overhead = Buffer.byteLength(JSON.stringify({ revision })) - 1
+        const paths = makeUtf8PathsForBodyBytes({ batchId, root, targetBytes: bytes - overhead, count: 32 })
+        const body = { batchId, root, paths, revision }
+        assert.equal(Buffer.byteLength(JSON.stringify(body)), bytes)
+        const { entry, restore, submit, calls } = await panel(t, {
+          files: paths, paths,
+          handle: call => call.url.endsWith('/trash-delete') ? jsonResponse({
+            ...success, deleted: paths.map(path => ({ path, size: 1024 })), freedBytes: paths.length * 1024,
+          }) : undefined,
+        })
+        assert.equal(restore().props.disabled, false)
+        assert.equal(entry().props.disabled, bytes > 65536)
+        if (bytes <= 65536) {
+          submit()
+          assert.deepEqual(calls()[0].body, body)
+          assert.equal(calls()[0].options.credentials, 'same-origin')
+        } else assert.equal(calls().length, 0)
+      })
+    }
+
+    for (const deleting of [true, false]) {
+      test('D3-05 shared single-flight lock, deleting=' + deleting, async t => {
+        const gate = deferred()
+        const { app, entry, restore, click, open, calls, server } = await panel(t, {
+          handle: call => /\/(trash-delete|restore)$/.test(call.url) ? gate.promise : undefined,
+        })
+        const stale = (deleting ? restore() : entry()).props.onClick
+        if (!deleting) click(restore())
+        const confirm = deleting ? button(open(), '确认永久删除') : restoreControl(app.tree(), 'confirm')
+        click(confirm)
+        confirm.props.onClick()
+        stale()
+        app.mounted.flush()
+        assert.equal(entry().props.disabled, true)
+        assert.equal(restore().props.disabled, true)
+        assert.equal(calls().length, Number(deleting))
+        assert.equal(restoreCalls(server).length, Number(!deleting))
+        assert.ok(deleting ? !restoreDialog(app.tree()) : !dialog(app.tree()))
+        gate.resolve(await jsonResponse(deleting ? success : {
+          batchId, restored: [{ path: 'a.log', to: 'a.log' }], failed: [], pending: false,
+        }))
+        await app.mounted.waitFor(tree => receipt(tree, 'success'), 'operation finished')
+      })
+    }
+
+    test('D3-06 success reports released bytes, clears selection and refreshes the batch', async t => {
+      const { app, submit, calls, server } = await panel(t, {
+        handle(call, state) {
+          if (!call.url.endsWith('/trash-delete')) return
+          const remaining = { ...state.trashBatches.batches[0], revision: 'b'.repeat(64), bytes: 1024, files: [{ path: 'b.log', size: 1024 }] }
+          state.trashBatches = makeTrashPayload([remaining])
+          return jsonResponse(success)
+        },
+      })
+      submit()
+      await app.mounted.waitFor(tree => receipt(tree, 'success') && byData(tree, 'data-cleanup-trash-file', 'b.log')
+        && !byData(tree, 'data-cleanup-trash-file', 'a.log'), 'remaining copy after refresh')
+      const text = textOf(receipt(app.tree(), 'success'))
+      assert.match(text, /删除.*1/)
+      assert.match(text, /1\.0 KB/)
+      assert.deepEqual(checkedTrashPaths(app.tree()), [])
+      assert.equal(calls().length, 1)
+      assert.equal(listCalls(server).length, 2)
+    })
+
+    for (const state of ['partial', 'failed', 'pending']) {
+      test('D3-07 per-file outcome: ' + state, async t => {
+        const result = { ...success, deleted: [], freedBytes: 0, failed: [{ path: 'b.log', error: 'permission denied' }] }
+        if (state === 'partial') Object.assign(result, { deleted: success.deleted, freedBytes: 1024 })
+        if (state === 'pending') result.pending = [{ path: 'a.log', error: 'trash manifest update is awaiting verification' }]
+        const { app, submit } = await panel(t, {
+          paths: state === 'failed' ? ['b.log'] : ['a.log', 'b.log'],
+          handle: call => call.url.endsWith('/trash-delete') ? jsonResponse(result) : undefined,
+        })
+        submit()
+        await app.mounted.waitFor(tree => receipt(tree, state), state)
+        const text = textOf(receipt(app.tree(), state))
+        assert.match(text, /b\.log/)
+        assert.match(text, /失败/)
+        if (state !== 'failed') assert.match(text, /a\.log/)
+        if (state === 'pending') assert.match(text, /待核实/)
+        assert.ok(!receipt(app.tree(), 'success'))
+      })
+    }
+
+    for (const fault of ['conflict', 'network', 'wrong batch', 'wrong bytes', 'duplicate']) {
+      test('D3-08 no automatic retry after ' + fault, async t => {
+        const { app, submit, calls, server } = await panel(t, {
+          handle(call) {
+            if (!call.url.endsWith('/trash-delete')) return
+            if (fault === 'conflict') return { ok: false, status: 409, json: async () => ({ error: 'trash batch changed' }) }
+            if (fault === 'network') throw new Error('private-marker')
+            if (fault === 'wrong batch') return jsonResponse({ ...success, batchId: 'other' })
+            if (fault === 'wrong bytes') return jsonResponse({ ...success, freedBytes: 9999 })
+            return jsonResponse({ ...success, deleted: [...success.deleted, ...success.deleted], freedBytes: 2048 })
+          },
+        })
+        submit()
+        const state = fault === 'conflict' ? 'rejected' : 'unknown'
+        await app.mounted.waitFor(tree => receipt(tree, state) && listCalls(server).length === 2, state)
+        assert.doesNotMatch(textOf(app.tree()), /private-marker/)
+        assert.equal(calls().length, 1)
+        assert.deepEqual(checkedTrashPaths(app.tree()), [])
+      })
+    }
+
+    test('D3-09 refresh failure keeps receipt and retries only the list', async t => {
+      let lists = 0
+      const { app, submit, click, calls } = await panel(t, {
+        files: ['a.log'],
+        handle(call) {
+          if (call.url.endsWith('/trash-delete')) return jsonResponse(success)
+          if (!call.url.endsWith('/trash-batches')) return
+          if (++lists === 2) throw new Error('offline')
+          if (lists === 3) return jsonResponse(makeTrashPayload([]))
+        },
+      })
+      submit()
+      await app.mounted.waitFor(tree => byData(tree, 'data-cleanup-trash-refresh-retry', 'true'), 'refresh retry')
+      assert.ok(receipt(app.tree(), 'success'))
+      click(byData(app.tree(), 'data-cleanup-trash-refresh-retry', 'true'))
+      await app.mounted.waitFor(tree => byData(tree, 'data-cleanup-trash-empty', 'true'), 'empty after retry')
+      assert.ok(receipt(app.tree(), 'success'))
+      assert.equal(calls().length, 1)
+    })
+
+    test('D3-09 stale confirmation and late success cannot affect a reopened panel', async t => {
+      const gate = deferred()
+      const { app, open, click, calls } = await panel(t, {
+        handle: call => call.url.endsWith('/trash-delete') ? gate.promise : undefined,
+      })
+      const stale = button(open(), '确认永久删除').props.onClick
+      click(button(dialog(app.tree()), '取消'))
+      stale()
+      app.mounted.flush()
+      assert.equal(calls().length, 0)
+      click(button(open(), '确认永久删除'))
+      click(findElement(app.tree(), node => node.type === 'button' && node.props['aria-label'] === '关闭'))
+      app.openWithoutSession()
+      await openTrashAndSelect(app, batchId, [])
+      gate.resolve(await jsonResponse(success))
+      await app.mounted.settle(30)
+      assert.ok(!receipt(app.tree(), 'success'))
+      assert.equal(calls().length, 1)
+    })
+  })
+
+
   test('D5-T01 opens a themed alertdialog without window.confirm, shows root/time/summary/auto-rename copy, traps focus and handles Cancel/Esc/mask', async () => {
     assert.equal(source.includes('window.confirm'), false, 'client bundle must never call window.confirm')
     const batch = makeTrashBatch('batch-a', '2026-12-28T02:00:00.000Z', 'E:\\work\\demo', [

@@ -1523,6 +1523,117 @@ test.describe('D3 trash HTTP routes', async () => {
     return next
   }
 
+  test.describe('#6 permanent deletion', () => {
+    const route = BASE + '/trash-delete'
+
+    async function setup(services = {}) {
+      const { ctx, web, tools } = fakeContextWithWeb(services)
+      apply(ctx, {})
+      const root = workspace()
+      const batch = purgeFiles(root, { a: 'abc', b: 'def' })
+      const dir = path.join(trashRoot(), batch.id)
+      const list = () => callRoute(web.routes, 'GET', LIST_ROUTE, GET_HEADERS)
+      const { revision } = (await list()).body.batches[0]
+      const input = { batchId: batch.id, root, paths: ['a'], revision }
+      const post = body => callRoute(web.routes, 'POST', route, JSON_HEADERS, JSON.stringify(body))
+      return { web, tools, input, list, post, dir, copy: name => path.join(dir, 'files', name) }
+    }
+
+    test('D2-01 list exposes a stable read-only revision sensitive to file identity', async () => {
+      const { input, list, dir, copy } = await setup()
+      assert.match(input.revision, /\S/)
+      const names = fs.readdirSync(dir)
+      const manifest = path.join(dir, 'manifest.json')
+      const before = fs.statSync(manifest)
+      assert.equal((await list()).body.batches[0].revision, input.revision)
+      assert.deepEqual(fs.readdirSync(dir), names)
+      assert.equal(fs.statSync(manifest).mtimeMs, before.mtimeMs)
+      fs.renameSync(copy('b'), path.join(input.root, 'original'))
+      fs.writeFileSync(copy('b'), 'xyz')
+      const next = (await list()).body.batches[0].revision
+      assert.match(next, /\S/)
+      assert.notEqual(next, input.revision)
+    })
+
+    for (const partial of [false, true]) {
+      test('D2-02 deletion receipt matches disk, partial=' + partial, async (t) => {
+        const { post, input, copy, list } = await setup()
+        const older = purgeFiles(input.root, { untouched: 'old' })
+        rewriteManifest(older.id, { createdAt: '2000-01-01T00:00:00.000Z' })
+        if (partial) {
+          input.paths.push('b')
+          const unlink = fs.unlinkSync
+          t.mock.method(fs, 'unlinkSync', file => {
+            if (file === copy('b')) throw Object.assign(new Error('private-marker'), { code: 'EACCES' })
+            return unlink(file)
+          })
+        }
+        const { status, body } = await post(input)
+        assert.equal(status, 200)
+        assert.deepEqual(body, {
+          batchId: input.batchId, deleted: [{ path: 'a', size: 3 }], pending: [],
+          failed: partial ? [{ path: 'b', error: 'permission denied' }] : [], freedBytes: 3,
+        })
+        assert.equal(fs.existsSync(copy('a')), false)
+        assert.equal(fs.readFileSync(copy('b'), 'utf8'), 'def')
+        assert.equal(fs.readFileSync(path.join(trashRoot(), older.id, 'files', 'untouched'), 'utf8'), 'old')
+        assert.equal((await list()).body.summary.bytes, 6)
+      })
+    }
+
+    test('D2-03 admission precedes parsing, POST only, bounded JSON', async () => {
+      let denied = false
+      const { web, copy } = await setup({ connection: { requestRejection: () => denied ? 403 : undefined } })
+      assert.equal(web.routes.get(route)?.kind, 'exact')
+      for (const [method, raw, status] of [
+        ['POST', '{', 403], ['GET', undefined, 405], ['POST', '{', 400], ['POST', ' '.repeat(65537), 413],
+      ]) {
+        denied = status === 403
+        const res = await callRoute(web.routes, method, route, JSON_HEADERS, raw)
+        assert.equal(res.status, status)
+        assert.equal(fs.readFileSync(copy('a'), 'utf8'), 'abc')
+      }
+    })
+
+    test('D2-04 malformed requests and stale selections leave all copies intact', async () => {
+      const { input, post, copy } = await setup()
+      for (const [patch, status] of [
+        ...Object.keys(input).map(key => [{ [key]: undefined }, 400]),
+        [{ paths: [] }, 400], [{ paths: ['a', '../b'] }, 400], [{ paths: ['a', 'missing'] }, 400],
+        [{ batchId: 'missing' }, 409], [{ root: path.join(input.root, 'other') }, 409],
+      ]) {
+        assert.equal((await post({ ...input, ...patch })).status, status, Object.keys(patch).join())
+      }
+      rewriteManifest(input.batchId, { note: 'changed' })
+      assert.equal((await post(input)).status, 409)
+      assert.equal(fs.readFileSync(copy('a'), 'utf8'), 'abc')
+      assert.equal(fs.readFileSync(copy('b'), 'utf8'), 'def')
+    })
+
+    test('D2-05 tool and purge cannot delete copies, unexpected errors stay private', async (t) => {
+      const { input, post, copy, web, tools, dir } = await setup()
+      await tools[0].execute({ ...input, mode: 'delete', sessionId: 'd3-session' }, { session: { id: 'd3-session', header: { cwd: input.root } } })
+      const purge = await callRoute(web.routes, 'POST', BASE + '/purge', JSON_HEADERS, JSON.stringify(input))
+      assert.equal(purge.status, 409)
+      assert.equal(fs.readFileSync(copy('a'), 'utf8'), 'abc')
+      const stat = fs.lstatSync
+      let hit = false
+      t.mock.method(fs, 'lstatSync', (file, ...args) => {
+        if (file === dir) {
+          hit = true
+          throw Object.assign(new Error('private-marker ' + dir), { code: 'EIO' })
+        }
+        return stat(file, ...args)
+      })
+      const res = await post(input)
+      assert.ok(hit)
+      assert.equal(res.status, 500)
+      assert.deepEqual(res.body, { error: 'operation failed' })
+      assert.equal(fs.readFileSync(copy('a'), 'utf8'), 'abc')
+    })
+  })
+
+
   test('D3-T01 exact route registration and per-request admission before body or trash IO', async (t) => {
     let reply = 401
     let admitCalls = 0
@@ -1680,7 +1791,8 @@ test.describe('D3 trash HTTP routes', async () => {
     assert.deepEqual(Object.keys(res.body).sort(), ['batches', 'summary'])
     assert.deepEqual(res.body.batches.map((b) => b.batchId), [batchB.id, batchA.id])
     for (const batch of res.body.batches) {
-      assert.deepEqual(Object.keys(batch).sort(), ['batchId', 'bytes', 'createdAt', 'files', 'root', 'sessionId'])
+      assert.deepEqual(Object.keys(batch).sort(), ['batchId', 'bytes', 'createdAt', 'files', 'revision', 'root', 'sessionId'])
+      assert.match(batch.revision, /\S/)
       for (const file of batch.files) {
         assert.deepEqual(Object.keys(file).sort(), ['path', 'size'])
       }

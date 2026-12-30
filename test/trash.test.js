@@ -3027,7 +3027,9 @@ test.describe('D1 listRestorableBatches', () => {
     fs.mkdirSync(path.join(batch.files, 'sub'))
     fs.writeFileSync(path.join(batch.files, 'sub', 'b.txt'), 'xy')
     const result = inventory(['a-new', 'z-old'], { files: 3, bytes: 8 })
-    assert.deepEqual(result.batches[0], {
+    const { revision, ...listed } = result.batches[0]
+    assert.match(revision, /\S/)
+    assert.deepEqual(listed, {
       batchId: 'a-new', createdAt, root: newer, sessionId: 'second', bytes: 5, files,
     })
     assert.equal(result.batches[1].root, older)
@@ -3700,7 +3702,7 @@ test.describe('D2b restoreTrashBatch', () => {
 
 // Exercise the public exact-batch API on real purge batches. Faults are scoped
 // to the test workspace and to the particular transfer or metadata file.
-test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
+test.describe('D2c restoreTrashBatch concurrency and recovery + #6 deletion', () => {
   let root
   test.beforeEach(() => {
     freshHome()
@@ -3750,6 +3752,233 @@ test.describe('D2c restoreTrashBatch concurrency and recovery', () => {
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', program], { encoding: 'utf8', timeout: 30000 })
     assert.equal(child.status, 73, child.stderr || String(child.error || 'unexpected child exit'))
   }
+
+  test.describe('#6 permanent deletion', async () => {
+    const { deleteTrashBatch } = await import('../src/trash.js')
+
+    function selection(batch, paths = batch.request.paths) {
+      const listed = listRestorableBatches().batches.find(b => b.batchId === batch.request.batchId)
+      assert.ok(listed)
+      return { ...batch.request, paths, revision: listed.revision }
+    }
+
+    test('D1-01 delete only selected copies and restore the remainder', () => {
+      const batch = purge({ a: 'abc', b: '余' })
+      fs.writeFileSync(target('a'), 'new')
+      const input = selection(batch, ['a'])
+      assert.deepEqual(deleteTrashBatch(input), {
+        batchId: input.batchId, deleted: [{ path: 'a', size: 3 }], failed: [], pending: [], freedBytes: 3,
+      })
+      assert.equal(read(target('a')), 'new')
+      assert.equal(fs.existsSync(batch.copy('a')), false)
+      const manifest = JSON.parse(read(batch.manifest))
+      assert.equal(manifest.bytes, 3)
+      assert.deepEqual(manifest.files.map(f => f.path), ['b'])
+      assert.notEqual(selection(batch).revision, input.revision)
+      assert.equal(restoreTrashBatch({ ...batch.request, paths: ['b'] }).restored.length, 1)
+      assert.equal(read(target('b')), '余')
+    })
+
+    test('D1-02 no fallback to another batch with the same path', () => {
+      const old = purge({ a: 'old' })
+      const latest = purge({ a: 'new' })
+      const input = selection(old)
+      deleteTrashBatch(input)
+      assert.equal(fs.existsSync(old.dir), false)
+      assert.throws(() => deleteTrashBatch(input), { status: 409 })
+      assert.equal(read(latest.copy('a')), 'new')
+    })
+
+    test('D1-03 manual full delete of latest protected batch even after workspace moved', () => {
+      const batch = purge({ a: 'abc', b: '' })
+      const input = selection(batch)
+      assert.deepEqual(sweepTrash({ maxBytes: 1, maxDays: 0 }).dropped, [])
+      assert.equal(read(batch.copy('a')), 'abc')
+      fs.renameSync(root, root + '-moved')
+      const receipt = deleteTrashBatch(input)
+      assert.equal(receipt.deleted.length, 2)
+      assert.equal(receipt.freedBytes, 3)
+      assert.equal(fs.existsSync(batch.dir), false)
+      assert.equal(listRestorableBatches().summary.bytes, 0)
+      assert.equal(fs.existsSync(root), false)
+    })
+
+    test('D1-04 invalid or mixed selections reject before any mutation', () => {
+      const batch = purge({ a: 'abc', '_tmp/run/b': 'def' })
+      const input = selection(batch)
+      const original = read(batch.manifest)
+      for (const paths of [[], ...['../b', target('b'), '_tmp', '_tmp/run/', 'a', 'A', 'absent', './b'].map(p => ['a', p])]) {
+        assert.throws(() => deleteTrashBatch({ ...input, paths }), { status: 400 }, JSON.stringify(paths))
+        assert.equal(read(batch.copy('a')), 'abc')
+        assert.equal(read(batch.copy('_tmp/run/b')), 'def')
+        assert.equal(read(batch.manifest), original)
+        assert.equal(fs.existsSync(batch.journal), false)
+      }
+    })
+
+    for (const defect of ['manifest', 'pending', 'missing', 'extra', 'directory', 'linked parent']) {
+      test('D1-05 refuse unsafe batch: ' + defect, () => {
+        const batch = purge({ a: 'abc', b: 'def' })
+        const input = selection(batch)
+        const b = batch.copy('b')
+        if (defect === 'manifest') fs.writeFileSync(batch.manifest, '{')
+        if (defect === 'pending') fs.writeFileSync(batch.journal, '{}')
+        if (defect === 'missing') fs.unlinkSync(b)
+        if (defect === 'extra') fs.writeFileSync(batch.copy('foreign'), 'private')
+        if (defect === 'directory') { fs.unlinkSync(b); fs.mkdirSync(b) }
+        if (defect === 'linked parent') {
+          fs.renameSync(batch.copy(''), target('external'))
+          fs.symlinkSync(target('external'), batch.copy(''), process.platform === 'win32' ? 'junction' : 'dir')
+        }
+        assert.throws(() => deleteTrashBatch(input), { status: 409 })
+        assert.equal(read(batch.copy('a')), 'abc')
+        if (defect === 'extra') assert.equal(read(batch.copy('foreign')), 'private')
+        if (defect === 'linked parent') assert.equal(read(target('external/b')), 'def')
+      })
+    }
+
+    test('D1-06 stale manifest, same-size replacement and replay never authorize deletion', () => {
+      const batch = purge({ a: 'abc', b: 'def' })
+      const initial = selection(batch, ['a'])
+      fs.writeFileSync(batch.manifest, JSON.stringify({ ...JSON.parse(read(batch.manifest)), note: 'changed' }))
+      assert.throws(() => deleteTrashBatch(initial), { status: 409 })
+      const second = selection(batch, ['a'])
+      fs.renameSync(batch.copy('a'), target('old'))
+      fs.writeFileSync(batch.copy('a'), 'xyz')
+      assert.throws(() => deleteTrashBatch(second), { status: 409 })
+      assert.equal(read(batch.copy('a')), 'xyz')
+      const current = selection(batch, ['a'])
+      deleteTrashBatch(current)
+      assert.throws(() => deleteTrashBatch(current), { status: 409 })
+      assert.equal(read(batch.copy('b')), 'def')
+    })
+
+    test('D1-07 delete holds shared lock and rechecks identity between unlinks', (t) => {
+      const other = purge({ c: 'old' })
+      const input = selection(other)
+      const batch = purge({ a: 'abc', b: 'def' })
+      const unlink = fs.unlinkSync
+      let busy, restoreError, deleteError
+      t.mock.method(fs, 'unlinkSync', file => {
+        if (file === batch.copy('a')) {
+          busy = sweepTrash({ maxBytes: 1 }).blocked
+          try { restoreTrashBatch(other.request) } catch (e) { restoreError = e }
+          try { deleteTrashBatch(input) } catch (e) { deleteError = e }
+          fs.renameSync(batch.copy('b'), target('old'))
+          fs.writeFileSync(batch.copy('b'), 'new')
+        }
+        return unlink(file)
+      })
+      const result = deleteTrashBatch(selection(batch))
+      assert.equal(busy, 'busy')
+      assert.equal(restoreError?.status, 409)
+      assert.equal(deleteError?.status, 409)
+      assert.equal(read(other.copy('c')), 'old')
+      assert.equal(read(batch.copy('b')), 'new')
+      assert.ok(!result.deleted.some(f => f.path === 'b'))
+      assert.equal(result.pending.length > 0, true)
+    })
+
+    test('D1-07 replacement parent cannot redirect the next unlink', (t) => {
+      const batch = purge({ a: 'abc', '_tmp/run/b': 'def' })
+      const unlink = fs.unlinkSync
+      t.mock.method(fs, 'unlinkSync', file => {
+        unlink(file)
+        if (file !== batch.copy('a')) return
+        fs.renameSync(batch.copy('_tmp/run'), target('saved'))
+        fs.mkdirSync(target('outside'))
+        fs.writeFileSync(target('outside/b'), 'new')
+        fs.symlinkSync(target('outside'), batch.copy('_tmp/run'), process.platform === 'win32' ? 'junction' : 'dir')
+      })
+      const result = deleteTrashBatch(selection(batch))
+      assert.equal(read(target('outside/b')), 'new')
+      assert.equal(read(target('saved/b')), 'def')
+      assert.ok(!result.deleted.some(f => f.path === '_tmp/run/b'))
+    })
+
+    for (const stop of ['a', 'b']) {
+      test('D1-08 unlink failure stops at ' + stop + ' and accounts for every path', (t) => {
+        const batch = purge({ a: 'abc', b: 'def', c: 'ghi' })
+        const unlink = fs.unlinkSync
+        t.mock.method(fs, 'unlinkSync', file => file === batch.copy(stop) ? failIO() : unlink(file))
+        const result = deleteTrashBatch(selection(batch))
+        const remaining = stop === 'a' ? ['a', 'b', 'c'] : ['b', 'c']
+        assert.deepEqual(result.deleted, stop === 'a' ? [] : [{ path: 'a', size: 3 }])
+        assert.equal(result.freedBytes, stop === 'a' ? 0 : 3)
+        assert.deepEqual(result.failed.map(f => f.path).sort(), remaining)
+        assert.deepEqual(result.pending, [])
+        assert.deepEqual(fs.readdirSync(batch.copy('')).sort(), remaining)
+        const manifest = JSON.parse(read(batch.manifest))
+        assert.deepEqual(manifest.files.map(f => f.path).sort(), remaining)
+        assert.equal(manifest.bytes, remaining.length * 3)
+      })
+    }
+
+    for (const stage of ['journal', 'manifest']) {
+      test('D1-09 publication failure: ' + stage, (t) => {
+        const batch = purge({ a: 'abc', b: 'def' })
+        const original = read(batch.manifest)
+        const input = selection(batch, ['a'])
+        const method = stage === 'journal' ? 'linkSync' : 'renameSync'
+        const publish = fs[method]
+        let hit = false
+        t.mock.method(fs, method, (from, to) => {
+          if (to === batch[stage]) { hit = true; failIO() }
+          return publish(from, to)
+        })
+        if (stage === 'journal') {
+          assert.throws(() => deleteTrashBatch(input), error =>
+            error?.code === 'EACCES' || error?.status === 500)
+          assert.equal(read(batch.copy('a')), 'abc')
+        } else {
+          const result = deleteTrashBatch(input)
+          assert.equal(fs.existsSync(batch.copy('a')), false)
+          assert.deepEqual(result.pending.map(f => f.path), ['a'])
+          assert.deepEqual(result.deleted, [])
+          assert.equal(result.freedBytes, 0)
+          expectPending(batch)
+        }
+        assert.ok(hit)
+        assert.equal(read(batch.manifest), original)
+        assert.equal(read(batch.copy('b')), 'def')
+      })
+    }
+
+    for (const stage of ['before', 'after', 'published']) {
+      test('D1-10 recovery never resumes deletion: ' + stage, () => {
+        const batch = purge({ a: 'abc', b: 'def', c: 'ghi' })
+        const input = selection(batch, ['a', 'b'])
+        const program = [
+          "import fs from 'node:fs'",
+          'import { deleteTrashBatch } from ' + JSON.stringify(new URL('../src/trash.js', import.meta.url).href),
+          'const { unlinkSync, renameSync } = fs',
+          'const first = ' + JSON.stringify(batch.copy('a')),
+          'const manifest = ' + JSON.stringify(batch.manifest),
+          stage === 'published'
+            ? 'fs.renameSync = (a,b) => { renameSync(a,b); if (b === manifest) process.exit(73) }'
+            : 'fs.unlinkSync = f => { if (f !== first) return unlinkSync(f); ' +
+              (stage === 'after' ? 'unlinkSync(f); ' : '') + 'process.exit(73) }',
+          'deleteTrashBatch(' + JSON.stringify(input) + ')',
+        ].join('\n')
+        const child = spawnSync(process.execPath, ['--input-type=module', '-e', program], { encoding: 'utf8', timeout: 30000 })
+        assert.equal(child.status, 73, child.stderr)
+        expectPending(batch)
+        const retained = stage === 'before' ? ['a', 'b', 'c'] : stage === 'after' ? ['b', 'c'] : ['c']
+        for (let i = 0; i < 2; i++) {
+          reconcileTrash()
+          assert.deepEqual(fs.readdirSync(batch.copy('')).sort(), retained)
+          assert.equal(read(batch.copy('c')), 'ghi')
+          if (fs.existsSync(batch.journal)) expectPending(batch)
+          else {
+            const inventory = listRestorableBatches()
+            assert.deepEqual(inventory.batches[0].files.map(f => f.path).sort(), retained)
+            assert.equal(inventory.summary.bytes, retained.length * 3)
+          }
+        }
+      })
+    }
+  })
+
 
   test('D2-T26 a live restore excludes another batch restore and retention sweep', (t) => {
     const other = purge({ 'other.log': 'older' })
